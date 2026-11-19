@@ -63,7 +63,7 @@ pub enum Msg {
     CheckUpdates,
     UpdatesChecked(Result<Option<screenguard::updates::Release>, String>),
     DownloadUpdate,
-    UpdateDownloaded(Result<std::path::PathBuf, String>),
+    UpdateDownloaded(Result<(), String>),
     InstallGocryptfs,
     ChangePassword,
     CurrentPassword(String),
@@ -481,7 +481,7 @@ impl App {
                 text(format!("Installed {}", screenguard::updates::installed())),
                 text(&self.update_status),
                 row![btn("Check for updates", (!self.update_busy).then_some(Msg::CheckUpdates), k.selected, k.text),
-                    btn("Download update", (!self.update_busy && self.update_release.is_some()).then_some(Msg::DownloadUpdate), k.selected, k.text)].spacing(8)
+                    btn("Install update and restart", (!self.busy && !self.installing_helper && !self.update_busy && self.update_release.is_some()).then_some(Msg::DownloadUpdate), k.selected, k.text)].spacing(8)
             ].spacing(8)),
             card(k, rules),
             card(k, column![h("Security preset", 18), text("Choose which remote services to monitor.").size(14).style(k.muted), presets].spacing(10)),
@@ -802,13 +802,12 @@ impl Application for App {
                 };
             }
             Msg::DownloadUpdate => {
-                if self.update_busy { return Command::none(); }
+                if self.busy || self.installing_helper || self.update_busy { return Command::none(); }
                 if let Some(release) = self.update_release.clone() {
                     self.update_busy = true;
                     self.update_status = "Downloading and verifying SHA-256…".into();
-                    let home = self.p.home_dir.clone();
                     return Command::perform(async move {
-                        tokio::task::spawn_blocking(move || screenguard::updates::download(&release, &home))
+                        tokio::task::spawn_blocking(move || screenguard::updates::install_and_restart(&release))
                             .await.map_err(|e| e.to_string())?
                     }, Msg::UpdateDownloaded);
                 }
@@ -816,14 +815,14 @@ impl Application for App {
             Msg::UpdateDownloaded(result) => {
                 self.update_busy = false;
                 self.update_status = match result {
-                    Ok(path) => { self.update_release = None; format!("Checksum verified. Saved {}", path.display()) }
+                    Ok(()) => return iced::window::close(iced::window::Id::MAIN),
                     Err(error) => error,
                 };
             }
             Msg::RulePort(v) => self.rule_port = v,
             Msg::RuleLabel(v) => self.rule_label = v,
             Msg::InstallGocryptfs => {
-                if self.installing_helper { return Command::none(); }
+                if self.installing_helper || self.update_busy { return Command::none(); }
                 if vault::gocryptfs_path(&self.p).is_ok() {
                     self.helper_ready = true;
                     self.directory_setup();
@@ -871,7 +870,7 @@ impl Application for App {
                 return iced::window::minimize(iced::window::Id::MAIN, true);
             }
             Msg::Quit => {
-                if !self.busy {
+                if !self.update_busy && !self.busy {
                     return iced::window::close(iced::window::Id::MAIN);
                 }
             }
@@ -1028,6 +1027,7 @@ impl Application for App {
                 }
             }
             Msg::Confirm => {
+                if self.update_busy { return Command::none(); }
                 if matches!(self.modal, Some(Modal::ChangePassword)) && !self.busy {
                     if self.current_password.is_empty() || self.pass.is_empty() || self.pass != self.again {
                         self.error = "Enter the current password and confirm the new password.".into();
