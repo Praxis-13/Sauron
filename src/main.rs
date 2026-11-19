@@ -3,9 +3,9 @@ mod app;
 mod layers;
 mod theme;
 use iced::Application;
-use screenguard::audit::AuditLogger;
-use screenguard::cli::{parse_cli_args, version_text, CliAction};
-use screenguard::config::{AppPaths, Config};
+use beaucold::audit::AuditLogger;
+use beaucold::cli::{parse_cli_args, version_text, CliAction};
+use beaucold::config::{AppPaths, Config};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -15,13 +15,17 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(CliAction::RunGui { initial_tab }) => {
-            let paths = match AppPaths::from_env() {
-                Ok(p) => p,
+            let (paths, moved) = match AppPaths::from_env() {
+                Ok(p) => p.migrate_legacy(),
                 Err(e) => {
                     eprintln!("{e}");
                     return ExitCode::FAILURE;
                 }
             };
+            for note in &moved {
+                eprintln!("{note}");
+                let _ = AuditLogger::new(paths.audit_log.clone()).log_event("FOLDER_MIGRATION", note);
+            }
             let config = match Config::load_with_fallback(&paths) {
                 Ok((c, warnings)) => {
                     if !warnings.is_empty() {

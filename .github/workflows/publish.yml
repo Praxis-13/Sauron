@@ -9,6 +9,27 @@ concurrency:
   group: publish-main
   cancel-in-progress: false
 jobs:
+  # Reports formatting and lint problems without blocking a release.
+  # Make it required once the codebase has been formatted with cargo fmt.
+  lint:
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libfontconfig1-dev
+      - name: Select Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Clippy
+        if: always()
+        run: cargo clippy --locked --all-targets
+
   publish:
     runs-on: ubuntu-22.04
     steps:
@@ -21,11 +42,26 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+      - name: Require the update signing key
+        # A release without the public key could never verify its next update.
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.BEAUCOLD_UPDATE_PUBLIC_KEY }}
+          UPDATE_SIGNING_KEY: ${{ secrets.BEAUCOLD_UPDATE_SIGNING_KEY }}
+        run: |
+          if [[ ! "$UPDATE_PUBLIC_KEY" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Set the BEAUCOLD_UPDATE_PUBLIC_KEY variable to the 64-character hex public key."
+            exit 1
+          fi
+          if [[ -z "$UPDATE_SIGNING_KEY" ]]; then
+            echo "::error::Set the BEAUCOLD_UPDATE_SIGNING_KEY secret to the PEM private key."
+            exit 1
+          fi
       - name: Test
         run: cargo test --locked
       - name: Build
         env:
           SCREENGUARD_BUILD: ${{ github.run_number }}
+          BEAUCOLD_UPDATE_KEY: ${{ vars.BEAUCOLD_UPDATE_PUBLIC_KEY }}
         run: cargo build --release --locked
       - name: Package
         run: |
@@ -33,6 +69,28 @@ jobs:
           tar -czf dist/screenguard-linux-x86_64.tar.gz -C target/release screenguard
           cd dist
           sha256sum screenguard-linux-x86_64.tar.gz > SHA256SUMS
+      - name: Sign release
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.BEAUCOLD_UPDATE_PUBLIC_KEY }}
+          UPDATE_SIGNING_KEY: ${{ secrets.BEAUCOLD_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --locked --offline --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "beaucold").version')
+          hash=$(sha256sum dist/screenguard-linux-x86_64.tar.gz | cut -d' ' -f1)
+          printf 'beaucold-release 1\nbuild %s\ncommit %s\nversion %s\nsha256 %s screenguard-linux-x86_64.tar.gz\n' \
+            "$GITHUB_RUN_NUMBER" "$GITHUB_SHA" "$version" "$hash" > dist/RELEASE
+          key="$RUNNER_TEMP/update-signing.pem"
+          trap 'rm -f "$key" "$RUNNER_TEMP/RELEASE.sig.bin"' EXIT
+          (umask 077; printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key")
+          # The secret must belong to the public key baked into this build.
+          derived=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
+          if [[ "$derived" != "$UPDATE_PUBLIC_KEY" ]]; then
+            echo "::error::BEAUCOLD_UPDATE_SIGNING_KEY does not match BEAUCOLD_UPDATE_PUBLIC_KEY."
+            exit 1
+          fi
+          openssl pkeyutl -sign -inkey "$key" -rawin -in dist/RELEASE -out "$RUNNER_TEMP/RELEASE.sig.bin"
+          od -An -v -tx1 "$RUNNER_TEMP/RELEASE.sig.bin" | tr -d ' \n' > dist/RELEASE.sig
+          test "$(wc -c < dist/RELEASE.sig)" -eq 128
       - name: Upload release
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -43,7 +101,7 @@ jobs:
           R2_BUCKET: ${{ vars.R2_BUCKET }}
         run: |
           aws s3 cp dist/ "s3://${R2_BUCKET}/builds/${GITHUB_SHA}/" --recursive --endpoint-url "$R2_ENDPOINT"
-          version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "screenguard"))')
+          version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "beaucold"))')
           printf '%s %s %s\n' "${{ github.run_number }}" "$GITHUB_SHA" "$version" > latest.txt
           aws s3 cp latest.txt "s3://${R2_BUCKET}/latest.txt" --cache-control "no-store" --content-type "text/plain" --endpoint-url "$R2_ENDPOINT"
 
@@ -66,8 +124,8 @@ jobs:
         run: |
           set -euo pipefail
           tag="build-$GITHUB_RUN_NUMBER"
-          version=$(cargo metadata --locked --offline --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "screenguard").version')
-          title="ScreenGuard $version (build $GITHUB_RUN_NUMBER)"
+          version=$(cargo metadata --locked --offline --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "beaucold").version')
+          title="BeauCold $version (build $GITHUB_RUN_NUMBER)"
           downloads="$R2_PUBLIC_URL/builds/$GITHUB_SHA"
           previous=$(git tag --merged "$GITHUB_SHA" --list 'build-[0-9]*' --sort=-version:refname | awk -F- -v build="$GITHUB_RUN_NUMBER" '$2 ~ /^[0-9]+$/ && $2+0 < build+0 {print; exit}')
           range="$GITHUB_SHA"
@@ -82,10 +140,13 @@ jobs:
               git log --no-merges --format='- %s (%h)' "$range"
             fi
             echo
-            echo "[Download ScreenGuard for Linux x86_64]($downloads/screenguard-linux-x86_64.tar.gz) · [SHA-256 checksum]($downloads/SHA256SUMS)"
+            echo "[Download BeauCold for Linux x86_64]($downloads/screenguard-linux-x86_64.tar.gz) · [SHA-256 checksum]($downloads/SHA256SUMS) · [Signed release record]($downloads/RELEASE) · [Signature]($downloads/RELEASE.sig)"
           } > "$notes"
+          # Versions like 0.2.0-alpha are published as pre-releases.
+          prerelease=false
+          if [[ "$version" == *-* ]]; then prerelease=true; fi
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release edit "$tag" --title "$title" --notes-file "$notes"
+            gh release edit "$tag" --title "$title" --notes-file "$notes" --prerelease="$prerelease"
           else
-            gh release create "$tag" --target "$GITHUB_SHA" --title "$title" --notes-file "$notes"
+            gh release create "$tag" --target "$GITHUB_SHA" --title "$title" --notes-file "$notes" --prerelease="$prerelease"
           fi

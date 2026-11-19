@@ -9,11 +9,12 @@ use iced::{
     },
     Alignment, Application, Color, Command, Element, Font, Length, Subscription, Theme,
 };
-use screenguard::{
+use beaucold::{
     audit::AuditLogger,
     cli::Tab,
     config::{AppPaths, Config, SecurityPreset, ThemeMode},
     net_watch::{Peer, Watch},
+    procs::{Scan, Sharer},
     vault::{self, Mode, VaultOutcome},
 };
 use std::{
@@ -31,6 +32,8 @@ pub enum Switch {
     Vnc,
     Ssh,
     Rdp,
+    Tools,
+    Processes,
     Alerts,
 }
 #[derive(Clone)]
@@ -39,6 +42,8 @@ pub enum Msg {
     Theme,
     Tick,
     Sessions(u64, Result<BTreeSet<String>, ()>),
+    Processes(u64, Result<Scan, ()>),
+    VncLog(String),
     Frame,
     Focus(bool),
     Toggle(Switch, bool),
@@ -65,7 +70,7 @@ pub enum Msg {
     RuleLabel(String),
     SaveRule,
     CheckUpdates,
-    UpdatesChecked(Result<Option<screenguard::updates::Release>, String>),
+    UpdatesChecked(Result<Option<beaucold::updates::Release>, String>),
     DownloadUpdate,
     UpdateDownloaded(Result<(), String>),
     InstallGocryptfs,
@@ -85,7 +90,7 @@ pub enum Msg {
 }
 impl std::fmt::Debug for Msg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ScreenGuard({:?})", std::mem::discriminant(self))
+        write!(f, "BeauCold({:?})", std::mem::discriminant(self))
     }
 }
 enum Modal {
@@ -95,6 +100,7 @@ enum Modal {
     ChangePassword,
     Threat(Peer, String),
     Session(String),
+    Program(String),
     Pass(Mode),
 }
 pub struct App {
@@ -105,6 +111,11 @@ pub struct App {
     sessions: BTreeSet<String>,
     session_generation: u64,
     sessions_unavailable: bool,
+    sharers: BTreeSet<Sharer>,
+    process_generation: u64,
+    processes_unavailable: bool,
+    processes_hidden: bool,
+    vnc_log: String,
     system_theme: ThemeMode,
     focused: bool,
     rule_port: String,
@@ -119,7 +130,7 @@ pub struct App {
     helper_status: String,
     update_status: String,
     update_busy: bool,
-    update_release: Option<screenguard::updates::Release>,
+    update_release: Option<beaucold::updates::Release>,
     helper_ready: bool,
     setup_pending: bool,
     face_enrolled: bool,
@@ -182,7 +193,7 @@ fn control<'a>(k: Colors, name: &str, hint: &str, state: bool, key: Switch) -> E
     .into()
 }
 fn system_theme() -> ThemeMode {
-    let setting = |key: &str| std::process::Command::new("gsettings")
+    let setting = |key: &str| std::process::Command::new(beaucold::tools::path("gsettings"))
         .args(["get", "org.gnome.desktop.interface", key]).output().ok()
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().trim_matches('\'').to_lowercase())
@@ -201,8 +212,8 @@ fn notify(notifications: Vec<String>) -> Command<Msg> {
     }
     let body = notifications.join("\n");
     Command::perform(tokio::task::spawn_blocking(move || {
-        std::process::Command::new("notify-send")
-            .args(["--", "ScreenGuard", &body])
+        std::process::Command::new(beaucold::tools::path("notify-send"))
+            .args(["--", "BeauCold", &body])
             .status()
             .map(|status| !status.success())
             .unwrap_or(true)
@@ -267,13 +278,14 @@ impl App {
         };
     }
     fn active(&self) -> bool {
-        self.c.monitoring && (self.c.watch_sessions || self.tcp_enabled())
+        self.c.monitoring && (self.c.watch_sessions || self.c.watch_processes || self.tcp_enabled())
     }
     fn tcp_enabled(&self) -> bool {
-        self.c.watch_vnc || self.c.watch_ssh || self.c.watch_rdp || !self.c.custom_ports.is_empty()
+        self.c.watch_vnc || self.c.watch_ssh || self.c.watch_rdp || self.c.watch_tools || !self.c.custom_ports.is_empty()
     }
     fn limited_coverage(&self) -> bool {
         (self.tcp_enabled() && self.watch.unavailable.contains(&true)) || self.sessions_unavailable
+            || (self.c.watch_processes && (self.processes_unavailable || self.processes_hidden))
     }
     fn needs_passphrase(&self, mode: Mode) -> bool {
         mode.decrypting() || (mode == Mode::Encrypt
@@ -284,13 +296,15 @@ impl App {
             control(k, "Monitoring", "Turn all detectors on or off together.", self.c.monitoring, Switch::Monitoring),
             h("Connection detectors", 18),
             control(k, "Remote login sessions", "Sessions marked remote by logind for your account.", self.c.watch_sessions, Switch::Sessions),
+            control(k, "Screen-sharing programs", "Running VNC, remote desktop, classroom and remote-support programs.", self.c.watch_processes, Switch::Processes),
             control(
                 k,
                 "VNC detector",
-                "Ports 5900–5999  ·  /var/log/x11vnc.log",
+                "Ports 5900–5999  ·  outgoing reverse VNC to 5500  ·  x11vnc log",
                 self.c.watch_vnc,
                 Switch::Vnc
             ),
+            control(k, "Monitoring and remote-support tools", "Veyon 11100, NoMachine 4000  ·  outgoing Epoptes, TeamViewer, AnyDesk, RustDesk", self.c.watch_tools, Switch::Tools),
             control(k, "SSH detector", "Port 22", self.c.watch_ssh, Switch::Ssh),
             control(
                 k,
@@ -330,7 +344,7 @@ impl App {
                 .style(surface(k.inset, k.border, 7.)),
             row![
                 btn(
-                    "Simulate VNC alert",
+                    "Test alert",
                     Some(Msg::Simulate),
                     k.selected,
                     k.text
@@ -478,6 +492,9 @@ impl App {
                 },
             ))
         }
+        let log_card = column![h("x11vnc log", 18),
+            text("BeauCold reads this log to catch VNC viewers. Save settings to apply.").size(14).style(k.muted),
+            text_input(beaucold::config::DEFAULT_VNC_LOG, &self.vnc_log).on_input(Msg::VncLog)].spacing(8);
         let mut rules = column![h("Custom TCP ports", 18),
             text_input("Local port", &self.rule_port).on_input(Msg::RulePort),
             text_input("Category or description (e.g. VNC · Lab display)", &self.rule_label).on_input(Msg::RuleLabel),
@@ -497,12 +514,13 @@ impl App {
                 text("Uses your configured APT repositories. Mounting requires workstation FUSE access.").size(13).style(k.muted)
             ].spacing(8)),
             card(k, column![h("Updates", 18),
-                text(format!("Installed {}", screenguard::updates::installed())),
+                text(format!("Installed {}", beaucold::updates::installed())),
                 text(&self.update_status),
                 row![btn("Check for updates", (!self.update_busy).then_some(Msg::CheckUpdates), k.selected, k.text),
                     btn("Install update and restart", (!self.busy && !self.installing_helper && !self.update_busy && self.update_release.is_some()).then_some(Msg::DownloadUpdate), k.selected, k.text)].spacing(8)
             ].spacing(8)),
             card(k, rules),
+            card(k, log_card),
             card(k, column![h("Security preset", 18), text("Choose which remote services to monitor.").size(14).style(k.muted), presets].spacing(10)),
             card(
                 k,
@@ -552,7 +570,7 @@ impl App {
                 ].spacing(8);
                 body = body
                     .push(h("Remote connection", 14).style(k.warning))
-                    .push(h(if peer.remote == 0 { "VNC server reported a connection" } else { "Established TCP connection" }, 26))
+                    .push(h(if peer.remote == 0 { "VNC server reported a connection" } else if peer.outbound { "This machine is sending to a remote viewer" } else { "Established TCP connection" }, 26))
                     .push(container(column![
                         detail("Remote peer", endpoint),
                         detail("Local port", port),
@@ -565,11 +583,16 @@ impl App {
                 body = body.push(h("Remote login session", 24)).push(text(detail))
                     .push(row![space(), btn("Dismiss", Some(Msg::Close), k.text, k.bg)]);
             }
+            Modal::Program(detail) => {
+                body = body.push(h("Screen-sharing program", 14).style(k.warning))
+                    .push(h("Someone may be able to see your screen", 24)).push(text(detail))
+                    .push(row![space(), btn("Dismiss", Some(Msg::Close), k.text, k.bg)]);
+            }
             Modal::RemoveEncryption(path) => {
                 let input = text_input("Current directory password", &self.pass).secure(true).padding(9);
                 body = body.push(h("Remove encryption?", 24))
                     .push(mono(path.display()))
-                    .push(text("Close apps using this folder. ScreenGuard will check free space, restore your latest files here as ordinary unencrypted files, verify the copy, then delete this folder’s encrypted storage."))
+                    .push(text("Close apps using this folder. BeauCold will check free space, restore your latest files here as ordinary unencrypted files, verify the copy, then delete this folder’s encrypted storage."))
                     .push(text("Any original backup from setup stays in its own folder."))
                     .push(if self.busy { input } else { input.on_input(Msg::Pass).on_submit(Msg::Confirm) })
                     .push(text(&self.error).style(k.error))
@@ -613,7 +636,7 @@ impl App {
                 let (title, explanation) = match mode {
                     Mode::Startup => ("Unlock your encrypted directories", "Mount protected folders at their original paths, or recover an older archive."),
                     Mode::Decrypt => ("Unlock encrypted directories", "Enter your directory password to access your folders."),
-                    Mode::Encrypt if self.c.encrypt_dirs.is_empty() || self.c.encrypt_dirs.iter().any(|d| !vault::managed(&self.p, d)) => ("Set up directory encryption", "Select folders and enter a password. Use your current password when adding to an existing set. Close apps using these folders before confirming. ScreenGuard retains a plaintext backup of each original for review."),
+                    Mode::Encrypt if self.c.encrypt_dirs.is_empty() || self.c.encrypt_dirs.iter().any(|d| !vault::managed(&self.p, d)) => ("Set up directory encryption", "Select folders and enter a password. Use your current password when adding to an existing set. Close apps using these folders before confirming. BeauCold retains a plaintext backup of each original for review."),
                     Mode::Encrypt => ("Lock directories", "Close apps using these directories before unmounting them."),
                 };
                 body = body
@@ -729,6 +752,7 @@ impl Application for App {
             None
         };
         let audit = AuditLogger::new(p.audit_log.clone());
+        let vnc_log = c.vnc_log.display().to_string();
         let helper = vault::gocryptfs_path(&p);
         let helper_ready = helper.is_ok();
         let helper_status = helper.map(|path| format!("Using {}", path.display())).unwrap_or_else(|e| e);
@@ -742,6 +766,7 @@ impl Application for App {
             face_enrolled: false,
             current_password: Zeroizing::default(),
             installing_helper: false,
+            vnc_log,
             p,
             c,
             tab,
@@ -752,6 +777,10 @@ impl Application for App {
             sessions: BTreeSet::new(),
             session_generation: 0,
             sessions_unavailable: false,
+            sharers: BTreeSet::new(),
+            process_generation: 0,
+            processes_unavailable: false,
+            processes_hidden: false,
             system_theme: system_theme(),
             focused: true,
             rule_port: String::new(),
@@ -782,7 +811,7 @@ impl Application for App {
         (app, startup)
     }
     fn title(&self) -> String {
-        "ScreenGuard".into()
+        "BeauCold".into()
     }
     fn theme(&self) -> Theme {
         let k = Colors::new(self.appearance());
@@ -805,6 +834,14 @@ impl Application for App {
                     if started { tokio::time::sleep(Duration::from_secs(5)).await; }
                     let result = tokio::task::spawn_blocking(crate::sessions::snapshot).await.unwrap_or(Err(()));
                     (Msg::Sessions(generation, result), true)
+                })
+            } else { Subscription::none() },
+            if self.c.monitoring && self.c.watch_processes {
+                let generation = self.process_generation;
+                iced::subscription::unfold(("screen-sharing programs", generation), false, move |started| async move {
+                    if started { tokio::time::sleep(Duration::from_secs(3)).await; }
+                    let result = tokio::task::spawn_blocking(beaucold::procs::scan).await.unwrap_or(Err(()));
+                    (Msg::Processes(generation, result), true)
                 })
             } else { Subscription::none() },
             iced::time::every(Duration::from_millis(500)).map(|_| Msg::Tick),
@@ -841,7 +878,7 @@ impl Application for App {
                 self.update_release = None;
                 self.update_status = "Checking for updates…".into();
                 return Command::perform(async {
-                    tokio::task::spawn_blocking(screenguard::updates::check).await.map_err(|e| e.to_string())?
+                    tokio::task::spawn_blocking(beaucold::updates::check).await.map_err(|e| e.to_string())?
                 }, Msg::UpdatesChecked);
             }
             Msg::UpdatesChecked(result) => {
@@ -862,7 +899,7 @@ impl Application for App {
                     self.update_busy = true;
                     self.update_status = "Downloading and verifying SHA-256…".into();
                     return Command::perform(async move {
-                        tokio::task::spawn_blocking(move || screenguard::updates::install_and_restart(&release))
+                        tokio::task::spawn_blocking(move || beaucold::updates::install_and_restart(&release))
                             .await.map_err(|e| e.to_string())?
                     }, Msg::UpdateDownloaded);
                 }
@@ -944,6 +981,12 @@ impl Application for App {
                     self.sessions.clear();
                     self.sessions_unavailable = false;
                 }
+                if matches!(key, Switch::Monitoring | Switch::Processes) {
+                    self.process_generation += 1;
+                    self.sharers.clear();
+                    self.processes_unavailable = false;
+                    self.processes_hidden = false;
+                }
                 match key {
                     Switch::Sessions => self.c.watch_sessions = v,
                     Switch::Monitoring => {
@@ -956,6 +999,8 @@ impl Application for App {
                     Switch::Vnc => self.c.watch_vnc = v,
                     Switch::Ssh => self.c.watch_ssh = v,
                     Switch::Rdp => self.c.watch_rdp = v,
+                    Switch::Tools => self.c.watch_tools = v,
+                    Switch::Processes => self.c.watch_processes = v,
                     Switch::Alerts => self.c.auto_alert_modal = v,
                 };
                 self.c.sync_preset_from_toggles();
@@ -971,7 +1016,19 @@ impl Application for App {
                     self.pending.clear()
                 }
             }
-            Msg::Save => self.save(),
+            Msg::VncLog(v) => self.vnc_log = v,
+            Msg::Save => {
+                let log = self.vnc_log.trim();
+                if let Err(e) = Config::valid_vnc_log(log) {
+                    self.notice = format!("x11vnc log: {e}.");
+                    return Command::none();
+                }
+                if self.c.vnc_log != PathBuf::from(log) {
+                    self.c.vnc_log = PathBuf::from(log);
+                    self.watch = Watch::default();
+                }
+                self.save()
+            }
             Msg::Path(s) => {
                 self.dir_error.clear();
                 self.dir = s;
@@ -999,7 +1056,7 @@ impl Application for App {
                 if let Some(path) = vault::retained_backup(&self.p, &dir) {
                     return Command::perform(async move {
                         tokio::task::spawn_blocking(move || {
-                            let status = std::process::Command::new("/usr/bin/xdg-open").arg(&path)
+                            let status = std::process::Command::new(beaucold::tools::path("xdg-open")).arg(&path)
                                 .status().map_err(|e| format!("Could not open {}: {e}", path.display()))?;
                             if status.success() { Ok(()) } else { Err(format!("Open {} in your file manager.", path.display())) }
                         }).await.map_err(|e| e.to_string())?
@@ -1049,6 +1106,47 @@ impl Application for App {
                     return notify(notifications);
                 }
             }
+            Msg::Processes(generation, result) => {
+                if generation != self.process_generation || !self.c.monitoring || !self.c.watch_processes {
+                    return Command::none();
+                }
+                if self.processes_unavailable != result.is_err() {
+                    self.processes_unavailable = result.is_err();
+                    let status = if self.processes_unavailable { "Program monitoring unavailable" } else { "Program monitoring restored" };
+                    self.entry(status.into());
+                    self.log("monitor_status", status);
+                }
+                let Ok(scan) = result else { return Command::none() };
+                if self.processes_hidden != scan.hidden {
+                    self.processes_hidden = scan.hidden;
+                    let status = if scan.hidden {
+                        "Other users' programs are hidden from your account (hidepid). Program monitoring only sees your own."
+                    } else { "Other users' programs are visible again" };
+                    self.entry(status.into());
+                    self.log("monitor_status", status);
+                }
+                let current: BTreeSet<Sharer> = scan.found.into_iter().collect();
+                let previous = std::mem::replace(&mut self.sharers, current);
+                for gone in previous.difference(&self.sharers) {
+                    let detail = format!("{} stopped ({}, pid {})", gone.tool, gone.program, gone.pid);
+                    self.feed.push_front(format!("[{}] {detail}", chrono::Local::now().format("%H:%M:%S")));
+                    let _ = self.audit.log_event("sharing_program_stopped", &detail);
+                }
+                self.feed.truncate(500);
+                let fresh: Vec<_> = self.sharers.difference(&previous).cloned().collect();
+                let mut notifications = Vec::new();
+                for sharer in fresh {
+                    let detail = sharer.detail();
+                    self.entry(detail.clone());
+                    self.log("sharing_program", &detail);
+                    if self.c.auto_alert_modal {
+                        if !self.focused { notifications.push(detail.clone()); }
+                        if self.modal.is_none() { self.open(Modal::Program(detail)); }
+                        else if self.pending.len() < 128 { self.pending.push_back(Modal::Program(detail)); }
+                    }
+                }
+                return notify(notifications);
+            }
             Msg::Tick => {
                 if !self.c.monitoring || !self.tcp_enabled() { return Command::none(); }
                 let previous = self.watch.unavailable;
@@ -1065,7 +1163,7 @@ impl Application for App {
                 for peer in peers {
                     let time = chrono::Local::now().format("%F  %T").to_string();
                     let mut detail = peer.detail();
-                    if peer.remote != 0 {
+                    if peer.remote != 0 && !peer.outbound {
                         if let Some(label) = self.c.custom_ports.get(&peer.local) {
                             detail = format!("{detail} · {label}");
                         }
@@ -1090,6 +1188,7 @@ impl Application for App {
                     remote: 51920,
                     local_ip: [127, 0, 0, 1].into(),
                     local: 5900,
+                    outbound: false,
                 };
                 self.entry(format!("Simulated · {}", peer.detail()));
                 self.open(Modal::Threat(peer, chrono::Local::now().format("%F  %T").to_string()))
@@ -1319,7 +1418,7 @@ impl Application for App {
         let header = row![
             container(pill).width(Length::Fill),
             column![
-                h("ScreenGuard", 21),
+                h("BeauCold", 21),
                 text("Desktop Security & Encrypted Directories")
                     .size(13)
                     .style(k.muted)
@@ -1364,7 +1463,7 @@ impl Application for App {
                     )))),
             );
         }
-        menu = menu.push(Space::with_height(Length::Fill)).push(btn("Quit ScreenGuard", (!self.busy).then_some(Msg::Quit), k.selected, k.text));
+        menu = menu.push(Space::with_height(Length::Fill)).push(btn("Quit BeauCold", (!self.busy).then_some(Msg::Quit), k.selected, k.text));
         let sidebar = container(menu)
             .width(220)
             .height(Length::Fill)

@@ -72,14 +72,13 @@ fn crypt(p:&AppPaths, cipher:&Path, target:Option<&Path>, tag:&str, pass:&str)->
 }
 fn unmount(path:&Path, tag:&str)->Result<()> {
     if mounted(path,tag)? {
-        let bin=if Path::new("/usr/bin/fusermount3").exists(){"/usr/bin/fusermount3"}else{"/usr/bin/fusermount"};
-        run(Command::new(bin).args(["-u","--"]).arg(path))?;
+        run(Command::new(crate::tools::first(&["fusermount3","fusermount"])).args(["-u","--"]).arg(path))?;
         if mounted(path,tag)?{return Err("Vault is still mounted".into())}
     }
     Ok(())
 }
 fn sync_contents(from:&Path,to:&Path,verify:bool)->Result<()> {
-    let mut cmd=Command::new("/usr/bin/rsync");
+    let mut cmd=Command::new(crate::tools::path("rsync"));
     cmd.arg("-aHAXS").arg("--numeric-ids");
     if verify {cmd.args(["--dry-run","--checksum","--delete","--itemize-changes"]);}
     let out=cmd.arg("--").arg(from.join("")).arg(to.join("")).output().map_err(err)?;
@@ -107,46 +106,52 @@ fn enroll(p:&AppPaths,path:&Path,pass:&str)->Result<()> {
     let saved=original.join("original");
     let stage=p.vault_dir.join(format!(".import-{}",unique()));
     mkdir(&stage)?;
-    put(&stage.join("tag"),tag.as_bytes())?;
-    let cipher=stage.join("cipher");
-    let view=stage.join("view");
-    mkdir(&cipher)?;
-    mkdir(&view)?;
-    crypt(p,&cipher,None,&tag,pass)?;
-    crypt(p,&cipher,Some(&view),&tag,pass)?;
-    let copied = sync_contents(path,&view,false).and_then(|_| flush_filesystem(&view));
-    unmount(&view,&tag)?;
-    if let Err(error) = copied {
-        removable_tree(&stage)?;
-        remove_staged_tree(&stage).map_err(err)?;
+    // Until the registry is published, a failure removes the private staging
+    // copy so it does not keep a full encrypted duplicate on disk.
+    let staged = (|| -> Result<()> {
+        put(&stage.join("tag"),tag.as_bytes())?;
+        let cipher=stage.join("cipher");
+        let view=stage.join("view");
+        mkdir(&cipher)?;
+        mkdir(&view)?;
+        crypt(p,&cipher,None,&tag,pass)?;
+        crypt(p,&cipher,Some(&view),&tag,pass)?;
+        let copied = sync_contents(path,&view,false).and_then(|_| flush_filesystem(&view));
+        unmount(&view,&tag)?;
+        copied?;
+        crypt(p,&cipher,Some(&view),&tag,pass)?;
+        let verified=sync_contents(path,&view,true);
+        unmount(&view,&tag)?;
+        verified?;
+        // Flush the backing filesystem too, before publishing the registry.
+        let backing = File::open(&cipher).map_err(err)?;
+        if unsafe { libc::syncfs(backing.as_raw_fd()) } != 0 {
+            return Err(err(io::Error::last_os_error()));
+        }
+        let source_id=identity(path)?;
+        // Recover an empty, private placeholder from a pre-commit interruption.
+        if original.try_exists().map_err(err)? {
+            let m=fs::symlink_metadata(&original).map_err(err)?;
+            if !m.is_dir() || m.uid()!=unsafe{libc::geteuid()} || m.mode() & 0o077 != 0 {
+                return Err(format!("Unsafe backup directory: {}", original.display()));
+            }
+        } else {mkdir(&original)?;}
+        if saved.try_exists().map_err(err)? {
+            identity(&saved)?;
+            if fs::read_dir(&saved).map_err(err)?.next().is_some(){return Err(format!("Backup already contains data: {}",saved.display()))}
+        } else {mkdir(&saved)?;}
+        put(&stage.join("mount-id"),identity(&saved)?.as_bytes())?;
+        put(&stage.join("source-id"),source_id.as_bytes())?;
+        put(&stage.join("path"),path.as_os_str().as_bytes())?;
+        sync_dir(&original)?;
+        sync_dir(&stage)?;
+        Ok(())
+    })();
+    if let Err(error) = staged {
+        let _ = unmount(&stage.join("view"), &tag);
+        if removable_tree(&stage).is_ok() { let _ = remove_staged_tree(&stage); }
         return Err(error);
     }
-    crypt(p,&cipher,Some(&view),&tag,pass)?;
-    let verified=sync_contents(path,&view,true);
-    unmount(&view,&tag)?;
-    verified?;
-    // Flush the backing filesystem too, before publishing the registry.
-    let backing = File::open(&cipher).map_err(err)?;
-    if unsafe { libc::syncfs(backing.as_raw_fd()) } != 0 {
-        return Err(err(io::Error::last_os_error()));
-    }
-    let source_id=identity(path)?;
-    // Recover an empty, private placeholder from a pre-commit interruption.
-    if original.try_exists().map_err(err)? {
-        let m=fs::symlink_metadata(&original).map_err(err)?;
-        if !m.is_dir() || m.uid()!=unsafe{libc::geteuid()} || m.mode() & 0o077 != 0 {
-            return Err(format!("Unsafe backup directory: {}", original.display()));
-        }
-    } else {mkdir(&original)?;}
-    if saved.try_exists().map_err(err)? {
-        identity(&saved)?;
-        if fs::read_dir(&saved).map_err(err)?.next().is_some(){return Err(format!("Backup already contains data: {}",saved.display()))}
-    } else {mkdir(&saved)?;}
-    put(&stage.join("mount-id"),identity(&saved)?.as_bytes())?;
-    put(&stage.join("source-id"),source_id.as_bytes())?;
-    put(&stage.join("path"),path.as_os_str().as_bytes())?;
-    sync_dir(&original)?;
-    sync_dir(&stage)?;
     move_new(&stage,&root)?;
     sync_dir(&p.vault_dir)?;
     finish_import(p,path,pass)

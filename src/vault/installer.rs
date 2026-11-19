@@ -43,9 +43,9 @@ pub fn executable(p: &AppPaths) -> Result<PathBuf> {
             Ok(local)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let system = PathBuf::from("/usr/bin/gocryptfs");
+            let system = crate::tools::path("gocryptfs");
             if system.is_file() { Ok(system) }
-            else { Err("Install gocryptfs from Settings to use the directory vault.".into()) }
+            else { Err("Install gocryptfs from Settings, or with your distribution's package manager, to use encrypted directories.".into()) }
         }
         Err(e) => Err(err(e)),
     }
@@ -59,10 +59,14 @@ fn checked(cmd: &mut Command, action: &str) -> Result<()> {
 }
 
 pub fn install_gocryptfs(p: &AppPaths) -> Result<String> {
+    let apt = crate::tools::path("apt-get");
+    if !apt.is_file() {
+        return Err("Automatic installation needs APT (Ubuntu or Debian). Install gocryptfs with your distribution's package manager instead.".into());
+    }
     check_tree(p, true)?;
     let bin = bin_dir(p);
     let work = Temp::new(&bin)?;
-    checked(Command::new("/usr/bin/apt-get").current_dir(&work.0)
+    checked(Command::new(&apt).current_dir(&work.0)
         .args(["-o", "APT::Get::AllowUnauthenticated=false", "download", "gocryptfs"]),
         "Download gocryptfs from configured APT repositories")?;
     let package = fs::read_dir(&work.0).map_err(err)?
@@ -70,7 +74,7 @@ pub fn install_gocryptfs(p: &AppPaths) -> Result<String> {
         .map(|entry| entry.path()).find(|path| path.extension() == Some("deb".as_ref()))
         .ok_or("APT did not produce a gocryptfs package")?;
     let unpacked = work.0.join("unpacked");
-    checked(Command::new("/usr/bin/dpkg-deb").arg("--extract").arg(package).arg(&unpacked),
+    checked(Command::new(crate::tools::path("dpkg-deb")).arg("--extract").arg(package).arg(&unpacked),
         "Unpack gocryptfs")?;
     let staged = unpacked.join("usr/bin/gocryptfs");
     if !fs::symlink_metadata(&staged).map_err(err)?.is_file() {

@@ -2,7 +2,7 @@
 use std::{collections::BTreeSet, process::Command};
 
 fn loginctl(args: &[&str]) -> Result<String, ()> {
-    let output = Command::new("loginctl").args(args).output().map_err(|_| ())?;
+    let output = Command::new(beaucold::tools::path("loginctl")).args(args).output().map_err(|_| ())?;
     if !output.status.success() { return Err(()); }
     String::from_utf8(output.stdout).map_err(|_| ())
 }

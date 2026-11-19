@@ -46,7 +46,8 @@ def discover():
     return candidates
 
 
-DATA = Path.home() / ".local/share/screenguard-face"
+# BeauCold passes its face folder; standalone runs use the default location.
+DATA = Path(os.environ.get("BEAUCOLD_FACE_DIR") or Path.home() / ".local/share/beaucold-face")
 PROFILE = DATA / "face.npy"
 MIN_SIMILARITY = 0.50
 

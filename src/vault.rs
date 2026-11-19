@@ -60,7 +60,7 @@ fn validate(p: &AppPaths, path: &Path, exists: bool) -> Result<PathBuf> {
     for part in rel.components() {
         if [b".screenguard-original-".as_slice(), b".screenguard-restore-"].iter()
             .any(|prefix| part.as_os_str().as_bytes().starts_with(prefix)) {
-            return Err("ScreenGuard backup and restore directories are reserved.".into());
+            return Err("BeauCold backup and restore directories are reserved.".into());
         }
         base.push(part);
         match fs::symlink_metadata(&base) {
@@ -76,7 +76,7 @@ fn validate(p: &AppPaths, path: &Path, exists: bool) -> Result<PathBuf> {
     }
     for reserved in [&p.config_dir, &p.data_dir] {
         if base.starts_with(reserved) || reserved.starts_with(&base) {
-            return Err("ScreenGuard storage and its parent directories are reserved.".into());
+            return Err("BeauCold storage and its parent directories are reserved.".into());
         }
     }
     Ok(base)
@@ -214,7 +214,7 @@ fn run(cmd: &mut Command) -> Result<()> {
 }
 
 fn tar() -> Command {
-    let mut cmd = Command::new("/bin/tar");
+    let mut cmd = Command::new(crate::tools::path("tar"));
     cmd.env_remove("TAR_OPTIONS");
     cmd
 }
@@ -255,7 +255,7 @@ fn cipher(input: &mut File, output: &mut File, pass: &str) -> Result<()> {
         .map_err(err)?;
     drop(writer);
     let fd = reader.as_raw_fd();
-    let mut cmd = Command::new("/usr/bin/openssl");
+    let mut cmd = Command::new(crate::tools::path("openssl"));
     cmd.args([
         "enc",
         "-aes-256-cbc",

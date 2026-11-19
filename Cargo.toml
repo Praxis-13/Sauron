@@ -1,9 +1,15 @@
 [package]
-name = "screenguard"
-version = "0.1.0"
+name = "beaucold"
+version = "0.2.0-alpha"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"
+
+# The executable keeps its original name: installed copies update themselves by
+# downloading an archive with a `screenguard` member and checking its --version.
+[[bin]]
+name = "screenguard"
+path = "src/main.rs"
 
 [dependencies]
 # Use only the tiny-skia software renderer.
@@ -14,3 +20,5 @@ libc = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Pin <1.9 because zeroize 1.9.x requires edition2024 / rustc 1.85
 zeroize = ">=1.7, <1.9"
+# Verifies release signatures before an update is installed.
+ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["std"] }

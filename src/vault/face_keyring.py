@@ -9,6 +9,7 @@ except ImportError:
     sys.exit("Face unlock needs python3-secretstorage and a desktop Secret Service keyring.")
 
 def main(action, vault):
+    # The lookup key keeps its original value so saved passwords keep working.
     attributes = {"application": "ScreenGuard", "purpose": "face-unlock", "vault": vault}
     with secretstorage.dbus_init() as bus:
         try:
@@ -23,7 +24,7 @@ def main(action, vault):
             sys.exit("The desktop keyring is locked.")
         if action == "store":
             value = sys.stdin.buffer.read()
-            collection.create_item("ScreenGuard directory password", attributes, value, replace=True)
+            collection.create_item("BeauCold directory password", attributes, value, replace=True)
             return
         items = list(collection.search_items(attributes))
         if action == "forget":

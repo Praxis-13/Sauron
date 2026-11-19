@@ -8,3 +8,6 @@
 # Python cache
 __pycache__/
 *.py[cod]
+
+# Release signing keys must never be committed
+*.pem

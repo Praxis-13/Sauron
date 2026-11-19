@@ -6,8 +6,8 @@ const RECOGNIZER: &str = include_str!("../../face_unlock.py");
 const KEYRING: &str = include_str!("face_keyring.py");
 
 fn recognize(p: &AppPaths, action: &str) -> Result<()> {
-    let python = p.home_dir.join(".local/share/screenguard-face/venv/bin/python");
-    let output = Command::new(python).env("HOME", &p.home_dir).args(["-I", "-c", RECOGNIZER, action])
+    let python = p.face_dir.join("venv/bin/python");
+    let output = Command::new(python).env("HOME", &p.home_dir).env("BEAUCOLD_FACE_DIR", &p.face_dir).args(["-I", "-c", RECOGNIZER, action])
         .stdin(Stdio::null()).output()
         .map_err(|e| format!("Cannot start the face recognition environment: {e}"))?;
     if output.status.success() { return Ok(()); }
@@ -16,7 +16,7 @@ fn recognize(p: &AppPaths, action: &str) -> Result<()> {
 }
 
 fn profile(p: &AppPaths) -> PathBuf {
-    p.home_dir.join(".local/share/screenguard-face/face.npy")
+    p.face_dir.join("face.npy")
 }
 
 pub fn enrolled(p: &AppPaths) -> bool {
@@ -66,7 +66,7 @@ fn directories(p: &AppPaths) -> Result<Vec<PathBuf>> {
 }
 
 fn keyring(p: &AppPaths, action: &str, input: Option<&str>) -> Result<Zeroizing<String>> {
-    let mut child = Command::new("/usr/bin/python3")
+    let mut child = Command::new(crate::tools::path("python3"))
         .args(["-I", "-c", KEYRING, action]).arg(&p.vault_dir)
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(err)?;

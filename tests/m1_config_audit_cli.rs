@@ -8,9 +8,9 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use screenguard::audit::{AuditError, AuditLogger, DEFAULT_MAX_BYTES};
-use screenguard::cli::{parse_cli_args, CliAction, Tab};
-use screenguard::config::{AppPaths, Config, ConfigError, SecurityPreset, ThemeMode};
+use beaucold::audit::{AuditError, AuditLogger, DEFAULT_MAX_BYTES};
+use beaucold::cli::{parse_cli_args, CliAction, Tab};
+use beaucold::config::{AppPaths, Config, ConfigError, SecurityPreset, ThemeMode};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -66,20 +66,20 @@ fn config_paths_from_home() {
     let paths = AppPaths::from_home(home.clone());
 
     assert_eq!(paths.home_dir, home);
-    assert_eq!(paths.config_dir, home.join(".config/screenguard"));
-    assert_eq!(paths.data_dir, home.join(".local/share/screenguard"));
-    assert_eq!(paths.vault_dir, home.join(".local/share/screenguard/vault"));
+    assert_eq!(paths.config_dir, home.join(".config/beaucold"));
+    assert_eq!(paths.data_dir, home.join(".local/share/beaucold"));
+    assert_eq!(paths.vault_dir, home.join(".local/share/beaucold/vault"));
     assert_eq!(
         paths.settings_file,
-        home.join(".config/screenguard/settings.ini")
+        home.join(".config/beaucold/settings.ini")
     );
     assert_eq!(
         paths.audit_log,
-        home.join(".local/share/screenguard/audit.log")
+        home.join(".local/share/beaucold/audit.log")
     );
     assert_eq!(
         paths.manifest_file,
-        home.join(".local/share/screenguard/vault/manifest.ini")
+        home.join(".local/share/beaucold/vault/manifest.ini")
     );
 }
 
@@ -382,7 +382,7 @@ fn audit_refuses_symlink_parent_and_ancestor() {
         logger2.log_event("EV", "det"),
         Err(AuditError::SymlinkDetected(_))
     ));
-    assert!(!share_target.join("screenguard").exists());
+    assert!(!share_target.join("beaucold").exists());
 }
 
 #[test]
@@ -762,9 +762,9 @@ fn config_load_with_fallback_still_refuses_symlinks_and_non_files() {
     let tmp2 = TestDir::new("cfg_fb_sym_anc");
     let paths2 = AppPaths::from_home(tmp2.path().to_path_buf());
     let real_dot_cfg = tmp2.path().join("real_dot_cfg");
-    fs::create_dir_all(real_dot_cfg.join("screenguard")).unwrap();
+    fs::create_dir_all(real_dot_cfg.join("beaucold")).unwrap();
     fs::write(
-        real_dot_cfg.join("screenguard/settings.ini"),
+        real_dot_cfg.join("beaucold/settings.ini"),
         b"theme=light\n",
     )
     .unwrap();

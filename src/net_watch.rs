@@ -20,28 +20,46 @@ pub struct Peer {
     pub remote: u16,
     pub local_ip: IpAddr,
     pub local: u16,
+    /// True when this machine opened the connection (reverse VNC, remote-support tools).
+    pub outbound: bool,
 }
 
 impl Peer {
     pub fn detail(&self) -> String {
+        let remote = std::net::SocketAddr::new(self.ip, self.remote);
         if self.remote == 0 {
             format!("{}  {}  (x11vnc log)", self.protocol, self.ip)
+        } else if self.outbound {
+            format!("{} :{} -> {} (outgoing)", self.protocol, self.local, remote)
         } else {
-            format!(
-                "{} {} -> :{}",
-                self.protocol,
-                std::net::SocketAddr::new(self.ip, self.remote),
-                self.local
-            )
+            format!("{} {} -> :{}", self.protocol, remote, self.local)
         }
     }
+}
 
-    pub fn allow_key(&self) -> String {
-        format!(
-            "{}:{}/[{}]:{}",
-            self.local_ip, self.local, self.ip, self.remote
-        )
-    }
+/// Inbound services are matched on this machine's listening port.
+fn inbound(c: &Config, local: u16) -> Option<&'static str> {
+    Some(match local {
+        5900..=5999 if c.watch_vnc => "VNC",
+        22 if c.watch_ssh => "SSH",
+        3389 if c.watch_rdp => "RDP",
+        11100 if c.watch_tools => "Veyon",
+        4000 if c.watch_tools => "NoMachine",
+        _ if c.custom_ports.contains_key(&local) => "Custom TCP",
+        _ => return None,
+    })
+}
+
+/// Tools that push the screen out from this machine are matched on the remote port.
+fn outbound(c: &Config, remote: u16) -> Option<&'static str> {
+    Some(match remote {
+        5500 if c.watch_vnc => "Reverse VNC",
+        789 if c.watch_tools => "Epoptes",
+        5938 if c.watch_tools => "TeamViewer",
+        7070 if c.watch_tools => "AnyDesk",
+        21115..=21119 if c.watch_tools => "RustDesk",
+        _ => return None,
+    })
 }
 
 fn normalize_ip(ip: IpAddr) -> IpAddr {
@@ -129,7 +147,6 @@ pub struct Watch {
     seen: BTreeSet<Peer>,
     tables: [BTreeSet<Peer>; 2],
     pub unavailable: [bool; 2],
-    allowed: BTreeSet<Peer>,
     unpaired_sockets: BTreeMap<IpAddr, VecDeque<Instant>>,
     unpaired_logs: BTreeMap<IpAddr, VecDeque<Instant>>,
     log: Option<(u64, u64, u64)>,
@@ -138,32 +155,12 @@ pub struct Watch {
 }
 
 impl Watch {
-    pub fn allow(&mut self, peer: Peer) {
-        self.allowed.insert(peer);
-    }
-
-    pub fn revoke(&mut self, peer: &Peer) -> bool {
-        self.allowed.remove(peer)
-    }
-
-    pub fn allowed(&self) -> &BTreeSet<Peer> {
-        &self.allowed
-    }
-
-    pub fn is_allowed(&self, peer: &Peer) -> bool {
-        self.allowed.contains(peer)
-            || self
-                .allowed
-                .iter()
-                .any(|a| a.remote == 0 && a.protocol == peer.protocol && a.ip == peer.ip)
-    }
-
     pub fn poll(&mut self, c: &Config) -> Vec<Peer> {
         self.poll_paths(
             c,
             Path::new("/proc/net/tcp"),
             Path::new("/proc/net/tcp6"),
-            Path::new("/var/log/x11vnc.log"),
+            &c.vnc_log,
             Instant::now(),
         )
     }
@@ -191,12 +188,10 @@ impl Watch {
                     ) else {
                         continue;
                     };
-                    let protocol = match local {
-                        5900..=5999 if c.watch_vnc => "VNC",
-                        22 if c.watch_ssh => "SSH",
-                        3389 if c.watch_rdp => "RDP",
-                        _ if c.custom_ports.contains_key(&local) => "Custom TCP",
-                        _ => continue,
+                    let (protocol, outbound) = match (inbound(c, local), outbound(c, remote)) {
+                        (Some(name), _) => (name, false),
+                        (None, Some(name)) => (name, true),
+                        (None, None) => continue,
                     };
                     table.insert(Peer {
                         protocol,
@@ -204,6 +199,7 @@ impl Watch {
                         remote,
                         local_ip,
                         local,
+                        outbound,
                     });
                 }
             } else {
@@ -271,9 +267,7 @@ impl Watch {
                     .or_default()
                     .push_back(now);
             }
-            if !self.is_allowed(&peer) {
-                events.push(peer);
-            }
+            events.push(peer);
         }
 
         for ip in log_ips {
@@ -286,11 +280,10 @@ impl Watch {
                 remote: 0,
                 local_ip: unspecified_for(ip),
                 local: 5900,
+                outbound: false,
             };
             self.unpaired_logs.entry(ip).or_default().push_back(now);
-            if !self.is_allowed(&peer) {
-                events.push(peer);
-            }
+            events.push(peer);
         }
 
         self.started = true;
@@ -379,24 +372,38 @@ mod tests {
     }
 
     #[test]
-    fn unit_peer_allow_key_formats_v4_and_v6() {
-        let v4 = Peer {
-            protocol: "VNC",
-            ip: [127, 0, 0, 1].into(),
-            remote: 45906,
-            local_ip: [127, 0, 0, 1].into(),
-            local: 5906,
-        };
-        assert_eq!(v4.allow_key(), "127.0.0.1:5906/[127.0.0.1]:45906");
+    fn unit_classifies_inbound_listeners_and_outbound_screen_senders() {
+        let c = Config::default();
+        assert_eq!(inbound(&c, 5901), Some("VNC"));
+        assert_eq!(inbound(&c, 11100), Some("Veyon"));
+        assert_eq!(inbound(&c, 4000), Some("NoMachine"));
+        assert_eq!(inbound(&c, 22), None);
+        assert_eq!(outbound(&c, 5500), Some("Reverse VNC"));
+        assert_eq!(outbound(&c, 789), Some("Epoptes"));
+        assert_eq!(outbound(&c, 5938), Some("TeamViewer"));
+        assert_eq!(outbound(&c, 7070), Some("AnyDesk"));
+        assert_eq!(outbound(&c, 21117), Some("RustDesk"));
+        // Your own VNC viewer connecting out is not a sign of being watched.
+        assert_eq!(outbound(&c, 5900), None);
+        let off = Config { watch_tools: false, watch_vnc: false, ..Config::default() };
+        assert_eq!(inbound(&off, 11100), None);
+        assert_eq!(outbound(&off, 789), None);
+        assert_eq!(outbound(&off, 5500), None);
+    }
 
-        let v6 = Peer {
-            protocol: "VNC",
-            ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
-            remote: 45906,
-            local_ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
-            local: 5906,
+    #[test]
+    fn unit_peer_detail_shows_direction() {
+        let peer = Peer {
+            protocol: "Epoptes",
+            ip: [192, 0, 2, 9].into(),
+            remote: 789,
+            local_ip: [10, 0, 0, 5].into(),
+            local: 40000,
+            outbound: true,
         };
-        assert_eq!(v6.allow_key(), "::1:5906/[::1]:45906");
+        assert_eq!(peer.detail(), "Epoptes :40000 -> 192.0.2.9:789 (outgoing)");
+        let inbound_peer = Peer { protocol: "VNC", remote: 51000, local: 5900, outbound: false, ..peer };
+        assert_eq!(inbound_peer.detail(), "VNC 192.0.2.9:51000 -> :5900");
     }
 
     #[test]

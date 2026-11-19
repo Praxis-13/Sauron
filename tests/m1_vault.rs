@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 
-use screenguard::config::AppPaths;
-use screenguard::vault::{self, Mode};
+use beaucold::config::AppPaths;
+use beaucold::vault::{self, Mode};
 use zeroize::Zeroizing;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -107,7 +107,7 @@ fn vault_path_validation_and_add_path_boundaries() {
     fs::create_dir_all(target.join("Inner")).unwrap();
     assert!(vault::add_path(&paths, &inter_sym.join("Inner").to_string_lossy(), &[]).is_err());
 
-    // Reject ~/.config, ~/.config/screenguard, ~/.local, ~/.local/share, ~/.local/share/screenguard, vault
+    // Reject ~/.config, ~/.config/beaucold, ~/.local, ~/.local/share, ~/.local/share/beaucold, vault
     for reserved in [
         home.join(".config"),
         paths.config_dir.clone(),
@@ -336,7 +336,7 @@ fn roundtrip(install: bool) {
     assert_eq!(fs::read(dir.join("note")).unwrap(), b"second");
     assert_eq!(fs::read(second.join("note")).unwrap(), b"another directory");
     run(Mode::Encrypt,"").unwrap();
-    let config = screenguard::config::Config {
+    let config = beaucold::config::Config {
         encrypt_dirs: vec![dir.clone(), second.clone()],
         ..Default::default()
     };
@@ -365,7 +365,7 @@ fn roundtrip(install: bool) {
     assert_eq!(fs::read(backup.join("note")).unwrap(), b"first");
     assert!(!vault::managed(&p, &dir));
     assert!(vault::managed(&p, &second));
-    assert_eq!(screenguard::config::Config::load(&p).unwrap().encrypt_dirs, vec![second.clone()]);
+    assert_eq!(beaucold::config::Config::load(&p).unwrap().encrypt_dirs, vec![second.clone()]);
     vault::remove_encryption(&p, &second, "updated").unwrap();
     assert_eq!(vault::count(&p), Ok(0));
     assert_eq!(fs::read(second.join("note")).unwrap(), b"another directory");
@@ -379,12 +379,12 @@ fn face_unlock_keyring_roundtrip() {
     let test_home = std::env::var_os("SCREENGUARD_TEST_KEYRING_HOME").expect("use disposable session");
     assert_eq!(std::env::var_os("HOME").as_ref(), Some(&test_home));
     let p = AppPaths::from_home(test_home.into());
-    let face = p.home_dir.join(".local/share/screenguard-face");
+    let face = p.face_dir.clone();
     let python = face.join("venv/bin/python");
     fs::create_dir_all(python.parent().unwrap()).unwrap();
     // Simulate only the camera. The keyring and gocryptfs are real.
     let camera = r#"#!/bin/sh
-if [ "$4" = enroll ]; then printf 'test profile' > "$HOME/.local/share/screenguard-face/face.npy"; fi
+if [ "$4" = enroll ]; then printf 'test profile' > "$BEAUCOLD_FACE_DIR/face.npy"; fi
 "#;
     fs::write(&python, camera).unwrap();
     fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use screenguard::config::Config;
-use screenguard::net_watch::{Peer, Watch};
+use beaucold::config::Config;
+use beaucold::net_watch::{Peer, Watch};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -117,8 +117,8 @@ fn net_watch_warns_only_after_connection_is_established() {
                 remote: 41001,
                 local_ip: IpAddr::V4(lip),
                 local: 5900,
+                outbound: false,
             },
-
         ]
     );
 
@@ -230,13 +230,11 @@ fn net_watch_ipv6_and_ipv4_mapped_normalization() {
     assert_eq!(ev[0].local_ip, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
     assert_eq!(ev[0].local, 5903);
     assert_eq!(ev[0].remote, 45906);
-    assert_eq!(ev[0].allow_key(), "127.0.0.1:5903/[127.0.0.1]:45906");
 
     assert_eq!(ev[1].ip, IpAddr::V6(Ipv6Addr::LOCALHOST));
     assert_eq!(ev[1].local_ip, IpAddr::V6(Ipv6Addr::LOCALHOST));
     assert_eq!(ev[1].local, 5902);
     assert_eq!(ev[1].remote, 45906);
-    assert_eq!(ev[1].allow_key(), "::1:5902/[::1]:45906");
 
     // Also test programmatic hex_v6 helper
     let mapped = Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc000, 0x022a);
@@ -528,90 +526,6 @@ fn net_watch_one_second_pairing_cache() {
     let ev_extra = w1.poll_paths(&cfg, &tcp, &tcp6, &log, t0 + Duration::from_millis(9300));
     assert_eq!(ev_extra.len(), 1);
     assert_eq!(ev_extra[0].remote, 0);
-}
-
-#[test]
-fn net_watch_session_allowlist_and_revoke() {
-    let tmp = TestDir::new("allowlist");
-    let (tcp, tcp6, log) = tmp.fixtures();
-    let cfg = Config::default();
-    let mut watch = Watch::default();
-    let t0 = Instant::now();
-    let lip = Ipv4Addr::new(127, 0, 0, 1);
-    let rip = Ipv4Addr::new(127, 0, 0, 1);
-
-    assert!(watch.poll_paths(&cfg, &tcp, &tcp6, &log, t0).is_empty());
-
-    // First connection on 5906:45906
-    write_proc(
-        &tcp,
-        &[proc_row(0, &hex_v4(lip, 5906), &hex_v4(rip, 45906), "01")],
-    );
-    let ev = watch.poll_paths(&cfg, &tcp, &tcp6, &log, t0 + Duration::from_millis(100));
-    assert_eq!(ev.len(), 1);
-    assert_eq!(ev[0].allow_key(), "127.0.0.1:5906/[127.0.0.1]:45906");
-
-    // Allow peer, close socket, then reconnect on same tuple + log line within 1s -> both suppressed!
-    watch.allow(ev[0].clone());
-    assert_eq!(watch.allowed().len(), 1);
-    write_proc(&tcp, &[]);
-    assert!(watch
-        .poll_paths(&cfg, &tcp, &tcp6, &log, t0 + Duration::from_millis(200))
-        .is_empty());
-
-    write_proc(
-        &tcp,
-        &[proc_row(0, &hex_v4(lip, 5906), &hex_v4(rip, 45906), "01")],
-    );
-    fs::write(&log, "Got connection from client 127.0.0.1\n").unwrap();
-    assert!(watch
-        .poll_paths(&cfg, &tcp, &tcp6, &log, t0 + Duration::from_millis(300))
-        .is_empty());
-
-    // Different remote port still alerts
-    write_proc(
-        &tcp,
-        &[proc_row(0, &hex_v4(lip, 5906), &hex_v4(rip, 45907), "01")],
-    );
-    let ev_diff_port = watch.poll_paths(&cfg, &tcp, &tcp6, &log, t0 + Duration::from_millis(500));
-    assert_eq!(ev_diff_port.len(), 1);
-    assert_eq!(ev_diff_port[0].remote, 45907);
-
-    // Revoke restores alerts for original tuple
-    assert!(watch.revoke(&ev[0]));
-    assert!(watch.allowed().is_empty());
-    write_proc(&tcp, &[]);
-    watch.poll_paths(&cfg, &tcp, &tcp6, &log, t0 + Duration::from_millis(600));
-    write_proc(
-        &tcp,
-        &[proc_row(0, &hex_v4(lip, 5906), &hex_v4(rip, 45906), "01")],
-    );
-    assert_eq!(
-        watch
-            .poll_paths(&cfg, &tcp, &tcp6, &log, t0 + Duration::from_millis(700))
-            .len(),
-        1
-    );
-
-    // Allowlisting a log-only peer (remote == 0) suppresses both log lines and VNC sockets for that IP
-    let log_peer = Peer {
-        protocol: "VNC",
-        ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77)),
-        remote: 0,
-        local_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        local: 5900,
-    };
-    let sock_peer = Peer {
-        protocol: "VNC",
-        ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77)),
-        remote: 51111,
-        local_ip: IpAddr::V4(lip),
-        local: 5900,
-    };
-    watch.allow(log_peer.clone());
-    assert!(watch.is_allowed(&log_peer));
-    assert!(watch.is_allowed(&sock_peer));
-    assert_ne!(log_peer, sock_peer);
 }
 
 #[test]

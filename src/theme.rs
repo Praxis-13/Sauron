@@ -2,7 +2,7 @@ use iced::{
     widget::{button, container},
     Border, Color, Theme,
 };
-use screenguard::config::ThemeMode;
+use beaucold::config::ThemeMode;
 pub fn rgb(n: u32) -> Color {
     Color::from_rgb8((n >> 16) as u8, (n >> 8) as u8, n as u8)
 }

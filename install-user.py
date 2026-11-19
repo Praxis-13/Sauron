@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the release build and start ScreenGuard at each graphical login."""
+"""Install the release build and start BeauCold at each graphical login."""
 import os
 from pathlib import Path
 import shutil
@@ -38,13 +38,16 @@ def exec_argument(path):
 def main():
     release = Path(__file__).resolve().parent / "target/release/screenguard"
     binary = xdg_dir("XDG_DATA_HOME", ".local/share") / "screenguard-app/bin/screenguard"
-    entry = xdg_dir("XDG_CONFIG_HOME", ".config") / "autostart/screenguard-rust.desktop"
-    desktop = ("[Desktop Entry]\nType=Application\nName=ScreenGuard\n"
+    autostart = xdg_dir("XDG_CONFIG_HOME", ".config") / "autostart"
+    entry = autostart / "beaucold.desktop"
+    desktop = ("[Desktop Entry]\nType=Application\nName=BeauCold\n"
                f"Exec=/usr/bin/env SCREENGUARD_LOGIN=1 {exec_argument(binary)} --gui\n"
                "Terminal=false\n")
     with release.open("rb") as source:
         atomic_install(binary, 0o755, lambda out: shutil.copyfileobj(source, out))
     atomic_install(entry, 0o644, lambda out: out.write(desktop.encode()))
+    # Remove the entry from before the rename so BeauCold does not start twice.
+    (autostart / "screenguard-rust.desktop").unlink(missing_ok=True)
     print(f"Installed {binary}\nSign-in entry {entry}")
 
 

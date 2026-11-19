@@ -18,25 +18,36 @@ pub struct AppPaths {
     pub settings_file: PathBuf,
     pub audit_log: PathBuf,
     pub manifest_file: PathBuf,
+    /// Face-unlock environment, models and profile.
+    pub face_dir: PathBuf,
 }
+
+/// Folder names used before the BeauCold rename, moved on first start.
+const LEGACY_CONFIG: &str = ".config/screenguard";
+const LEGACY_DATA: &str = ".local/share/screenguard";
+const LEGACY_FACE: &str = ".local/share/screenguard-face";
 
 impl AppPaths {
     pub fn from_home(home: PathBuf) -> Self {
-        let config_dir = home.join(".config").join("screenguard");
-        let data_dir = home.join(".local").join("share").join("screenguard");
-        let vault_dir = data_dir.join("vault");
-        let settings_file = config_dir.join("settings.ini");
-        let audit_log = data_dir.join("audit.log");
-        let manifest_file = vault_dir.join("manifest.ini");
+        Self::with_dirs(
+            home.clone(),
+            home.join(".config").join("beaucold"),
+            home.join(".local").join("share").join("beaucold"),
+            home.join(".local").join("share").join("beaucold-face"),
+        )
+    }
 
+    fn with_dirs(home: PathBuf, config_dir: PathBuf, data_dir: PathBuf, face_dir: PathBuf) -> Self {
+        let vault_dir = data_dir.join("vault");
         Self {
             home_dir: home,
+            settings_file: config_dir.join("settings.ini"),
+            audit_log: data_dir.join("audit.log"),
+            manifest_file: vault_dir.join("manifest.ini"),
             config_dir,
             data_dir,
             vault_dir,
-            settings_file,
-            audit_log,
-            manifest_file,
+            face_dir,
         }
     }
 
@@ -53,7 +64,65 @@ impl AppPaths {
         }
         Ok(Self::from_home(home))
     }
+
+    /// Move ScreenGuard-era folders to their BeauCold names.
+    ///
+    /// Each folder is renamed within its own parent, so inodes, permissions and
+    /// the vault's recorded identities are unchanged. While an encrypted folder
+    /// is unlocked the move is postponed and this run keeps the old folders.
+    /// Returns the paths to use and messages for the user.
+    pub fn migrate_legacy(self) -> (Self, Vec<String>) {
+        let mounts = fs::read_to_string("/proc/self/mountinfo").ok();
+        self.migrate_with(mounts.as_deref())
+    }
+
+    fn migrate_with(self, mountinfo: Option<&str>) -> (Self, Vec<String>) {
+        let mut notes = Vec::new();
+        // Unknown mount state counts as busy: never move storage that may be in use.
+        let busy = mountinfo.map_or(true, vault_mounted);
+        let home = self.home_dir.clone();
+        let mut pick = |legacy: &str, new: PathBuf| -> PathBuf {
+            let old = home.join(legacy);
+            let old_is_dir = fs::symlink_metadata(&old).map(|m| m.is_dir()).unwrap_or(false);
+            if !old_is_dir {
+                return new;
+            }
+            if fs::symlink_metadata(&new).is_ok() {
+                notes.push(format!("Old ScreenGuard folder left in place: {}. BeauCold uses {}.", old.display(), new.display()));
+                return new;
+            }
+            if busy {
+                notes.push(format!("Encrypted folders are unlocked, so {} keeps its old name until a later start.", old.display()));
+                return old;
+            }
+            match fs::rename(&old, &new) {
+                Ok(()) => {
+                    notes.push(format!("Moved {} to {}.", old.display(), new.display()));
+                    new
+                }
+                Err(e) => {
+                    notes.push(format!("Could not move {} ({e}); using it for now.", old.display()));
+                    old
+                }
+            }
+        };
+        let config_dir = pick(LEGACY_CONFIG, self.config_dir);
+        let data_dir = pick(LEGACY_DATA, self.data_dir);
+        let face_dir = pick(LEGACY_FACE, self.face_dir);
+        (Self::with_dirs(home, config_dir, data_dir, face_dir), notes)
+    }
 }
+
+/// True when any BeauCold gocryptfs view (tagged `sg-…`) is mounted.
+fn vault_mounted(mountinfo: &str) -> bool {
+    mountinfo.lines().any(|line| {
+        let Some((_, tail)) = line.split_once(" - ") else { return false };
+        let mut fields = tail.split_whitespace();
+        fields.next() == Some("fuse.gocryptfs") && fields.next().is_some_and(|source| source.starts_with("sg-"))
+    })
+}
+
+pub const DEFAULT_VNC_LOG: &str = "/var/log/x11vnc.log";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeMode {
@@ -103,6 +172,12 @@ pub struct Config {
     pub watch_vnc: bool,
     pub watch_ssh: bool,
     pub watch_rdp: bool,
+    /// Classroom and remote-support tools (Veyon, Epoptes, NoMachine, TeamViewer, AnyDesk, RustDesk).
+    pub watch_tools: bool,
+    /// Look for running screen-sharing programs in /proc.
+    pub watch_processes: bool,
+    /// Server log read for VNC viewer connections.
+    pub vnc_log: PathBuf,
     pub auto_alert_modal: bool,
     pub encrypt_dirs: Vec<PathBuf>,
 }
@@ -118,6 +193,9 @@ impl Default for Config {
             watch_vnc: true,
             watch_ssh: false,
             watch_rdp: false,
+            watch_tools: true,
+            watch_processes: true,
+            vnc_log: PathBuf::from(DEFAULT_VNC_LOG),
             auto_alert_modal: true,
             encrypt_dirs: Vec::new(),
         }
@@ -181,18 +259,24 @@ impl Config {
                 self.watch_ssh = false;
                 self.watch_rdp = false;
                 self.auto_alert_modal = false;
+                self.watch_tools = true;
+                self.watch_processes = true;
             }
             SecurityPreset::Normal => {
                 self.watch_vnc = true;
                 self.watch_ssh = false;
                 self.watch_rdp = false;
                 self.auto_alert_modal = true;
+                self.watch_tools = true;
+                self.watch_processes = true;
             }
             SecurityPreset::Strict => {
                 self.watch_vnc = true;
                 self.watch_ssh = true;
                 self.watch_rdp = true;
                 self.auto_alert_modal = true;
+                self.watch_tools = true;
+                self.watch_processes = true;
             }
             SecurityPreset::Custom => {}
         }
@@ -204,10 +288,11 @@ impl Config {
             self.watch_ssh,
             self.watch_rdp,
             self.auto_alert_modal,
+            self.watch_tools && self.watch_processes,
         ) {
-            (true, false, false, false) => SecurityPreset::Relaxed,
-            (true, false, false, true) => SecurityPreset::Normal,
-            (true, true, true, true) => SecurityPreset::Strict,
+            (true, false, false, false, true) => SecurityPreset::Relaxed,
+            (true, false, false, true, true) => SecurityPreset::Normal,
+            (true, true, true, true, true) => SecurityPreset::Strict,
             _ => SecurityPreset::Custom,
         };
     }
@@ -323,6 +408,9 @@ impl Config {
         let mut parsed_watch_ssh: Option<bool> = None;
         let mut parsed_watch_rdp: Option<bool> = None;
         let mut parsed_auto_alert_modal: Option<bool> = None;
+        let mut parsed_watch_tools: Option<bool> = None;
+        let mut parsed_watch_processes: Option<bool> = None;
+        let mut parsed_vnc_log: Option<PathBuf> = None;
         let mut parsed_encrypt_dirs: Option<Vec<PathBuf>> = None;
 
         for (idx, mut line_bytes) in content.split(|&b| b == b'\n').enumerate() {
@@ -412,6 +500,24 @@ impl Config {
                     }
                     Err(err) => return Err(err),
                 },
+                "watch_tools" => match parse_bool(val_bytes, line_num) {
+                    Ok(v) => parsed_watch_tools = Some(v),
+                    Err(err) if lenient => warnings.push(format!("{err}; using default watch_tools")),
+                    Err(err) => return Err(err),
+                },
+                "watch_processes" => match parse_bool(val_bytes, line_num) {
+                    Ok(v) => parsed_watch_processes = Some(v),
+                    Err(err) if lenient => warnings.push(format!("{err}; using default watch_processes")),
+                    Err(err) => return Err(err),
+                },
+                "vnc_log" => match std::str::from_utf8(trim_ascii_bytes(val_bytes))
+                    .map_err(|_| "vnc_log must be UTF-8")
+                    .and_then(|v| Self::valid_vnc_log(v).map(|_| PathBuf::from(v)))
+                    .map_err(|message| ConfigError::Parse { line: line_num, message: message.into() }) {
+                    Ok(v) => parsed_vnc_log = Some(v),
+                    Err(err) if lenient => warnings.push(format!("{err}; using default vnc_log")),
+                    Err(err) => return Err(err),
+                },
                 "auto_alert_modal" => match parse_bool(val_bytes, line_num) {
                     Ok(v) => parsed_auto_alert_modal = Some(v),
                     Err(err) if lenient => {
@@ -456,11 +562,28 @@ impl Config {
         if let Some(v) = parsed_auto_alert_modal {
             cfg.auto_alert_modal = v;
         }
+        if let Some(v) = parsed_watch_tools {
+            cfg.watch_tools = v;
+        }
+        if let Some(v) = parsed_watch_processes {
+            cfg.watch_processes = v;
+        }
+        if let Some(v) = parsed_vnc_log {
+            cfg.vnc_log = v;
+        }
         if let Some(dirs) = parsed_encrypt_dirs {
             cfg.encrypt_dirs = dirs;
         }
         cfg.sync_preset_from_toggles();
         Ok((cfg, warnings))
+    }
+
+    /// The x11vnc log must be an absolute, single-line path.
+    pub fn valid_vnc_log(path: &str) -> Result<(), &'static str> {
+        if !path.starts_with('/') || path.len() > 4096 || path.chars().any(char::is_control) || path.trim() != path {
+            return Err("vnc_log must be an absolute path on one line");
+        }
+        Ok(())
     }
 
     pub fn valid_port_label(label: &str) -> bool {
@@ -483,6 +606,11 @@ impl Config {
         out.extend_from_slice(format!("watch_vnc={}\n", self.watch_vnc).as_bytes());
         out.extend_from_slice(format!("watch_ssh={}\n", self.watch_ssh).as_bytes());
         out.extend_from_slice(format!("watch_rdp={}\n", self.watch_rdp).as_bytes());
+        out.extend_from_slice(format!("watch_tools={}\n", self.watch_tools).as_bytes());
+        out.extend_from_slice(format!("watch_processes={}\n", self.watch_processes).as_bytes());
+        let log = self.vnc_log.to_str().filter(|v| Self::valid_vnc_log(v).is_ok())
+            .ok_or_else(|| ConfigError::InvalidPath("vnc_log must be an absolute path on one line".into()))?;
+        out.extend_from_slice(format!("vnc_log={log}\n").as_bytes());
         out.extend_from_slice(format!("auto_alert_modal={}\n", self.auto_alert_modal).as_bytes());
         out.extend_from_slice(b"encrypt_dirs=");
 
@@ -848,6 +976,36 @@ fn parse_encrypt_dirs(val: &[u8], line: usize) -> Result<Vec<PathBuf>, ConfigErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_migrates_legacy_folders_unless_a_vault_is_mounted() {
+        let tmp = UnitTempDir::new("migrate");
+        let home = tmp.path.clone();
+        for legacy in [LEGACY_CONFIG, LEGACY_DATA, LEGACY_FACE] {
+            fs::create_dir_all(home.join(legacy)).unwrap();
+            fs::write(home.join(legacy).join("marker"), legacy).unwrap();
+        }
+        let mounted = "40 30 0:50 / /home/u/Private rw - fuse.gocryptfs sg-abc rw\n";
+        let (paths, notes) = AppPaths::from_home(home.clone()).migrate_with(Some(mounted));
+        assert_eq!(paths.config_dir, home.join(LEGACY_CONFIG));
+        assert_eq!(paths.vault_dir, home.join(LEGACY_DATA).join("vault"));
+        assert_eq!(notes.len(), 3);
+        let (unknown, _) = AppPaths::from_home(home.clone()).migrate_with(None);
+        assert_eq!(unknown.data_dir, home.join(LEGACY_DATA));
+
+        let (paths, notes) = AppPaths::from_home(home.clone()).migrate_with(Some(""));
+        assert_eq!(paths, AppPaths::from_home(home.clone()));
+        assert_eq!(notes.len(), 3);
+        assert_eq!(fs::read_to_string(paths.data_dir.join("marker")).unwrap(), LEGACY_DATA);
+        assert_eq!(fs::read_to_string(paths.face_dir.join("marker")).unwrap(), LEGACY_FACE);
+        assert!(!home.join(LEGACY_CONFIG).exists());
+
+        // Both present: keep the new folder and leave the old one alone.
+        fs::create_dir_all(home.join(LEGACY_CONFIG)).unwrap();
+        let (paths, notes) = AppPaths::from_home(home.clone()).migrate_with(Some(""));
+        assert_eq!(paths.config_dir, home.join(".config/beaucold"));
+        assert_eq!(notes.len(), 1);
+    }
     use std::os::unix::fs::symlink;
     use std::time::{SystemTime, UNIX_EPOCH};
 
