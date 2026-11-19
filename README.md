@@ -155,7 +155,9 @@ The app has three tabs:
 | --- | --- |
 | **Monitor** | Live feed of alerts, detector switches, test alert |
 | **Vault** | Pick folders to encrypt, lock and unlock them, review backups |
-| **Settings** | Security level, custom port rules, x11vnc log location, theme, gocryptfs, face unlock, password, updates |
+
+The window follows macOS conventions: a sidebar, grouped settings, and its own title bar with close, minimize and zoom buttons (double-click the title bar to zoom; drag the corner grip to resize). Animations run only while the window has focus, and **Reduce motion** in Settings turns them off.
+| **Settings** | Security level, custom port rules, x11vnc log location, appearance, reduce motion, gocryptfs, face unlock, password, updates |
 
 > **Note:** logging out does **not** lock your encrypted folders. Use **Lock directories** in the Vault tab when you're done.
 
@@ -253,7 +255,7 @@ The publish job refuses to run without both, and checks that they belong togethe
 
 ## 📄 License
 
-BeauCold is released under the [MIT License](LICENSE).
+BeauCold is released under the [MIT License](LICENSE). Its interface icons come from [Tabler Icons](https://tabler.io/icons), also MIT licensed ([license](assets/icons/LICENSE)).
 
 You're free to use, modify, and share the code, in any project, as long as you **keep the copyright notice crediting SolarianDuck and the BeauCold contributors**. That's all we ask. 🙌
 

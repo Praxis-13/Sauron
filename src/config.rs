@@ -196,6 +196,8 @@ pub struct Config {
     /// Server log read for VNC viewer connections.
     pub vnc_log: PathBuf,
     pub auto_alert_modal: bool,
+    /// Turn interface animations off (accessibility and lowest CPU use).
+    pub reduce_motion: bool,
     pub encrypt_dirs: Vec<PathBuf>,
 }
 
@@ -214,6 +216,7 @@ impl Default for Config {
             watch_processes: true,
             vnc_log: PathBuf::from(DEFAULT_VNC_LOG),
             auto_alert_modal: true,
+            reduce_motion: false,
             encrypt_dirs: Vec::new(),
         }
     }
@@ -427,6 +430,7 @@ impl Config {
         let mut parsed_auto_alert_modal: Option<bool> = None;
         let mut parsed_watch_tools: Option<bool> = None;
         let mut parsed_watch_processes: Option<bool> = None;
+        let mut parsed_reduce_motion: Option<bool> = None;
         let mut parsed_vnc_log: Option<PathBuf> = None;
         let mut parsed_encrypt_dirs: Option<Vec<PathBuf>> = None;
 
@@ -527,6 +531,13 @@ impl Config {
                     }
                     Err(err) => return Err(err),
                 },
+                "reduce_motion" => match parse_bool(val_bytes, line_num) {
+                    Ok(v) => parsed_reduce_motion = Some(v),
+                    Err(err) if lenient => {
+                        warnings.push(format!("{err}; using default reduce_motion"))
+                    }
+                    Err(err) => return Err(err),
+                },
                 "watch_processes" => match parse_bool(val_bytes, line_num) {
                     Ok(v) => parsed_watch_processes = Some(v),
                     Err(err) if lenient => {
@@ -595,6 +606,9 @@ impl Config {
         if let Some(v) = parsed_watch_processes {
             cfg.watch_processes = v;
         }
+        if let Some(v) = parsed_reduce_motion {
+            cfg.reduce_motion = v;
+        }
         if let Some(v) = parsed_vnc_log {
             cfg.vnc_log = v;
         }
@@ -642,6 +656,7 @@ impl Config {
         out.extend_from_slice(format!("watch_rdp={}\n", self.watch_rdp).as_bytes());
         out.extend_from_slice(format!("watch_tools={}\n", self.watch_tools).as_bytes());
         out.extend_from_slice(format!("watch_processes={}\n", self.watch_processes).as_bytes());
+        out.extend_from_slice(format!("reduce_motion={}\n", self.reduce_motion).as_bytes());
         let log = self
             .vnc_log
             .to_str()

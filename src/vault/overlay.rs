@@ -280,6 +280,20 @@ fn finish_import(p: &AppPaths, path: &Path, pass: &str) -> Result<()> {
     sync_dir(&backup_dir)?;
     sync_dir(path.parent().unwrap())
 }
+/// Enrolled folders whose plaintext view is mounted right now.
+pub fn unlocked_dirs(p: &AppPaths) -> Result<std::collections::BTreeSet<PathBuf>> {
+    let mut open = std::collections::BTreeSet::new();
+    if !p.vault_dir.try_exists().map_err(err)? {
+        return Ok(open);
+    }
+    for path in registered(p)? {
+        if mounted(&path, &id(&path))? {
+            open.insert(path);
+        }
+    }
+    Ok(open)
+}
+
 pub(super) fn locked_count(p: &AppPaths) -> Result<usize> {
     if !p.vault_dir.try_exists().map_err(err)? {
         return Ok(0);

@@ -23,7 +23,9 @@ pub use installer::{executable as gocryptfs_path, install_gocryptfs};
 pub mod face;
 mod overlay;
 mod space;
-pub use overlay::{change_password, managed, removal_paths, remove_encryption, retained_backup};
+pub use overlay::{
+    change_password, managed, removal_paths, remove_encryption, retained_backup, unlocked_dirs,
+};
 
 type Result<T> = std::result::Result<T, String>;
 

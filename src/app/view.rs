@@ -1,0 +1,1573 @@
+//! The macOS-style interface: title bar, sidebar, Monitor, Vault, Settings and sheets.
+//!
+//! Animations are pure functions of time: each frame reads `App::clock` (or an
+//! event's own timestamp) and derives sizes, colors and offsets from it.
+use super::{App, FeedItem, Modal, Msg, Switch};
+use crate::{
+    icons::{icon, Icon},
+    layers::Layers,
+    theme::{
+        alpha, boxed, fill, ui_font, BarPaint, Btn, ButtonPaint, Colors, EntryPaint, Rail,
+        SwitchPaint,
+    },
+};
+use beaucold::{
+    cli::Tab,
+    config::{SecurityPreset, ThemeMode},
+    vault::{self, Mode},
+};
+use iced::{
+    alignment,
+    font::Weight,
+    mouse, theme,
+    widget::{
+        button, column, container, mouse_area, progress_bar, row, scrollable, text, text_input,
+        toggler, Column, Row, Space,
+    },
+    Alignment, Color, Element, Length,
+};
+use std::time::Instant;
+
+type El<'a> = Element<'a, Msg>;
+
+const SIDEBAR: f32 = 200.;
+const BAR: f32 = 38.;
+
+/// Which tile an alert belongs to, so that tile can flash.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Detector {
+    Programs,
+    Vnc,
+    Tools,
+    Sessions,
+    Ssh,
+    Rdp,
+    Custom,
+}
+
+impl Detector {
+    pub fn for_protocol(protocol: &str) -> Self {
+        match protocol {
+            "VNC" | "Reverse VNC" => Detector::Vnc,
+            "SSH" => Detector::Ssh,
+            "RDP" => Detector::Rdp,
+            "Custom TCP" => Detector::Custom,
+            _ => Detector::Tools,
+        }
+    }
+}
+
+fn ease_out(x: f32) -> f32 {
+    1. - (1. - x.clamp(0., 1.)).powi(3)
+}
+
+fn since(t: Instant, span: f32) -> f32 {
+    (t.elapsed().as_secs_f32() / span).min(1.)
+}
+
+fn label(s: impl ToString, size: u16, color: Color) -> iced::widget::Text<'static> {
+    text(s.to_string()).size(size).style(color)
+}
+
+fn strong(s: impl ToString, size: u16, color: Color) -> iced::widget::Text<'static> {
+    label(s, size, color).font(ui_font(Weight::Semibold))
+}
+
+fn mono(s: impl ToString, color: Color) -> iced::widget::Text<'static> {
+    text(s.to_string())
+        .size(12)
+        .style(color)
+        .font(iced::Font::with_name("DejaVu Sans Mono"))
+}
+
+fn fill_w() -> Space {
+    Space::with_width(Length::Fill)
+}
+
+fn hline(k: Colors) -> El<'static> {
+    container(Space::new(Length::Fill, 1))
+        .style(fill(k.separator, 0.))
+        .into()
+}
+
+fn btn<'a>(
+    k: Colors,
+    kind: Btn,
+    glyph: Option<Icon>,
+    s: &str,
+    msg: Option<Msg>,
+) -> iced::widget::Button<'a, Msg> {
+    let fg = match kind {
+        Btn::Primary | Btn::Destructive => Color::WHITE,
+        _ => k.text,
+    };
+    let mut content = Row::new().spacing(5).align_items(Alignment::Center);
+    if let Some(g) = glyph {
+        content = content.push(icon(g, 13).style(fg));
+    }
+    if !s.is_empty() {
+        content = content.push(text(s.to_owned()).size(13));
+    }
+    button(content)
+        .on_press_maybe(msg)
+        .padding([4, 12])
+        .style(theme::Button::Custom(Box::new(ButtonPaint(k, kind))))
+}
+
+fn switch<'a>(k: Colors, on: bool, size: u16, f: impl Fn(bool) -> Msg + 'a) -> El<'a> {
+    toggler(None, on, f)
+        .size(size)
+        .width(Length::Shrink)
+        .style(theme::Toggler::Custom(Box::new(SwitchPaint(k))))
+        .into()
+}
+
+fn field<'a>(k: Colors, placeholder: &str, value: &str) -> text_input::TextInput<'a, Msg> {
+    text_input(placeholder, value)
+        .size(13)
+        .padding([5, 8])
+        .style(theme::TextInput::Custom(Box::new(EntryPaint(k))))
+}
+
+fn segmented<'a>(k: Colors, options: Vec<(&'static str, Msg, bool)>) -> El<'a> {
+    let mut r = Row::new().spacing(2);
+    for (name, msg, on) in options {
+        r = r.push(
+            button(text(name).size(12))
+                .padding([3, 12])
+                .on_press(msg)
+                .style(theme::Button::Custom(Box::new(ButtonPaint(
+                    k,
+                    Btn::Segment(on),
+                )))),
+        );
+    }
+    container(r).padding(2).style(fill(k.track, 7.)).into()
+}
+
+/// Section caption above a grouped list.
+fn caption<'a>(k: Colors, s: &str) -> El<'a> {
+    container(strong(s, 12, k.secondary)).padding([0, 4]).into()
+}
+
+/// A rounded grouped list, with hairlines between rows.
+fn group<'a>(k: Colors, rows: Vec<El<'a>>) -> El<'a> {
+    let mut col = Column::new();
+    let n = rows.len();
+    for (i, r) in rows.into_iter().enumerate() {
+        col = col.push(r);
+        if i + 1 < n {
+            col = col.push(container(hline(k)).padding([0, 0, 0, 12]));
+        }
+    }
+    container(col)
+        .width(Length::Fill)
+        .style(fill(k.group, 10.))
+        .into()
+}
+
+fn setting<'a>(k: Colors, name: &str, detail: Option<String>, control: El<'a>) -> El<'a> {
+    let mut left = Column::new().spacing(2).push(label(name, 13, k.text));
+    if let Some(d) = detail {
+        left = left.push(label(d, 11, k.secondary));
+    }
+    row![left.width(Length::Fill), control]
+        .spacing(10)
+        .align_items(Alignment::Center)
+        .padding([8, 12])
+        .into()
+}
+
+fn dot(c: Color, size: f32) -> El<'static> {
+    container(Space::new(size, size))
+        .style(fill(c, size / 2.))
+        .into()
+}
+
+/// A circle of `size`, centered in a `frame` square.
+fn circle<'a>(frame: f32, size: f32, inner: El<'a>, look: container::Appearance) -> El<'a> {
+    container(
+        container(inner)
+            .width(size)
+            .height(size)
+            .center_x()
+            .center_y()
+            .style(look),
+    )
+    .width(frame)
+    .height(frame)
+    .center_x()
+    .center_y()
+    .into()
+}
+
+impl App {
+    fn k(&self) -> Colors {
+        Colors::new(self.appearance())
+    }
+
+    fn t(&self) -> f32 {
+        self.clock.elapsed().as_secs_f32()
+    }
+
+    fn motion(&self) -> bool {
+        !self.c.reduce_motion
+    }
+
+    pub(super) fn render(&self) -> El<'_> {
+        let k = self.k();
+        let (title, page) = match self.tab {
+            Tab::Monitor => ("Monitor", self.monitor(k)),
+            Tab::Vault => ("Vault", self.vault(k)),
+            Tab::Settings => ("Settings", self.settings(k)),
+        };
+        let slide = if self.motion() {
+            (1. - ease_out(since(self.tab_changed, 0.22))) * 10.
+        } else {
+            0.
+        };
+        let page =
+            scrollable(
+                container(page)
+                    .width(Length::Fill)
+                    .padding([16. + slide, 22., 18., 22.]),
+            )
+            .height(Length::Fill)
+            .style(theme::Scrollable::Custom(Box::new(Rail(k))));
+        let content = column![self.toolbar(k, title), hline(k), page, self.status_bar(k)]
+            .width(Length::Fill)
+            .height(Length::Fill);
+        let content = container(content).style(fill(k.window, 0.));
+        let base: El = container(row![
+            self.sidebar(k),
+            container(Space::new(1, Length::Fill)).style(fill(k.separator, 0.)),
+            content
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(boxed(k.window, k.separator, 1., 0.))
+        .into();
+        match &self.modal {
+            Some(m) => Element::new(Layers {
+                base,
+                dialog: self.sheet(k, m),
+            }),
+            None => base,
+        }
+    }
+
+    fn traffic_lights(&self, k: Colors) -> El<'_> {
+        let light = |color: u32, glyph: Icon, msg: Msg| -> El<'_> {
+            let mark: El = if self.traffic_hover {
+                icon(glyph, 9).style(alpha(Color::BLACK, 0.6)).into()
+            } else {
+                Space::new(0, 0).into()
+            };
+            button(container(mark).width(12).height(12).center_x().center_y())
+                .padding(0)
+                .width(12)
+                .height(12)
+                .on_press(msg)
+                .style(theme::Button::Custom(Box::new(ButtonPaint(
+                    k,
+                    Btn::Light(crate::theme::rgb(color)),
+                ))))
+                .into()
+        };
+        mouse_area(
+            row![
+                light(0xff5f57, Icon::X, Msg::Background),
+                light(0xfebc2e, Icon::Minus, Msg::Minimize),
+                light(0x28c840, Icon::Plus, Msg::ToggleMaximize),
+            ]
+            .spacing(8),
+        )
+        .on_enter(Msg::TrafficHover(true))
+        .on_exit(Msg::TrafficHover(false))
+        .into()
+    }
+
+    fn sidebar(&self, k: Colors) -> El<'_> {
+        let top = mouse_area(
+            container(self.traffic_lights(k))
+                .width(Length::Fill)
+                .height(BAR)
+                .padding([0, 14])
+                .center_y(),
+        )
+        .on_press(Msg::TitlePress);
+        let mut nav = Column::new().spacing(2).padding([6, 10]);
+        nav = nav.push(container(strong("BeauCold", 11, k.tertiary)).padding([4, 8]));
+        for (tab, glyph, name) in [
+            (Tab::Monitor, Icon::Radar, "Monitor"),
+            (Tab::Vault, Icon::Lock, "Vault"),
+            (Tab::Settings, Icon::Settings, "Settings"),
+        ] {
+            let on = self.tab == tab;
+            let fg = if on { Color::WHITE } else { k.text };
+            let mut item = row![
+                icon(glyph, 16).style(if on { Color::WHITE } else { k.accent }),
+                text(name).size(13).style(fg),
+                fill_w(),
+            ]
+            .spacing(8)
+            .align_items(Alignment::Center);
+            if tab == Tab::Monitor && self.unseen > 0 {
+                item = item.push(
+                    container(strong(self.unseen.min(99), 11, Color::WHITE))
+                        .padding([1, 6])
+                        .style(fill(k.danger, 8.)),
+                );
+            }
+            nav = nav.push(
+                button(item)
+                    .width(Length::Fill)
+                    .padding([5, 8])
+                    .on_press(Msg::Tab(tab))
+                    .style(theme::Button::Custom(Box::new(ButtonPaint(
+                        k,
+                        Btn::Nav(on),
+                    )))),
+            );
+        }
+        let footer = row![
+            icon(Icon::Snowflake, 20).style(k.accent),
+            column![
+                strong("BeauCold", 12, k.text),
+                label(
+                    format!("Version {}", beaucold::updates::installed()),
+                    11,
+                    k.secondary
+                )
+            ]
+            .spacing(1)
+        ]
+        .spacing(8)
+        .align_items(Alignment::Center)
+        .padding([12, 18]);
+        container(column![top, nav, Space::with_height(Length::Fill), footer])
+            .width(SIDEBAR)
+            .height(Length::Fill)
+            .style(fill(k.sidebar, 0.))
+            .into()
+    }
+
+    fn toolbar(&self, k: Colors, title: &str) -> El<'_> {
+        let (color, state) = if !self.active() {
+            (k.tertiary, "Paused".to_string())
+        } else if self.unseen > 0 {
+            (
+                k.danger,
+                format!(
+                    "{} alert{}",
+                    self.unseen,
+                    if self.unseen == 1 { "" } else { "s" }
+                ),
+            )
+        } else if self.limited_coverage() {
+            (k.warning, "Limited coverage".into())
+        } else {
+            (k.success, "Watching".into())
+        };
+        mouse_area(
+            container(
+                row![
+                    strong(title, 13, k.text),
+                    fill_w(),
+                    dot(color, 7.),
+                    label(state, 12, k.secondary)
+                ]
+                .spacing(7)
+                .align_items(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(BAR)
+            .padding([0, 16])
+            .center_y(),
+        )
+        .on_press(Msg::TitlePress)
+        .into()
+    }
+
+    fn status_bar(&self, k: Colors) -> El<'_> {
+        let note: El = if self.notice.is_empty() {
+            Space::new(0, 0).into()
+        } else {
+            row![
+                icon(Icon::InfoCircle, 12).style(k.secondary),
+                label(&self.notice, 11, k.secondary)
+            ]
+            .spacing(5)
+            .align_items(Alignment::Center)
+            .into()
+        };
+        let grip = mouse_area(container(icon(Icon::Resize, 12).style(k.tertiary)).padding([4, 6]))
+            .on_press(Msg::StartResize)
+            .interaction(mouse::Interaction::Grab);
+        container(row![note, fill_w(), grip].align_items(Alignment::Center))
+            .width(Length::Fill)
+            .padding([2, 4, 2, 16])
+            .into()
+    }
+
+    // ---------------------------------------------------------------- Monitor
+
+    fn monitor(&self, k: Colors) -> El<'_> {
+        column![
+            self.hero(k),
+            caption(k, "Detectors"),
+            self.tiles(k),
+            self.activity(k),
+        ]
+        .spacing(12)
+        .into()
+    }
+
+    fn orb(&self, k: Colors, color: Color, glyph: Icon, hot: bool) -> El<'_> {
+        const FRAME: f32 = 96.;
+        let t = self.t();
+        let breathe = if self.motion() && self.active() {
+            let period = if hot { 0.8 } else { 4. };
+            1. + 0.06 * (t / period * std::f32::consts::TAU).sin()
+        } else {
+            1.
+        };
+        let size = 60. * breathe;
+        let core = circle(
+            FRAME,
+            size,
+            icon(glyph, 22).style(color).into(),
+            boxed(k.tint(color), color, 2., size / 2.),
+        );
+        if !self.motion() || !self.active() {
+            return core;
+        }
+        // Two sonar rings, half a cycle apart, growing and fading out.
+        let cycle = if hot { 1. } else { 3. };
+        let ring = |offset: f32| {
+            let p = ((t + offset * cycle) / cycle).fract();
+            let size = 60. + (FRAME - 62.) * p;
+            circle(
+                FRAME,
+                size,
+                Space::new(0, 0).into(),
+                boxed(
+                    Color::TRANSPARENT,
+                    alpha(color, (1. - p) * 0.55),
+                    1.5,
+                    size / 2.,
+                ),
+            )
+        };
+        // Layers fills whatever it is given, so pin it to the orb's frame.
+        container(Element::new(Layers {
+            base: Element::new(Layers {
+                base: ring(0.),
+                dialog: ring(0.5),
+            }),
+            dialog: core,
+        }))
+        .width(FRAME)
+        .height(FRAME)
+        .into()
+    }
+
+    fn hero(&self, k: Colors) -> El<'_> {
+        let hot = self.unseen > 0;
+        let (color, glyph, title, detail) = if !self.active() {
+            (
+                k.tertiary,
+                Icon::Pause,
+                "Monitoring is paused".to_string(),
+                "Turn monitoring back on to get alerts.".to_string(),
+            )
+        } else if hot {
+            (
+                k.danger,
+                Icon::AlertTriangle,
+                "Someone may be watching".to_string(),
+                self.last_alert.clone().unwrap_or_default(),
+            )
+        } else {
+            let on = [
+                self.c.watch_processes,
+                self.c.watch_vnc,
+                self.c.watch_tools,
+                self.c.watch_sessions,
+                self.c.watch_ssh,
+                self.c.watch_rdp,
+            ]
+            .iter()
+            .filter(|v| **v)
+            .count()
+                + usize::from(!self.c.custom_ports.is_empty());
+            let checked = self
+                .last_check
+                .map(|t| format!(" · checked {}s ago", t.elapsed().as_secs()))
+                .unwrap_or_default();
+            let coverage = if self.limited_coverage() {
+                " · limited coverage"
+            } else {
+                ""
+            };
+            (
+                k.accent,
+                Icon::Eye,
+                "Nobody is watching".to_string(),
+                format!("{on} detectors on{checked}{coverage}"),
+            )
+        };
+        let mut actions = Column::new().spacing(6).align_items(Alignment::End);
+        if hot {
+            actions = actions.push(btn(
+                k,
+                Btn::Primary,
+                Some(Icon::Check),
+                "Mark as seen",
+                Some(Msg::Ack),
+            ));
+        }
+        actions = actions.push(if self.c.monitoring {
+            btn(
+                k,
+                Btn::Push,
+                Some(Icon::Pause),
+                "Pause",
+                Some(Msg::Toggle(Switch::Monitoring, false)),
+            )
+        } else {
+            btn(
+                k,
+                Btn::Primary,
+                Some(Icon::Play),
+                "Resume",
+                Some(Msg::Toggle(Switch::Monitoring, true)),
+            )
+        });
+        actions = actions.push(btn(k, Btn::Plain, None, "Test alert", Some(Msg::Simulate)));
+        container(
+            row![
+                self.orb(k, color, glyph, hot),
+                column![
+                    strong(title, 19, k.text),
+                    label(detail, 12, if hot { k.danger } else { k.secondary })
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                actions,
+            ]
+            .spacing(16)
+            .align_items(Alignment::Center),
+        )
+        .padding([10, 16, 10, 8])
+        .width(Length::Fill)
+        .style(fill(k.group, 12.))
+        .into()
+    }
+
+    fn tiles(&self, k: Colors) -> El<'_> {
+        let tcp_down = self.watch.unavailable.contains(&true);
+        let custom = match self.c.custom_ports.len() {
+            0 => "None yet".to_string(),
+            1 => "1 port".to_string(),
+            n => format!("{n} ports"),
+        };
+        let specs: Vec<(Detector, Icon, &str, String, Option<(bool, Switch)>, bool)> = vec![
+            (
+                Detector::Programs,
+                Icon::ScreenShare,
+                "Programs",
+                if self.processes_hidden {
+                    "Only your own programs".into()
+                } else {
+                    "Screen-sharing apps".into()
+                },
+                Some((self.c.watch_processes, Switch::Processes)),
+                self.processes_unavailable || self.processes_hidden,
+            ),
+            (
+                Detector::Vnc,
+                Icon::Desktop,
+                "VNC",
+                "5900–5999 · reverse 5500".into(),
+                Some((self.c.watch_vnc, Switch::Vnc)),
+                tcp_down,
+            ),
+            (
+                Detector::Tools,
+                Icon::School,
+                "Remote tools",
+                "Veyon · Epoptes · more".into(),
+                Some((self.c.watch_tools, Switch::Tools)),
+                tcp_down,
+            ),
+            (
+                Detector::Sessions,
+                Icon::Users,
+                "Sessions",
+                "Remote logins".into(),
+                Some((self.c.watch_sessions, Switch::Sessions)),
+                self.sessions_unavailable,
+            ),
+            (
+                Detector::Ssh,
+                Icon::Terminal,
+                "SSH",
+                "Port 22".into(),
+                Some((self.c.watch_ssh, Switch::Ssh)),
+                tcp_down,
+            ),
+            (
+                Detector::Rdp,
+                Icon::World,
+                "RDP",
+                "Port 3389".into(),
+                Some((self.c.watch_rdp, Switch::Rdp)),
+                tcp_down,
+            ),
+            (
+                Detector::Custom,
+                Icon::Plug,
+                "Custom ports",
+                custom,
+                None,
+                tcp_down,
+            ),
+        ];
+        let mut grid = Column::new().spacing(8);
+        let mut line = Row::new().spacing(8);
+        let count = specs.len();
+        for (i, (det, glyph, name, detail, toggle, limited)) in specs.into_iter().enumerate() {
+            line = line.push(self.tile(k, i, det, glyph, name, detail, toggle, limited));
+            if i % 4 == 3 || i + 1 == count {
+                for _ in (i % 4)..3 {
+                    line = line.push(Space::with_width(Length::FillPortion(1)));
+                }
+                grid = grid.push(line);
+                line = Row::new().spacing(8);
+            }
+        }
+        grid.into()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tile<'a>(
+        &'a self,
+        k: Colors,
+        index: usize,
+        det: Detector,
+        glyph: Icon,
+        name: &str,
+        detail: String,
+        toggle: Option<(bool, Switch)>,
+        limited: bool,
+    ) -> El<'a> {
+        let on = self.c.monitoring && toggle.map_or(!self.c.custom_ports.is_empty(), |(v, _)| v);
+        let flash = self
+            .flash
+            .filter(|(d, _)| *d == det)
+            .map(|(_, at)| at.elapsed().as_secs_f32())
+            .filter(|e| *e < 2.5);
+        // A quick accent outline sweeps across the tiles to show each scan.
+        let scan = if on && self.motion() && flash.is_none() {
+            let phase = (self.t() - index as f32 * 0.35).rem_euclid(3.5);
+            if phase < 0.45 {
+                1. - phase / 0.45
+            } else {
+                0.
+            }
+        } else {
+            0.
+        };
+        let (bg, edge, fg) = match flash {
+            Some(_) => (k.tint(k.danger), k.danger, k.danger),
+            None => (
+                k.group,
+                alpha(k.accent, 0.8 * scan),
+                if on { k.text } else { k.tertiary },
+            ),
+        };
+        let control: El = match toggle {
+            Some((v, key)) => switch(k, v, 14, move |b| Msg::Toggle(key, b)),
+            None => btn(
+                k,
+                Btn::Plain,
+                Some(Icon::ChevronRight),
+                "",
+                Some(Msg::Tab(Tab::Settings)),
+            )
+            .padding([0, 2])
+            .into(),
+        };
+        let detail_color = if flash.is_some() {
+            k.danger
+        } else if limited && on {
+            k.warning
+        } else {
+            k.secondary
+        };
+        let body = column![
+            row![
+                icon(glyph, 15).style(if on { k.accent } else { k.tertiary }),
+                strong(name, 13, fg),
+                fill_w(),
+                control
+            ]
+            .spacing(6)
+            .align_items(Alignment::Center),
+            label(
+                if limited && on && flash.is_none() {
+                    format!("{detail} · limited")
+                } else {
+                    detail
+                },
+                11,
+                detail_color
+            ),
+        ]
+        .spacing(6);
+        let card = container(body)
+            .width(Length::Fill)
+            .height(64)
+            .padding([10, 11])
+            .style(boxed(bg, edge, 1.5, 10.));
+        // Shake briefly when this detector raises an alert.
+        let x = match flash {
+            Some(e) if self.motion() && e < 0.8 => (e * 45.).sin() * 3. * (1. - e / 0.8),
+            _ => 0.,
+        };
+        container(card)
+            .width(Length::FillPortion(1))
+            .padding([0., 3. - x, 0., 3. + x])
+            .into()
+    }
+
+    fn activity(&self, k: Colors) -> El<'_> {
+        let header = row![
+            strong("Activity", 12, k.secondary),
+            fill_w(),
+            label(
+                format!(
+                    "{} event{}",
+                    self.feed.len(),
+                    if self.feed.len() == 1 { "" } else { "s" }
+                ),
+                12,
+                k.tertiary
+            ),
+            btn(
+                k,
+                Btn::Plain,
+                None,
+                "Clear",
+                (!self.feed.is_empty()).then_some(Msg::Clear)
+            )
+            .padding([0, 6]),
+        ]
+        .spacing(8)
+        .align_items(Alignment::Center)
+        .padding([0, 4]);
+        let rows: Vec<El> = if self.feed.is_empty() {
+            vec![container(label(
+                if self.active() {
+                    "No activity yet. Alerts and status changes appear here."
+                } else {
+                    "Monitoring is paused."
+                },
+                12,
+                k.secondary,
+            ))
+            .padding([10, 12])
+            .into()]
+        } else {
+            self.feed
+                .iter()
+                .take(12)
+                .map(|item| self.feed_row(k, item))
+                .collect()
+        };
+        column![header, group(k, rows)].spacing(6).into()
+    }
+
+    fn feed_row<'a>(&self, k: Colors, item: &'a FeedItem) -> El<'a> {
+        let e = if self.motion() {
+            ease_out(since(item.born, 0.35))
+        } else {
+            1.
+        };
+        let color = if item.alert { k.danger } else { k.text };
+        let r = row![
+            mono(&item.time, alpha(k.secondary, e)),
+            label(&item.text, 12, alpha(color, e)),
+        ]
+        .spacing(10)
+        .align_items(Alignment::Center);
+        container(r)
+            .width(Length::Fill)
+            .padding([6., 12., 6., 12. + (1. - e) * 16.])
+            .style(fill(
+                if item.alert {
+                    k.tint(k.danger)
+                } else {
+                    Color::TRANSPARENT
+                },
+                0.,
+            ))
+            .into()
+    }
+
+    // ------------------------------------------------------------------ Vault
+
+    fn vault(&self, k: Colors) -> El<'_> {
+        let locked = self.count != Ok(0);
+        let managed: Vec<bool> = self
+            .c
+            .encrypt_dirs
+            .iter()
+            .map(|d| vault::managed(&self.p, d))
+            .collect();
+        let state = match &self.count {
+            Err(_) => "Needs attention".to_string(),
+            Ok(n) if *n > 0 => format!("{n} locked"),
+            Ok(_) if !self.open_dirs.is_empty() => format!("{} unlocked", self.open_dirs.len()),
+            Ok(_) => "Not set up".to_string(),
+        };
+        let op = match &self.modal {
+            Some(Modal::Pass(m)) if self.busy => Some(*m),
+            _ => None,
+        };
+        let mut rows: Vec<El> = Vec::new();
+        for (i, dir) in self.c.encrypt_dirs.iter().enumerate() {
+            let is_managed = managed[i];
+            let open = self.open_dirs.contains(dir);
+            let (glyph, glyph_color, status, status_color, bg) = if !is_managed {
+                (
+                    Icon::Folder,
+                    k.secondary,
+                    "Not protected yet",
+                    k.warning,
+                    Color::TRANSPARENT,
+                )
+            } else if open {
+                (
+                    Icon::LockOpen,
+                    k.secondary,
+                    "Unlocked",
+                    k.secondary,
+                    Color::TRANSPARENT,
+                )
+            } else {
+                (
+                    Icon::Lock,
+                    k.success,
+                    "Locked",
+                    k.success,
+                    k.tint(k.success),
+                )
+            };
+            let status = match op {
+                Some(Mode::Encrypt) => "Locking…",
+                Some(Mode::Decrypt | Mode::Startup) => "Unlocking…",
+                None => status,
+            };
+            let middle: El = if op.is_some() {
+                self.working_bar(k)
+            } else {
+                fill_w().into()
+            };
+            let remove = btn(
+                k,
+                Btn::Plain,
+                Some(if is_managed { Icon::Trash } else { Icon::X }),
+                "",
+                (!self.busy && (!locked || is_managed)).then_some(Msg::Remove(i)),
+            )
+            .padding([2, 4]);
+            rows.push(
+                container(
+                    row![
+                        icon(glyph, 16).style(glyph_color),
+                        container(mono(dir.display(), k.text)).width(Length::FillPortion(3)),
+                        container(middle).width(Length::FillPortion(2)),
+                        container(label(status, 12, status_color))
+                            .width(90)
+                            .align_x(alignment::Horizontal::Right),
+                        remove,
+                    ]
+                    .spacing(10)
+                    .align_items(Alignment::Center),
+                )
+                .padding([8, 12])
+                .style(fill(bg, 0.))
+                .into(),
+            );
+        }
+        if rows.is_empty() {
+            rows.push(
+                container(label(
+                    "Add a folder inside your home folder to protect it.",
+                    12,
+                    k.secondary,
+                ))
+                .padding([10, 12])
+                .into(),
+            );
+        }
+        let mut input = field(k, "~/Private", &self.dir);
+        if !locked {
+            input = input.on_input(Msg::Path).on_submit(Msg::Add);
+        }
+        let mut page = column![
+            row![
+                strong("Encrypted folders", 12, k.secondary),
+                fill_w(),
+                label(state, 12, k.tertiary)
+            ]
+            .padding([0, 4]),
+            group(k, rows),
+            row![
+                input,
+                btn(
+                    k,
+                    Btn::Push,
+                    Some(Icon::Plus),
+                    "Add folder",
+                    (!locked).then_some(Msg::Add)
+                )
+            ]
+            .spacing(8)
+            .align_items(Alignment::Center),
+        ]
+        .spacing(10);
+        if !self.dir_error.is_empty() {
+            page = page.push(label(&self.dir_error, 12, k.danger));
+        }
+        for dir in &self.c.encrypt_dirs {
+            if let Some(backup) = vault::retained_backup(&self.p, dir) {
+                page = page.push(
+                    container(
+                        row![
+                            icon(Icon::AlertCircle, 18).style(k.warning),
+                            column![
+                                strong(format!("Original backup of {} is still here", dir.display()), 13, k.text),
+                                label("This unencrypted copy is from setup. Check your unlocked files, then delete it.", 12, k.secondary),
+                                mono(backup.display(), k.secondary),
+                            ]
+                            .spacing(3)
+                            .width(Length::Fill),
+                            btn(k, Btn::Push, Some(Icon::ExternalLink), "Show in Files", Some(Msg::ReviewBackup(dir.clone()))),
+                        ]
+                        .spacing(10)
+                        .align_items(Alignment::Center),
+                    )
+                    .padding(12)
+                    .style(boxed(k.tint(k.warning), alpha(k.warning, 0.35), 0.5, 10.)),
+                );
+            }
+        }
+        let mut actions = Row::new().spacing(8).push(fill_w());
+        if locked && self.face_enrolled {
+            actions = actions.push(btn(
+                k,
+                Btn::Push,
+                Some(Icon::FaceId),
+                "Unlock with face",
+                (!self.busy).then_some(Msg::QuickFace),
+            ));
+        }
+        if locked {
+            actions = actions.push(btn(
+                k,
+                Btn::Primary,
+                Some(Icon::LockOpen),
+                "Unlock…",
+                (!self.busy).then_some(Msg::Open(Mode::Decrypt)),
+            ));
+        } else if !self.c.encrypt_dirs.is_empty() {
+            let label = if self.needs_passphrase(Mode::Encrypt) {
+                "Protect folders…"
+            } else {
+                "Lock folders"
+            };
+            actions = actions.push(btn(
+                k,
+                Btn::Primary,
+                Some(Icon::Lock),
+                label,
+                (!self.busy).then_some(Msg::Open(Mode::Encrypt)),
+            ));
+        }
+        page.push(actions).into()
+    }
+
+    /// An indeterminate bar while a lock or unlock is running.
+    fn working_bar(&self, k: Colors) -> El<'_> {
+        if !self.motion() {
+            return progress_bar(0.0..=1.0, 1.)
+                .height(4)
+                .style(theme::ProgressBar::Custom(Box::new(BarPaint(
+                    k.separator,
+                    alpha(k.accent, 0.6),
+                ))))
+                .into();
+        }
+        let p = (self.t() / 1.3).fract();
+        let lead = (ease_out(p) * 75.) as u16 + 1;
+        let tail = 100u16.saturating_sub(lead + 24).max(1);
+        container(row![
+            Space::new(Length::FillPortion(lead), 4),
+            container(Space::new(Length::Fill, 4))
+                .width(Length::FillPortion(24))
+                .style(fill(k.accent, 2.)),
+            Space::new(Length::FillPortion(tail), 4),
+        ])
+        .style(fill(k.separator, 2.))
+        .into()
+    }
+
+    // --------------------------------------------------------------- Settings
+
+    fn settings(&self, k: Colors) -> El<'_> {
+        let preset_text = match self.c.preset {
+            SecurityPreset::Relaxed => "Activity feed only, no alert dialogs.",
+            SecurityPreset::Normal => "Alerts for screen sharing, VNC and remote tools.",
+            SecurityPreset::Strict => "Everything, including SSH and RDP.",
+            SecurityPreset::Custom => "Your own mix of detectors.",
+        };
+        let preset = segmented(
+            k,
+            [
+                ("Relaxed", SecurityPreset::Relaxed),
+                ("Normal", SecurityPreset::Normal),
+                ("Strict", SecurityPreset::Strict),
+                ("Custom", SecurityPreset::Custom),
+            ]
+            .into_iter()
+            .map(|(n, p)| (n, Msg::Preset(p), self.c.preset == p))
+            .collect(),
+        );
+        let protection = group(
+            k,
+            vec![
+                setting(k, "Security level", Some(preset_text.into()), preset),
+                setting(
+                    k,
+                    "Monitoring",
+                    Some("Watch for remote access while BeauCold runs.".into()),
+                    switch(k, self.c.monitoring, 18, |v| {
+                        Msg::Toggle(Switch::Monitoring, v)
+                    }),
+                ),
+                setting(
+                    k,
+                    "Show alert dialogs",
+                    Some("Open a dialog for each new sign of being watched.".into()),
+                    switch(k, self.c.auto_alert_modal, 18, |v| {
+                        Msg::Toggle(Switch::Alerts, v)
+                    }),
+                ),
+            ],
+        );
+
+        let mut port_rows: Vec<El> = vec![setting(
+            k,
+            "x11vnc log",
+            Some("Read to catch VNC viewers. Press Return to save.".into()),
+            row![
+                field(k, beaucold::config::DEFAULT_VNC_LOG, &self.vnc_log)
+                    .on_input(Msg::VncLog)
+                    .on_submit(Msg::Save)
+                    .width(220),
+                btn(k, Btn::Push, None, "Save", Some(Msg::Save)),
+            ]
+            .spacing(6)
+            .align_items(Alignment::Center)
+            .into(),
+        )];
+        for (port, name) in &self.c.custom_ports {
+            port_rows.push(setting(
+                k,
+                &format!("Port {port}"),
+                Some(name.clone()),
+                btn(k, Btn::Plain, Some(Icon::X), "", Some(Msg::DropRule(*port)))
+                    .padding([2, 4])
+                    .into(),
+            ));
+        }
+        port_rows.push(
+            row![
+                field(k, "Port", &self.rule_port)
+                    .on_input(Msg::RulePort)
+                    .on_submit(Msg::SaveRule)
+                    .width(80),
+                field(k, "Label, like Lab display", &self.rule_label)
+                    .on_input(Msg::RuleLabel)
+                    .on_submit(Msg::SaveRule),
+                btn(
+                    k,
+                    Btn::Push,
+                    Some(Icon::Plus),
+                    "Add port",
+                    Some(Msg::SaveRule)
+                ),
+            ]
+            .spacing(6)
+            .align_items(Alignment::Center)
+            .padding([8, 12])
+            .into(),
+        );
+
+        let any_managed = self
+            .c
+            .encrypt_dirs
+            .iter()
+            .any(|d| vault::managed(&self.p, d));
+        let encryption = group(
+            k,
+            vec![
+                setting(
+                    k,
+                    "gocryptfs",
+                    Some(
+                        if self.helper_ready
+                            || self.installing_helper
+                            || self.helper_status.starts_with("Installation failed")
+                        {
+                            self.helper_status.clone()
+                        } else {
+                            "Not installed. Encrypted folders need it.".into()
+                        },
+                    ),
+                    btn(
+                        k,
+                        Btn::Push,
+                        None,
+                        if self.installing_helper {
+                            "Installing…"
+                        } else if self.helper_ready {
+                            "Set up folders"
+                        } else {
+                            "Install"
+                        },
+                        (!self.installing_helper).then_some(Msg::InstallGocryptfs),
+                    )
+                    .into(),
+                ),
+                setting(
+                    k,
+                    "Face unlock",
+                    Some(if self.face_enrolled {
+                        "Face enrolled".into()
+                    } else {
+                        "Not set up".into()
+                    }),
+                    btn(
+                        k,
+                        Btn::Push,
+                        Some(Icon::FaceId),
+                        "Set up…",
+                        (!self.busy).then_some(Msg::FaceSettings),
+                    )
+                    .into(),
+                ),
+                setting(
+                    k,
+                    "Folder password",
+                    Some("Changes the password for every encrypted folder.".into()),
+                    btn(
+                        k,
+                        Btn::Push,
+                        Some(Icon::Key),
+                        "Change…",
+                        (self.helper_ready && any_managed && !self.installing_helper)
+                            .then_some(Msg::ChangePassword),
+                    )
+                    .into(),
+                ),
+            ],
+        );
+
+        let appearance = segmented(
+            k,
+            [
+                ("Auto", ThemeMode::System),
+                ("Light", ThemeMode::Light),
+                ("Dark", ThemeMode::Dark),
+            ]
+            .into_iter()
+            .map(|(n, m)| (n, Msg::SetTheme(m), self.c.theme == m))
+            .collect(),
+        );
+        let update_text = if self.update_status.is_empty() {
+            format!("BeauCold {}", beaucold::updates::installed())
+        } else {
+            self.update_status.clone()
+        };
+        let mut update_buttons = Row::new().spacing(6).push(btn(
+            k,
+            Btn::Push,
+            Some(Icon::Refresh),
+            "Check",
+            (!self.update_busy).then_some(Msg::CheckUpdates),
+        ));
+        if self.update_release.is_some() {
+            update_buttons = update_buttons.push(btn(
+                k,
+                Btn::Primary,
+                Some(Icon::Download),
+                "Install and restart",
+                (!self.busy && !self.installing_helper && !self.update_busy)
+                    .then_some(Msg::DownloadUpdate),
+            ));
+        }
+        let general = group(
+            k,
+            vec![
+                setting(k, "Appearance", None, appearance),
+                setting(
+                    k,
+                    "Reduce motion",
+                    Some("Turn animations off.".into()),
+                    switch(k, self.c.reduce_motion, 18, |v| {
+                        Msg::Toggle(Switch::Motion, v)
+                    }),
+                ),
+                setting(
+                    k,
+                    "Software update",
+                    Some(format!("{update_text} · signed releases only")),
+                    update_buttons.into(),
+                ),
+                setting(
+                    k,
+                    "Quit BeauCold",
+                    Some("Monitoring stops until you open it again.".into()),
+                    btn(
+                        k,
+                        Btn::Push,
+                        Some(Icon::Power),
+                        "Quit",
+                        (!self.busy).then_some(Msg::Quit),
+                    )
+                    .into(),
+                ),
+            ],
+        );
+        column![
+            caption(k, "Protection"),
+            protection,
+            caption(k, "Detection"),
+            group(k, port_rows),
+            caption(k, "Encryption"),
+            encryption,
+            caption(k, "General"),
+            general,
+        ]
+        .spacing(8)
+        .into()
+    }
+
+    // ----------------------------------------------------------------- Sheets
+
+    fn sheet(&self, k: Colors, m: &Modal) -> El<'_> {
+        let alert = Self::is_alert(Some(m));
+        let body = match m {
+            Modal::Threat(peer, time) => {
+                let endpoint = if peer.remote == 0 {
+                    format!("{} (server log)", peer.ip)
+                } else {
+                    std::net::SocketAddr::new(peer.ip, peer.remote).to_string()
+                };
+                let title = if peer.remote == 0 {
+                    "A VNC viewer connected"
+                } else if peer.outbound {
+                    "Your screen may be sent to someone"
+                } else {
+                    "Someone connected to your computer"
+                };
+                let rule = if peer.remote != 0 {
+                    self.c.custom_ports.get(&peer.local).cloned()
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| peer.protocol.into());
+                let details = format!(
+                    "{rule} · {endpoint}{}\nDetected {time}",
+                    if peer.remote == 0 {
+                        String::new()
+                    } else {
+                        format!(" · local port {}", peer.local)
+                    }
+                );
+                self.alert_body(k, title, details)
+            }
+            Modal::Session(detail) => {
+                self.alert_body(k, "Someone signed in remotely", detail.clone())
+            }
+            Modal::Program(detail) => {
+                self.alert_body(k, "Someone may be able to see your screen", detail.clone())
+            }
+            _ => self.form(k, m),
+        };
+        let width = if alert { 320 } else { 460 };
+        let panel = container(scrollable(body).style(theme::Scrollable::Custom(Box::new(Rail(k)))))
+            .padding(if alert { 20 } else { 22 })
+            .max_width(width)
+            .style(boxed(
+                k.group,
+                if alert {
+                    alpha(k.danger, 0.6)
+                } else {
+                    k.separator
+                },
+                if alert { 1.5 } else { 0.5 },
+                12.,
+            ));
+        let e = if self.motion() {
+            ease_out(since(self.opened, 0.22))
+        } else {
+            1.
+        };
+        container(panel)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x()
+            .padding([BAR + 24. + (1. - e) * 24., 20., 20., 20.])
+            .style(fill(alpha(Color::BLACK, 0.35 * e), 0.))
+            .into()
+    }
+
+    fn alert_body<'a>(&self, k: Colors, title: &str, detail: String) -> El<'a> {
+        column![
+            icon(Icon::AlertTriangle, 34).style(k.danger),
+            strong(title, 14, k.text).horizontal_alignment(alignment::Horizontal::Center),
+            label(detail, 12, k.secondary).horizontal_alignment(alignment::Horizontal::Center),
+            Space::with_height(4),
+            btn(k, Btn::Primary, None, "OK", Some(Msg::Close)).width(Length::Fill),
+            btn(
+                k,
+                Btn::Push,
+                Some(Icon::List),
+                "Show activity",
+                Some(Msg::ShowActivity)
+            )
+            .width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_items(Alignment::Center)
+        .into()
+    }
+
+    fn secret<'a>(
+        &self,
+        k: Colors,
+        placeholder: &str,
+        value: &str,
+        msg: fn(String) -> Msg,
+    ) -> El<'a> {
+        let input = field(k, placeholder, value).secure(true).padding([7, 9]);
+        if self.busy {
+            input
+        } else {
+            input.on_input(msg).on_submit(Msg::Confirm)
+        }
+        .into()
+    }
+
+    fn buttons<'a>(&self, k: Colors, cancel: (&str, Msg), confirm: (&str, Btn, Msg)) -> El<'a> {
+        row![
+            fill_w(),
+            btn(
+                k,
+                Btn::Push,
+                None,
+                cancel.0,
+                (!self.busy).then_some(cancel.1)
+            ),
+            btn(
+                k,
+                confirm.1,
+                None,
+                confirm.0,
+                (!self.busy).then_some(confirm.2)
+            ),
+        ]
+        .spacing(8)
+        .into()
+    }
+
+    fn form(&self, k: Colors, m: &Modal) -> El<'_> {
+        let mut body = Column::new().spacing(12);
+        let title = |s: &str| strong(s, 17, k.text);
+        let para = |s: &str| label(s, 12, k.secondary);
+        match m {
+            Modal::RemoveEncryption(path) => {
+                body = body
+                    .push(title("Remove encryption?"))
+                    .push(mono(path.display(), k.text))
+                    .push(para("Close apps using this folder. BeauCold checks free space, restores your latest files here as ordinary unencrypted files, verifies the copy, then deletes this folder's encrypted storage."))
+                    .push(para("Any original backup from setup stays in its own folder."))
+                    .push(self.secret(k, "Current folder password", &self.pass, Msg::Pass))
+                    .push(self.buttons(k, ("Cancel", Msg::Close), (if self.busy { "Restoring…" } else { "Remove encryption" }, Btn::Destructive, Msg::Confirm)));
+            }
+            Modal::ForgetFace => {
+                body = body
+                    .push(title("Forget your enrolled face?"))
+                    .push(para("This deletes your face profile and clears the saved face-unlock password from your keyring. Use your folder password until you set face unlock up again."))
+                    .push(self.buttons(k, ("Cancel", Msg::FaceSettings), ("Forget face", Btn::Destructive, Msg::Confirm)));
+            }
+            Modal::FaceSettings => {
+                body = body
+                    .push(row![icon(Icon::FaceId, 22).style(k.accent), title("Face unlock")].spacing(8).align_items(Alignment::Center))
+                    .push(para(if self.face_enrolled { "A face is enrolled on this computer." } else { "Enroll your face with the infrared camera first." }))
+                    .push(row![
+                        btn(k, Btn::Push, None, "Enroll face", (!self.busy && !self.face_enrolled).then_some(Msg::FaceEnroll)),
+                        btn(k, Btn::Push, None, "Forget face", (!self.busy && self.face_enrolled).then_some(Msg::ForgetFacePrompt)),
+                        btn(k, Btn::Push, None, "Forget saved password", (!self.busy).then_some(Msg::FaceForget)),
+                    ].spacing(8))
+                    .push(para("Saves your folder password in the desktop keyring so the camera can unlock your folders. Other apps with access to your unlocked keyring can read it too."))
+                    .push(self.secret(k, "Current folder password", &self.pass, Msg::Pass));
+                if !self.error.is_empty() {
+                    body = body.push(label(&self.error, 12, k.danger));
+                }
+                return body
+                    .push(self.buttons(
+                        k,
+                        ("Close", Msg::Close),
+                        ("Enable face unlock", Btn::Primary, Msg::Confirm),
+                    ))
+                    .into();
+            }
+            Modal::ChangePassword => {
+                body = body
+                    .push(title("Change folder password"))
+                    .push(para("Uses your current password to change the password for every encrypted folder."))
+                    .push(self.secret(k, "Current password", &self.current_password, Msg::CurrentPassword))
+                    .push(self.secret(k, "New password", &self.pass, Msg::Pass))
+                    .push(self.secret(k, "Confirm new password", &self.again, Msg::Again));
+                if !self.error.is_empty() {
+                    body = body.push(label(&self.error, 12, k.danger));
+                }
+                return body
+                    .push(self.buttons(
+                        k,
+                        ("Cancel", Msg::Close),
+                        ("Change password", Btn::Primary, Msg::Confirm),
+                    ))
+                    .into();
+            }
+            Modal::Pass(mode) => {
+                let setup = *mode == Mode::Encrypt
+                    && (self.c.encrypt_dirs.is_empty()
+                        || self
+                            .c
+                            .encrypt_dirs
+                            .iter()
+                            .any(|d| !vault::managed(&self.p, d)));
+                let (glyph, heading, explanation) = match mode {
+                    Mode::Startup => (Icon::LockOpen, "Unlock your encrypted folders", "Opens your protected folders at their usual paths, or recovers an older archive."),
+                    Mode::Decrypt => (Icon::LockOpen, "Unlock encrypted folders", "Enter your folder password to open your folders."),
+                    Mode::Encrypt if setup => (Icon::ShieldLock, "Set up folder encryption", "Choose folders and a password. Use your current password when adding to an existing set. Close apps using these folders first. BeauCold keeps an unencrypted backup of each original for you to review."),
+                    Mode::Encrypt => (Icon::Lock, "Lock folders", "Close apps using these folders before they're locked."),
+                };
+                body = body
+                    .push(
+                        row![icon(glyph, 22).style(k.accent), title(heading)]
+                            .spacing(8)
+                            .align_items(Alignment::Center),
+                    )
+                    .push(para(explanation));
+                if mode.decrypting() && self.face_enrolled {
+                    body = body.push(btn(
+                        k,
+                        Btn::Push,
+                        Some(Icon::FaceId),
+                        "Unlock with face",
+                        (!self.busy).then_some(Msg::FaceUnlock),
+                    ));
+                }
+                if *mode == Mode::Encrypt
+                    && (self.c.encrypt_dirs.is_empty() || self.needs_passphrase(*mode))
+                {
+                    for dir in &self.c.encrypt_dirs {
+                        body = body.push(
+                            row![
+                                icon(Icon::Folder, 14).style(k.secondary),
+                                mono(dir.display(), k.text)
+                            ]
+                            .spacing(6),
+                        );
+                    }
+                    if !self.busy {
+                        body = body.push(
+                            row![
+                                field(k, "~/Private", &self.dir)
+                                    .on_input(Msg::Path)
+                                    .on_submit(Msg::Add),
+                                btn(k, Btn::Push, Some(Icon::Plus), "Add folder", Some(Msg::Add)),
+                            ]
+                            .spacing(8),
+                        );
+                        if !self.dir_error.is_empty() {
+                            body = body.push(label(&self.dir_error, 12, k.danger));
+                        }
+                    }
+                }
+                if self.needs_passphrase(*mode)
+                    || (*mode == Mode::Encrypt && self.c.encrypt_dirs.is_empty())
+                {
+                    body = body.push(self.secret(k, "Password", &self.pass, Msg::Pass));
+                    if !mode.decrypting() {
+                        body =
+                            body.push(self.secret(k, "Confirm password", &self.again, Msg::Again));
+                    }
+                }
+                if self.busy {
+                    body = body.push(
+                        row![
+                            container(self.working_bar(k)).width(Length::Fill),
+                            label(
+                                if mode.decrypting() {
+                                    "Opening folders…"
+                                } else {
+                                    "Locking folders…"
+                                },
+                                12,
+                                k.secondary
+                            ),
+                        ]
+                        .spacing(10)
+                        .align_items(Alignment::Center),
+                    );
+                }
+                if !self.error.is_empty() {
+                    body = body.push(label(&self.error, 12, k.danger));
+                }
+                let confirm = match mode {
+                    Mode::Startup | Mode::Decrypt => "Unlock",
+                    Mode::Encrypt if setup => "Protect",
+                    Mode::Encrypt => "Lock",
+                };
+                return body
+                    .push(self.buttons(
+                        k,
+                        (
+                            if *mode == Mode::Startup {
+                                "Not now"
+                            } else {
+                                "Cancel"
+                            },
+                            Msg::Close,
+                        ),
+                        (confirm, Btn::Primary, Msg::Confirm),
+                    ))
+                    .into();
+            }
+            Modal::Threat(..) | Modal::Session(_) | Modal::Program(_) => {}
+        }
+        if !self.error.is_empty() {
+            body = body.push(label(&self.error, 12, k.danger));
+        }
+        body.into()
+    }
+}

@@ -1,4 +1,5 @@
 mod app;
+mod icons;
 mod layers;
 mod sessions;
 mod theme;
@@ -46,12 +47,17 @@ fn main() -> ExitCode {
                 }
             };
             let mut settings = iced::Settings::with_flags((paths, config, initial_tab));
-            settings.window.size = iced::Size::new(960., 600.);
-            settings.window.min_size = Some(iced::Size::new(760., 460.));
+            settings.window.size = iced::Size::new(980., 640.);
+            settings.window.min_size = Some(iced::Size::new(780., 520.));
+            // BeauCold draws its own macOS-style title bar.
+            settings.window.decorations = false;
+            settings
+                .fonts
+                .push(std::borrow::Cow::Borrowed(icons::FONT_BYTES));
             settings.window.position = iced::window::Position::Centered;
             settings.window.exit_on_close_request = false;
-            settings.default_font = iced::Font::with_name("Fira Sans");
-            settings.default_text_size = iced::Pixels(15.);
+            settings.default_font = iced::Font::with_name(theme::choose_fonts());
+            settings.default_text_size = iced::Pixels(13.);
             match app::App::run(settings) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {

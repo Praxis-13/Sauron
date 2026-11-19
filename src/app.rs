@@ -1,7 +1,6 @@
-use crate::{
-    layers::Layers,
-    theme::{rgb, surface, Colors, Paint},
-};
+mod view;
+
+use crate::theme::Colors;
 use beaucold::{
     audit::AuditLogger,
     cli::Tab,
@@ -10,18 +9,13 @@ use beaucold::{
     procs::{Scan, Sharer},
     vault::{self, Mode, VaultOutcome},
 };
-use iced::{
-    alignment, executor, theme,
-    widget::{
-        button, column, container, row, scrollable, text, text_input, toggler, Column, Row, Space,
-    },
-    Alignment, Application, Color, Command, Element, Font, Length, Subscription, Theme,
-};
+use iced::{executor, theme, Application, Command, Element, Point, Size, Subscription, Theme};
 use std::{
     collections::{BTreeSet, VecDeque},
     path::PathBuf,
     time::{Duration, Instant},
 };
+pub(crate) use view::Detector;
 use zeroize::{Zeroize, Zeroizing};
 
 type El<'a> = Element<'a, Msg>;
@@ -35,11 +29,11 @@ pub enum Switch {
     Tools,
     Processes,
     Alerts,
+    Motion,
 }
 #[derive(Clone)]
 pub enum Msg {
     Tab(Tab),
-    Theme,
     Tick,
     Sessions(u64, Result<BTreeSet<String>, ()>),
     Processes(u64, Result<Scan, ()>),
@@ -87,6 +81,22 @@ pub enum Msg {
     GocryptfsInstalled(Result<String, String>),
     DropRule(u16),
     Quit,
+    /// Press on the title bar: drag the window, or maximize on double-click.
+    TitlePress,
+    Minimize,
+    ToggleMaximize,
+    TrafficHover(bool),
+    StartResize,
+    ResizeTo(Point),
+    EndResize,
+    Resized(Size),
+    SetTheme(ThemeMode),
+    /// Mark current alerts as seen.
+    Ack,
+    /// Close an alert and show the activity feed.
+    ShowActivity,
+    /// Open the unlock sheet and start the face check straight away.
+    QuickFace,
 }
 impl std::fmt::Debug for Msg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -120,7 +130,7 @@ pub struct App {
     focused: bool,
     rule_port: String,
     rule_label: String,
-    feed: VecDeque<String>,
+    feed: VecDeque<FeedItem>,
     pending: VecDeque<Modal>,
     modal: Option<Modal>,
     opened: Instant,
@@ -142,62 +152,30 @@ pub struct App {
     error: String,
     count: Result<usize, String>,
     audit: AuditLogger,
+    /// Epoch for all looping animations.
+    clock: Instant,
+    /// Alerts not yet seen; the status orb stays red while this is above zero.
+    unseen: usize,
+    last_alert: Option<String>,
+    /// Detector tile to flash, and when its alert arrived.
+    flash: Option<(Detector, Instant)>,
+    last_check: Option<Instant>,
+    /// Enrolled folders that are unlocked, refreshed every couple of seconds.
+    open_dirs: BTreeSet<PathBuf>,
+    ticks: u32,
+    tab_changed: Instant,
+    last_title_press: Option<Instant>,
+    traffic_hover: bool,
+    resizing: bool,
+    window_size: Size,
 }
-fn h(s: impl ToString, size: u16) -> iced::widget::Text<'static> {
-    text(s.to_string()).size(size).font(Font {
-        weight: iced::font::Weight::Semibold,
-        ..Font::DEFAULT
-    })
-}
-fn mono(s: impl ToString) -> iced::widget::Text<'static> {
-    text(s.to_string())
-        .size(13)
-        .font(Font::with_name("DejaVu Sans Mono"))
-}
-fn space() -> Space {
-    Space::with_width(Length::Fill)
-}
-fn btn<'a>(s: &str, msg: Option<Msg>, bg: Color, fg: Color) -> iced::widget::Button<'a, Msg> {
-    button(h(s, 14))
-        .on_press_maybe(msg)
-        .padding([8, 13])
-        .style(theme::Button::Custom(Box::new(Paint(bg, fg))))
-}
-fn pane<'a>(k: Colors, content: impl Into<El<'a>>) -> scrollable::Scrollable<'a, Msg> {
-    let rail = scrollable::Properties::new()
-        .width(7)
-        .scroller_width(5)
-        .margin(2);
-    scrollable(
-        container(content)
-            .width(Length::Fill)
-            .padding([0, 12, 0, 0]),
-    )
-    .direction(scrollable::Direction::Vertical(rail))
-    .style(theme::Scrollable::Custom(Box::new(crate::theme::Rail(k))))
-}
-fn card<'a>(k: Colors, content: impl Into<El<'a>>) -> El<'a> {
-    container(content)
-        .width(Length::Fill)
-        .padding(16)
-        .style(surface(k.card, k.border, 10.))
-        .into()
-}
-fn control<'a>(k: Colors, name: &str, hint: &str, state: bool, key: Switch) -> El<'a> {
-    row![
-        column![h(name, 15), text(hint.to_owned()).size(13).style(k.muted)]
-            .spacing(2)
-            .width(Length::Fill),
-        toggler(None, state, move |v| Msg::Toggle(key, v))
-            .style(theme::Toggler::Custom(Box::new(crate::theme::SwitchPaint(
-                k
-            ))))
-            .size(20)
-            .width(Length::Shrink)
-    ]
-    .align_items(Alignment::Center)
-    .spacing(8)
-    .into()
+
+/// One line of the activity feed.
+pub(crate) struct FeedItem {
+    time: String,
+    text: String,
+    alert: bool,
+    born: Instant,
 }
 fn system_theme() -> ThemeMode {
     let setting = |key: &str| {
@@ -260,11 +238,55 @@ impl App {
         }
     }
     fn entry(&mut self, msg: String) {
-        self.feed.push_front(format!(
-            "[{}] {msg}",
-            chrono::Local::now().format("%H:%M:%S")
-        ));
+        self.push_feed(msg, false);
+    }
+    fn push_feed(&mut self, text: String, alert: bool) {
+        self.feed.push_front(FeedItem {
+            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            text,
+            alert,
+            born: Instant::now(),
+        });
         self.feed.truncate(500);
+    }
+    /// Record a sign of being watched: feed, status orb and the detector tile.
+    fn alert(&mut self, detail: String, detector: Detector) {
+        self.push_feed(detail.clone(), true);
+        self.unseen += 1;
+        self.last_alert = Some(detail);
+        self.flash = Some((detector, Instant::now()));
+    }
+    fn refresh_vault(&mut self) {
+        self.count = vault::count(&self.p);
+        self.open_dirs = vault::unlocked_dirs(&self.p).unwrap_or_default();
+    }
+    fn is_alert(m: Option<&Modal>) -> bool {
+        matches!(
+            m,
+            Some(Modal::Threat(..) | Modal::Session(_) | Modal::Program(_))
+        )
+    }
+    /// Whether anything on screen is moving. Animations only run while the
+    /// window has focus, so a backgrounded BeauCold costs no redraws.
+    fn animating(&self) -> bool {
+        if !self.focused {
+            return false;
+        }
+        let quick = self.tab_changed.elapsed() < Duration::from_millis(250)
+            || (self.modal.is_some() && self.opened.elapsed() < Duration::from_millis(300))
+            || self
+                .feed
+                .front()
+                .is_some_and(|f| f.born.elapsed() < Duration::from_millis(400));
+        if self.c.reduce_motion {
+            return false;
+        }
+        quick
+            || self.busy
+            || self
+                .flash
+                .is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(3))
+            || (self.tab == Tab::Monitor && self.active())
     }
     fn open(&mut self, m: Modal) {
         if matches!(m, Modal::FaceSettings) {
@@ -341,596 +363,6 @@ impl App {
                     .iter()
                     .any(|dir| !vault::managed(&self.p, dir)))
     }
-    fn monitor(&self, k: Colors) -> El<'_> {
-        let switches = column![
-            control(
-                k,
-                "Monitoring",
-                "Turn all detectors on or off together.",
-                self.c.monitoring,
-                Switch::Monitoring
-            ),
-            h("Connection detectors", 18),
-            control(
-                k,
-                "Remote login sessions",
-                "Sessions marked remote by logind for your account.",
-                self.c.watch_sessions,
-                Switch::Sessions
-            ),
-            control(
-                k,
-                "Screen-sharing programs",
-                "Running VNC, remote desktop, classroom and remote-support programs.",
-                self.c.watch_processes,
-                Switch::Processes
-            ),
-            control(
-                k,
-                "VNC detector",
-                "Ports 5900–5999  ·  outgoing reverse VNC to 5500  ·  x11vnc log",
-                self.c.watch_vnc,
-                Switch::Vnc
-            ),
-            control(
-                k,
-                "Monitoring and remote-support tools",
-                "Veyon 11100, NoMachine 4000  ·  outgoing Epoptes, TeamViewer, AnyDesk, RustDesk",
-                self.c.watch_tools,
-                Switch::Tools
-            ),
-            control(k, "SSH detector", "Port 22", self.c.watch_ssh, Switch::Ssh),
-            control(
-                k,
-                "RDP detector",
-                "Port 3389",
-                self.c.watch_rdp,
-                Switch::Rdp
-            )
-        ]
-        .spacing(9);
-        let logs = if self.feed.is_empty() {
-            Column::new().push(
-                mono(if self.active() {
-                    if self.limited_coverage() {
-                        "Monitoring has limited coverage"
-                    } else {
-                        "Waiting for monitoring events"
-                    }
-                } else {
-                    "Monitoring paused"
-                })
-                .style(k.muted),
-            )
-        } else {
-            self.feed
-                .iter()
-                .fold(Column::new().spacing(4), |c, v| c.push(mono(v)))
-        };
-        let feed = column![
-            row![
-                h("Live connection feed", 18),
-                space(),
-                text(format!("{} events", self.feed.len()))
-                    .size(13)
-                    .style(k.muted)
-            ]
-            .align_items(Alignment::Center),
-            container(pane(k, logs).height(86))
-                .padding(10)
-                .width(Length::Fill)
-                .style(surface(k.inset, k.border, 7.)),
-            row![
-                btn("Test alert", Some(Msg::Simulate), k.selected, k.text),
-                space(),
-                btn(
-                    "Clear Feed",
-                    (!self.feed.is_empty()).then_some(Msg::Clear),
-                    k.selected,
-                    k.text
-                )
-            ]
-        ]
-        .spacing(10);
-        column![card(k, feed), card(k, switches)].spacing(12).into()
-    }
-    fn vault(&self, k: Colors) -> El<'_> {
-        let locked = self.count != Ok(0);
-        let status = match &self.count {
-            Ok(0)
-                if self
-                    .c
-                    .encrypt_dirs
-                    .iter()
-                    .any(|d| vault::managed(&self.p, d)) =>
-            {
-                "Mounted".into()
-            }
-            Ok(0) => "Ready to protect".into(),
-            Ok(n) => format!("Unlock required ({n})"),
-            Err(_) => "Manifest needs attention".into(),
-        };
-        let mut dirs = Column::new().spacing(6);
-        if self.c.encrypt_dirs.is_empty() {
-            dirs = dirs.push(
-                text("Add a folder inside your home directory.")
-                    .size(14)
-                    .style(k.muted),
-            )
-        }
-        for (i, p) in self.c.encrypt_dirs.iter().enumerate() {
-            dirs = dirs.push(
-                container(
-                    row![
-                        mono(p.display()),
-                        space(),
-                        btn(
-                            if vault::managed(&self.p, p) {
-                                "Remove encryption"
-                            } else {
-                                "Remove"
-                            },
-                            (!self.busy && (!locked || vault::managed(&self.p, p)))
-                                .then_some(Msg::Remove(i)),
-                            rgb(0xc7162b),
-                            Color::WHITE
-                        )
-                    ]
-                    .align_items(Alignment::Center),
-                )
-                .padding(7)
-                .width(Length::Fill)
-                .style(surface(k.inset, k.border, 7.)),
-            )
-        }
-        let mut input = text_input("~/Private", &self.dir)
-            .style(theme::TextInput::Custom(Box::new(
-                crate::theme::EntryPaint(k),
-            )))
-            .padding(9)
-            .size(14);
-        if !locked {
-            input = input.on_input(Msg::Path).on_submit(Msg::Add)
-        }
-        let mut manager = column![
-            row![
-                h("Encrypted directories", 18),
-                space(),
-                container(h(status, 13).style(if locked { k.warning } else { k.positive }))
-                    .padding([3, 9])
-                    .style(surface(
-                        k.inset,
-                        rgb(if locked { 0xe95420 } else { 0x109b26 }),
-                        14.
-                    ))
-            ]
-            .align_items(Alignment::Center),
-            row![
-                input,
-                btn(
-                    "+ Add Dir",
-                    (!locked).then_some(Msg::Add),
-                    k.selected,
-                    k.text
-                )
-            ]
-            .spacing(7)
-        ]
-        .spacing(12);
-        for dir in &self.c.encrypt_dirs {
-            if let Some(backup) = vault::retained_backup(&self.p, dir) {
-                manager = manager.push(column![
-                    h(format!("Original backup of {}", dir.display()), 16),
-                    text("This unencrypted folder holds the files from first setup. Later edits go into the encrypted directory. Unlock it and check your current files, then use your file manager to copy this backup elsewhere or delete the original backup folder.").size(14),
-                    mono(backup.display()),
-                    btn("Open original backup", Some(Msg::ReviewBackup(dir.clone())), k.selected, k.text)
-                ].spacing(5));
-            }
-        }
-        if !self.dir_error.is_empty() {
-            manager = manager.push(text(&self.dir_error).size(14).style(k.error));
-        }
-        manager = manager.push(pane(k, dirs).height(if self.c.encrypt_dirs.is_empty() {
-            26
-        } else {
-            100
-        }));
-        column![
-            card(k, manager),
-            row![
-                btn(
-                    if self.needs_passphrase(Mode::Encrypt) {
-                        "Protect selected directories"
-                    } else {
-                        "Lock directories"
-                    },
-                    (!locked && !self.c.encrypt_dirs.is_empty())
-                        .then_some(Msg::Open(Mode::Encrypt)),
-                    rgb(0x109b26),
-                    Color::WHITE
-                ),
-                btn(
-                    "Unlock directories",
-                    locked.then_some(Msg::Open(Mode::Decrypt)),
-                    k.selected,
-                    k.text
-                )
-            ]
-            .spacing(8)
-        ]
-        .spacing(12)
-        .into()
-    }
-    fn settings(&self, k: Colors) -> El<'_> {
-        let mut presets = Row::new().spacing(6);
-        for p in [
-            SecurityPreset::Relaxed,
-            SecurityPreset::Normal,
-            SecurityPreset::Strict,
-            SecurityPreset::Custom,
-        ] {
-            presets = presets.push(btn(
-                &format!("{p:?}"),
-                Some(Msg::Preset(p)),
-                if p == self.c.preset {
-                    rgb(0xe95420)
-                } else {
-                    k.selected
-                },
-                if p == self.c.preset {
-                    Color::WHITE
-                } else {
-                    k.text
-                },
-            ))
-        }
-        let log_card = column![
-            h("x11vnc log", 18),
-            text("BeauCold reads this log to catch VNC viewers. Save settings to apply.")
-                .size(14)
-                .style(k.muted),
-            text_input(beaucold::config::DEFAULT_VNC_LOG, &self.vnc_log).on_input(Msg::VncLog)
-        ]
-        .spacing(8);
-        let mut rules = column![
-            h("Custom TCP ports", 18),
-            text_input("Local port", &self.rule_port).on_input(Msg::RulePort),
-            text_input(
-                "Category or description (e.g. VNC · Lab display)",
-                &self.rule_label
-            )
-            .on_input(Msg::RuleLabel),
-            btn("Save port rule", Some(Msg::SaveRule), k.selected, k.text)
-        ]
-        .spacing(8);
-        for (port, label) in &self.c.custom_ports {
-            rules = rules.push(row![
-                text(format!("{port} · {label}")).width(Length::Fill),
-                btn("Remove", Some(Msg::DropRule(*port)), k.selected, k.text)
-            ]);
-        }
-        column![
-            card(k, column![
-                h("Encrypted directories", 18),
-                text(&self.helper_status),
-                btn(if self.installing_helper { "Installing…" } else if self.helper_ready { "Set up directories" } else { "Install gocryptfs and set up directories" },
-                    (!self.installing_helper).then_some(Msg::InstallGocryptfs), k.selected, k.text),
-                btn("Face unlock settings", (!self.busy).then_some(Msg::FaceSettings), k.selected, k.text),
-                btn("Change directory password", (self.helper_ready && self.c.encrypt_dirs.iter().any(|d| vault::managed(&self.p, d)) && !self.installing_helper).then_some(Msg::ChangePassword), k.selected, k.text),
-                text("Uses your configured APT repositories. Mounting requires workstation FUSE access.").size(13).style(k.muted)
-            ].spacing(8)),
-            card(k, column![h("Updates", 18),
-                text(format!("Installed {}", beaucold::updates::installed())),
-                text(&self.update_status),
-                row![btn("Check for updates", (!self.update_busy).then_some(Msg::CheckUpdates), k.selected, k.text),
-                    btn("Install update and restart", (!self.busy && !self.installing_helper && !self.update_busy && self.update_release.is_some()).then_some(Msg::DownloadUpdate), k.selected, k.text)].spacing(8)
-            ].spacing(8)),
-            card(k, rules),
-            card(k, log_card),
-            card(k, column![h("Security preset", 18), text("Choose which remote services to monitor.").size(14).style(k.muted), presets].spacing(10)),
-            card(
-                k,
-                column![
-                    h("Preferences", 18),
-                    control(
-                        k,
-                        "Show connection warnings",
-                        "Show an alert when a new remote peer connects.",
-                        self.c.auto_alert_modal,
-                        Switch::Alerts
-                    ),
-                    row![
-                        h("Application theme", 15),
-                        space(),
-                        btn(self.theme_name(), Some(Msg::Theme), k.selected, k.text)
-                    ]
-                    .align_items(Alignment::Center)
-                ]
-                .spacing(15)
-            ),
-            btn(
-                "Save Settings",
-                Some(Msg::Save),
-                rgb(0x109b26),
-                Color::WHITE
-            )
-        ]
-        .spacing(12)
-        .into()
-    }
-    fn theme_name(&self) -> &'static str {
-        match self.c.theme {
-            ThemeMode::System => "System",
-            ThemeMode::Dark => "Dark",
-            ThemeMode::Light => "Light",
-        }
-    }
-    fn dialog(&self, k: Colors, m: &Modal) -> El<'_> {
-        let mut body = Column::new().spacing(14);
-        match m {
-            Modal::Threat(peer, time) => {
-                let endpoint = if peer.remote == 0 {
-                    format!("{} (server log)", peer.ip)
-                } else {
-                    std::net::SocketAddr::new(peer.ip, peer.remote).to_string()
-                };
-                let port = if peer.remote == 0 {
-                    "Unavailable in log".into()
-                } else {
-                    peer.local.to_string()
-                };
-                let detail = |label, value: String| {
-                    row![text(label).size(14).style(k.muted).width(105), mono(value)].spacing(8)
-                };
-                body = body
-                    .push(h("Remote connection", 14).style(k.warning))
-                    .push(h(
-                        if peer.remote == 0 {
-                            "VNC server reported a connection"
-                        } else if peer.outbound {
-                            "This machine is sending to a remote viewer"
-                        } else {
-                            "Established TCP connection"
-                        },
-                        26,
-                    ))
-                    .push(
-                        container(
-                            column![
-                                detail("Remote peer", endpoint),
-                                detail("Local port", port),
-                                detail(
-                                    "Rule",
-                                    if peer.remote != 0 {
-                                        self.c.custom_ports.get(&peer.local).cloned()
-                                    } else {
-                                        None
-                                    }
-                                    .unwrap_or_else(|| peer.protocol.into())
-                                ),
-                                detail("Detected", time.clone())
-                            ]
-                            .spacing(9),
-                        )
-                        .padding(14)
-                        .width(Length::Fill)
-                        .style(surface(k.inset, k.border, 8.)),
-                    )
-                    .push(row![
-                        space(),
-                        btn("Dismiss", Some(Msg::Close), k.text, k.bg)
-                    ]);
-            }
-            Modal::Session(detail) => {
-                body = body
-                    .push(h("Remote login session", 24))
-                    .push(text(detail))
-                    .push(row![
-                        space(),
-                        btn("Dismiss", Some(Msg::Close), k.text, k.bg)
-                    ]);
-            }
-            Modal::Program(detail) => {
-                body = body
-                    .push(h("Screen-sharing program", 14).style(k.warning))
-                    .push(h("Someone may be able to see your screen", 24))
-                    .push(text(detail))
-                    .push(row![
-                        space(),
-                        btn("Dismiss", Some(Msg::Close), k.text, k.bg)
-                    ]);
-            }
-            Modal::RemoveEncryption(path) => {
-                let input = text_input("Current directory password", &self.pass)
-                    .secure(true)
-                    .padding(9);
-                body = body.push(h("Remove encryption?", 24))
-                    .push(mono(path.display()))
-                    .push(text("Close apps using this folder. BeauCold will check free space, restore your latest files here as ordinary unencrypted files, verify the copy, then delete this folder’s encrypted storage."))
-                    .push(text("Any original backup from setup stays in its own folder."))
-                    .push(if self.busy { input } else { input.on_input(Msg::Pass).on_submit(Msg::Confirm) })
-                    .push(text(&self.error).style(k.error))
-                    .push(row![btn("Cancel", (!self.busy).then_some(Msg::Close), k.selected, k.text),
-                        btn(if self.busy { "Restoring…" } else { "Restore and remove encryption" }, (!self.busy).then_some(Msg::Confirm), k.text, k.bg)].spacing(8));
-            }
-            Modal::ForgetFace => {
-                body = body.push(h("Forget enrolled face?", 24))
-                    .push(text("This deletes your local face profile and clears the saved face-unlock password from your desktop keyring. Use your directory password to unlock your folders until you enroll and enable face unlock again."))
-                    .push(row![btn("Cancel", (!self.busy).then_some(Msg::FaceSettings), k.selected, k.text),
-                        btn("Forget face", (!self.busy).then_some(Msg::Confirm), rgb(0xc7162b), Color::WHITE)].spacing(8));
-            }
-            Modal::FaceSettings => {
-                let input = text_input("Current directory password", &self.pass)
-                    .secure(true)
-                    .padding(9);
-                body = body.push(h("Face unlock", 24))
-                    .push(text(if self.face_enrolled { "A face is enrolled on this computer." } else { "Enroll your face with the infrared camera first." }))
-                    .push(row![btn("Enroll face", (!self.busy && !self.face_enrolled).then_some(Msg::FaceEnroll), k.selected, k.text),
-                        btn("Forget face", (!self.busy && self.face_enrolled).then_some(Msg::ForgetFacePrompt), k.selected, k.text)].spacing(8))
-                    .push(text("Save your directory password in the desktop keyring to unlock folders with your infrared camera. Other apps with access to your unlocked keyring may also read the saved password."))
-                    .push(if self.busy { input } else { input.on_input(Msg::Pass).on_submit(Msg::Confirm) })
-                    .push(text(&self.error).style(k.error))
-                    .push(row![btn("Close", (!self.busy).then_some(Msg::Close), k.selected, k.text),
-                        btn("Forget saved password", (!self.busy).then_some(Msg::FaceForget), k.selected, k.text),
-                        btn("Enable face unlock", (!self.busy && self.face_enrolled).then_some(Msg::Confirm), k.text, k.bg)].spacing(8));
-            }
-            Modal::ChangePassword => {
-                let password = |label, value, msg: fn(String) -> Msg| {
-                    let input = text_input(label, value).secure(true).padding(9);
-                    if self.busy {
-                        input
-                    } else {
-                        input.on_input(msg).on_submit(Msg::Confirm)
-                    }
-                };
-                body = body.push(h("Change directory password", 24))
-                    .push(text("Use the current password to change the password for all enrolled directories."))
-                    .push(password("Current password", &self.current_password, Msg::CurrentPassword))
-                    .push(password("New password", &self.pass, Msg::Pass))
-                    .push(password("Confirm new password", &self.again, Msg::Again))
-                    .push(text(&self.error).style(k.error))
-                    .push(row![btn("Cancel", (!self.busy).then_some(Msg::Close), k.selected, k.text),
-                        btn("Change password", (!self.busy).then_some(Msg::Confirm), k.text, k.bg)].spacing(8));
-            }
-            Modal::Pass(mode) => {
-                let (title, explanation) = match mode {
-                    Mode::Startup => ("Unlock your encrypted directories", "Mount protected folders at their original paths, or recover an older archive."),
-                    Mode::Decrypt => ("Unlock encrypted directories", "Enter your directory password to access your folders."),
-                    Mode::Encrypt if self.c.encrypt_dirs.is_empty() || self.c.encrypt_dirs.iter().any(|d| !vault::managed(&self.p, d)) => ("Set up directory encryption", "Select folders and enter a password. Use your current password when adding to an existing set. Close apps using these folders before confirming. BeauCold retains a plaintext backup of each original for review."),
-                    Mode::Encrypt => ("Lock directories", "Close apps using these directories before unmounting them."),
-                };
-                body = body
-                    .push(h(title, 24))
-                    .push(text(explanation).size(15).style(k.muted));
-                if mode.decrypting() {
-                    body = body.push(
-                        row![
-                            btn(
-                                "Unlock with face",
-                                (!self.busy).then_some(Msg::FaceUnlock),
-                                k.selected,
-                                k.text
-                            ),
-                            btn(
-                                "Set up face unlock",
-                                (!self.busy).then_some(Msg::FaceSettings),
-                                k.selected,
-                                k.text
-                            )
-                        ]
-                        .spacing(8),
-                    );
-                }
-                if *mode == Mode::Encrypt
-                    && (self.c.encrypt_dirs.is_empty() || self.needs_passphrase(*mode))
-                {
-                    for dir in &self.c.encrypt_dirs {
-                        body = body.push(mono(dir.display()));
-                    }
-                    if !self.busy {
-                        body = body.push(
-                            row![
-                                text_input("~/Private", &self.dir)
-                                    .on_input(Msg::Path)
-                                    .on_submit(Msg::Add),
-                                btn("Add directory", Some(Msg::Add), k.selected, k.text)
-                            ]
-                            .spacing(8),
-                        );
-                        if !self.dir_error.is_empty() {
-                            body = body.push(text(&self.dir_error).style(k.error));
-                        }
-                    }
-                }
-                if self.needs_passphrase(*mode)
-                    || (*mode == Mode::Encrypt && self.c.encrypt_dirs.is_empty())
-                {
-                    let mut input = text_input("Passphrase", &self.pass)
-                        .style(theme::TextInput::Custom(Box::new(
-                            crate::theme::EntryPaint(k),
-                        )))
-                        .secure(true)
-                        .padding(10);
-                    if !self.busy {
-                        input = input.on_input(Msg::Pass).on_submit(Msg::Confirm)
-                    }
-                    body = body.push(input);
-                    if !mode.decrypting() {
-                        let mut confirm = text_input("Confirm passphrase", &self.again)
-                            .style(theme::TextInput::Custom(Box::new(
-                                crate::theme::EntryPaint(k),
-                            )))
-                            .secure(true)
-                            .padding(10);
-                        if !self.busy {
-                            confirm = confirm.on_input(Msg::Again).on_submit(Msg::Confirm)
-                        }
-                        body = body.push(confirm)
-                    }
-                }
-                if !self.error.is_empty() {
-                    body = body.push(text(&self.error).style(k.error).size(14))
-                }
-                if self.busy {
-                    body = body.push(
-                        text(if mode.decrypting() {
-                            "Opening protected folders…"
-                        } else {
-                            "Closing directories…"
-                        })
-                        .style(k.warning),
-                    )
-                }
-                body = body.push(
-                    row![
-                        space(),
-                        btn(
-                            if *mode == Mode::Startup {
-                                "Skip for Now"
-                            } else {
-                                "Cancel"
-                            },
-                            (!self.busy).then_some(Msg::Close),
-                            k.selected,
-                            k.text
-                        ),
-                        btn(
-                            "Confirm",
-                            (!self.busy).then_some(Msg::Confirm),
-                            rgb(0x109b26),
-                            Color::WHITE
-                        )
-                    ]
-                    .spacing(8),
-                )
-            }
-        }
-        let panel = container(pane(k, body))
-            .padding(24)
-            .max_width(580)
-            .style(surface(
-                k.card,
-                if matches!(m, Modal::Threat(..)) {
-                    rgb(0xe95420)
-                } else {
-                    k.border
-                },
-                10.,
-            ));
-        let f = (self.opened.elapsed().as_secs_f32() / 0.16).min(1.);
-        container(panel)
-            .padding(20)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x()
-            .center_y()
-            .style(surface(
-                Color::from_rgba8(12, 12, 14, 0.72 * f),
-                Color::TRANSPARENT,
-                0.,
-            ))
-            .into()
-    }
 }
 impl Application for App {
     type Executor = executor::Default;
@@ -950,6 +382,8 @@ impl Application for App {
             None
         };
         let audit = AuditLogger::new(p.audit_log.clone());
+        let open_dirs = vault::unlocked_dirs(&p).unwrap_or_default();
+        let face_enrolled = vault::face::enrolled(&p);
         let vnc_log = c.vnc_log.display().to_string();
         let helper = vault::gocryptfs_path(&p);
         let helper_ready = helper.is_ok();
@@ -963,7 +397,7 @@ impl Application for App {
             helper_status,
             helper_ready,
             setup_pending: false,
-            face_enrolled: false,
+            face_enrolled,
             current_password: Zeroizing::default(),
             installing_helper: false,
             vnc_log,
@@ -995,6 +429,18 @@ impl Application for App {
             dir_error: String::new(),
             notice: String::new(),
             error: String::new(),
+            clock: Instant::now(),
+            unseen: 0,
+            last_alert: None,
+            flash: None,
+            last_check: None,
+            open_dirs,
+            ticks: 0,
+            tab_changed: Instant::now(),
+            last_title_press: None,
+            traffic_hover: false,
+            resizing: false,
+            window_size: Size::new(980., 640.),
         };
         if let Err(e) = &app.count {
             app.error = e.clone();
@@ -1017,13 +463,18 @@ impl Application for App {
     fn theme(&self) -> Theme {
         let k = Colors::new(self.appearance());
         Theme::custom(
-            self.theme_name().into(),
+            if k.dark {
+                "BeauCold dark"
+            } else {
+                "BeauCold light"
+            }
+            .into(),
             theme::Palette {
-                background: k.bg,
+                background: k.window,
                 text: k.text,
-                primary: rgb(0xe95420),
-                success: rgb(0x109b26),
-                danger: rgb(0xc7162b),
+                primary: k.accent,
+                success: k.success,
+                danger: k.danger,
             },
         )
     }
@@ -1081,14 +532,31 @@ impl Application for App {
                 iced::Event::Window(_, iced::window::Event::Unfocused) => {
                     Some(Msg::WindowFocus(false))
                 }
+                iced::Event::Window(_, iced::window::Event::Resized { width, height }) => {
+                    Some(Msg::Resized(Size::new(width as f32, height as f32)))
+                }
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                     ..
                 }) => Some(Msg::Close),
                 _ => None,
             }),
-            if self.modal.is_some() && self.opened.elapsed() < Duration::from_millis(190) {
-                iced::time::every(Duration::from_millis(20)).map(|_| Msg::Frame)
+            if self.animating() {
+                // About 30 frames a second, only while something moves on screen.
+                iced::time::every(Duration::from_millis(33)).map(|_| Msg::Frame)
+            } else {
+                Subscription::none()
+            },
+            if self.resizing {
+                iced::event::listen_with(|e, _| match e {
+                    iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                        Some(Msg::ResizeTo(position))
+                    }
+                    iced::Event::Mouse(iced::mouse::Event::ButtonReleased(_)) => {
+                        Some(Msg::EndResize)
+                    }
+                    _ => None,
+                })
             } else {
                 Subscription::none()
             },
@@ -1119,10 +587,7 @@ impl Application for App {
                 self.update_busy = false;
                 self.update_status = match result {
                     Ok(Some(release)) => {
-                        let message = format!(
-                            "Version {} · build {} available",
-                            release.version, release.build
-                        );
+                        let message = format!("Version {} is available", release.version);
                         self.update_release = Some(release);
                         message
                     }
@@ -1136,7 +601,7 @@ impl Application for App {
                 }
                 if let Some(release) = self.update_release.clone() {
                     self.update_busy = true;
-                    self.update_status = "Downloading and verifying SHA-256…".into();
+                    self.update_status = "Downloading and checking the signature…".into();
                     return Command::perform(
                         async move {
                             tokio::task::spawn_blocking(move || {
@@ -1236,19 +701,11 @@ impl Application for App {
                 }
             }
             Msg::Tab(t) => {
+                if self.tab != t {
+                    self.tab_changed = Instant::now();
+                }
                 self.tab = t;
                 self.notice.clear()
-            }
-            Msg::Theme => {
-                self.c.theme = match self.c.theme {
-                    ThemeMode::System => ThemeMode::Dark,
-                    ThemeMode::Dark => ThemeMode::Light,
-                    ThemeMode::Light => ThemeMode::System,
-                };
-                if self.c.theme == ThemeMode::System {
-                    self.system_theme = system_theme();
-                }
-                self.save();
             }
             Msg::Toggle(key, v) => {
                 if matches!(key, Switch::Monitoring | Switch::Sessions) {
@@ -1277,16 +734,17 @@ impl Application for App {
                     Switch::Tools => self.c.watch_tools = v,
                     Switch::Processes => self.c.watch_processes = v,
                     Switch::Alerts => self.c.auto_alert_modal = v,
+                    Switch::Motion => self.c.reduce_motion = v,
                 };
                 self.c.sync_preset_from_toggles();
-                self.notice = "Save changes in Settings.".into();
+                self.save();
                 if !self.c.auto_alert_modal {
                     self.pending.clear()
                 }
             }
             Msg::Preset(p) => {
                 self.c.apply_preset(p);
-                self.notice = "Preset applied. Save settings to keep it.".into();
+                self.save();
                 if !self.c.auto_alert_modal {
                     self.pending.clear()
                 }
@@ -1360,7 +818,7 @@ impl Application for App {
             }
             Msg::EncryptionRemoved(path, result) => {
                 self.busy = false;
-                self.count = vault::count(&self.p);
+                self.refresh_vault();
                 match result {
                     Ok(message) => {
                         self.c.encrypt_dirs.retain(|dir| dir != &path);
@@ -1395,7 +853,7 @@ impl Application for App {
                     let mut notifications = Vec::new();
                     for id in fresh {
                         let detail = format!("logind reports an active remote session for your account (session {id}).");
-                        self.entry(detail.clone());
+                        self.alert(detail.clone(), Detector::Sessions);
                         self.log("remote_session", &detail);
                         if self.c.auto_alert_modal {
                             if !self.focused {
@@ -1441,23 +899,20 @@ impl Application for App {
                     self.entry(status.into());
                     self.log("monitor_status", status);
                 }
+                self.last_check = Some(Instant::now());
                 let current: BTreeSet<Sharer> = scan.found.into_iter().collect();
-                let previous = std::mem::replace(&mut self.sharers, current);
-                for gone in previous.difference(&self.sharers) {
+                let previous = std::mem::replace(&mut self.sharers, current.clone());
+                for gone in previous.difference(&current) {
                     let detail =
                         format!("{} stopped ({}, pid {})", gone.tool, gone.program, gone.pid);
-                    self.feed.push_front(format!(
-                        "[{}] {detail}",
-                        chrono::Local::now().format("%H:%M:%S")
-                    ));
+                    self.entry(detail.clone());
                     let _ = self.audit.log_event("sharing_program_stopped", &detail);
                 }
-                self.feed.truncate(500);
                 let fresh: Vec<_> = self.sharers.difference(&previous).cloned().collect();
                 let mut notifications = Vec::new();
                 for sharer in fresh {
                     let detail = sharer.detail();
-                    self.entry(detail.clone());
+                    self.alert(detail.clone(), Detector::Programs);
                     self.log("sharing_program", &detail);
                     if self.c.auto_alert_modal {
                         if !self.focused {
@@ -1473,9 +928,20 @@ impl Application for App {
                 return notify(notifications);
             }
             Msg::Tick => {
+                self.ticks = self.ticks.wrapping_add(1);
+                if self.ticks % 4 == 0 {
+                    self.refresh_vault();
+                }
+                if self
+                    .flash
+                    .is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(3))
+                {
+                    self.flash = None;
+                }
                 if !self.c.monitoring || !self.tcp_enabled() {
                     return Command::none();
                 }
+                self.last_check = Some(Instant::now());
                 let previous = self.watch.unavailable;
                 let peers = self.watch.poll(&self.c);
                 for (i, family) in ["IPv4", "IPv6"].iter().enumerate() {
@@ -1499,7 +965,7 @@ impl Application for App {
                             detail = format!("{detail} · {label}");
                         }
                     }
-                    self.entry(detail.clone());
+                    self.alert(detail.clone(), Detector::for_protocol(peer.protocol));
                     self.log("remote_connection", &detail);
                     if !self.focused && self.c.auto_alert_modal {
                         notifications.push(detail);
@@ -1528,7 +994,7 @@ impl Application for App {
                     local: 5900,
                     outbound: false,
                 };
-                self.entry(format!("Simulated · {}", peer.detail()));
+                self.alert(format!("Test alert · {}", peer.detail()), Detector::Vnc);
                 self.open(Modal::Threat(
                     peer,
                     chrono::Local::now().format("%F  %T").to_string(),
@@ -1537,8 +1003,59 @@ impl Application for App {
             Msg::Clear => self.feed.clear(),
             Msg::Close => {
                 if !self.busy {
-                    self.next()
+                    let was_alert = Self::is_alert(self.modal.as_ref());
+                    self.next();
+                    if was_alert && !Self::is_alert(self.modal.as_ref()) {
+                        self.unseen = 0;
+                    }
                 }
+            }
+            Msg::Ack => self.unseen = 0,
+            Msg::ShowActivity => {
+                self.tab = Tab::Monitor;
+                self.tab_changed = Instant::now();
+                return self.update(Msg::Close);
+            }
+            Msg::QuickFace => {
+                if !self.busy {
+                    self.open(Modal::Pass(Mode::Decrypt));
+                    return self.update(Msg::FaceUnlock);
+                }
+            }
+            Msg::TitlePress => {
+                let double = self
+                    .last_title_press
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(400));
+                self.last_title_press = Some(Instant::now());
+                return if double {
+                    self.last_title_press = None;
+                    iced::window::toggle_maximize(iced::window::Id::MAIN)
+                } else {
+                    iced::window::drag(iced::window::Id::MAIN)
+                };
+            }
+            Msg::Minimize => {
+                self.focused = false;
+                return iced::window::minimize(iced::window::Id::MAIN, true);
+            }
+            Msg::ToggleMaximize => return iced::window::toggle_maximize(iced::window::Id::MAIN),
+            Msg::TrafficHover(v) => self.traffic_hover = v,
+            Msg::StartResize => self.resizing = true,
+            Msg::EndResize => self.resizing = false,
+            Msg::ResizeTo(point) => {
+                if self.resizing {
+                    // The grip sits in the bottom-right corner, so the cursor marks the new size.
+                    let size = Size::new((point.x + 4.).max(780.), (point.y + 4.).max(520.));
+                    return iced::window::resize(iced::window::Id::MAIN, size);
+                }
+            }
+            Msg::Resized(size) => self.window_size = size,
+            Msg::SetTheme(mode) => {
+                self.c.theme = mode;
+                if mode == ThemeMode::System {
+                    self.system_theme = system_theme();
+                }
+                self.save();
             }
             Msg::Open(m) => self.open(Modal::Pass(m)),
             Msg::Pass(s) => *self.pass = s,
@@ -1770,7 +1287,7 @@ impl Application for App {
             }
             Msg::Done(result) => {
                 self.busy = false;
-                self.count = vault::count(&self.p);
+                self.refresh_vault();
                 match result {
                     Ok(outcome) => {
                         if outcome.encrypted && !outcome.warnings.is_empty() {
@@ -1793,134 +1310,7 @@ impl Application for App {
         Command::none()
     }
     fn view(&self) -> El<'_> {
-        let k = Colors::new(self.appearance());
-        let active = self.active();
-        let signal = if active { k.positive } else { k.warning };
-        let accent = rgb(if active { 0x109b26 } else { 0xe95420 });
-        let dot = container(Space::new(7, 7)).style(surface(accent, accent, 4.));
-        let pill = container(
-            row![
-                dot,
-                h(
-                    if active && self.limited_coverage() {
-                        "Limited coverage"
-                    } else if active {
-                        "Active"
-                    } else {
-                        "Off"
-                    },
-                    13
-                )
-                .style(signal)
-            ]
-            .spacing(6)
-            .align_items(Alignment::Center),
-        )
-        .padding([4, 12])
-        .style(surface(
-            if self.appearance() == ThemeMode::Dark {
-                if active {
-                    rgb(0x223b29)
-                } else {
-                    rgb(0x423123)
-                }
-            } else if active {
-                rgb(0xe1f2e5)
-            } else {
-                rgb(0xffeedb)
-            },
-            accent,
-            20.,
-        ));
-        let header = row![
-            container(pill).width(Length::Fill),
-            column![
-                h("BeauCold", 21),
-                text("Desktop Security & Encrypted Directories")
-                    .size(13)
-                    .style(k.muted)
-            ]
-            .align_items(Alignment::Center),
-            container(btn(self.theme_name(), Some(Msg::Theme), k.selected, k.text))
-                .width(Length::Fill)
-                .align_x(alignment::Horizontal::Right)
-        ]
-        .align_items(Alignment::Center);
-        let header = container(header)
-            .padding([10, 18])
-            .width(Length::Fill)
-            .style(surface(k.header, k.border, 0.));
-        let mut menu = Column::new().spacing(6);
-        for (tab, name) in [
-            (Tab::Monitor, "Connection monitor"),
-            (Tab::Vault, "Encrypted Directories"),
-            (Tab::Settings, "Settings"),
-        ] {
-            let selected = tab == self.tab;
-            let bar = container(Space::new(4, 27)).style(surface(
-                if selected {
-                    rgb(0xe95420)
-                } else {
-                    Color::TRANSPARENT
-                },
-                Color::TRANSPARENT,
-                2.,
-            ));
-            let content = row![bar, h(name, 15)]
-                .spacing(9)
-                .align_items(Alignment::Center);
-            menu = menu.push(
-                button(content)
-                    .padding([5, 4])
-                    .width(Length::Fill)
-                    .on_press(Msg::Tab(tab))
-                    .style(theme::Button::Custom(Box::new(Paint(
-                        if selected { k.selected } else { k.header },
-                        if selected { k.text } else { k.muted },
-                    )))),
-            );
-        }
-        menu = menu.push(Space::with_height(Length::Fill)).push(btn(
-            "Quit BeauCold",
-            (!self.busy).then_some(Msg::Quit),
-            k.selected,
-            k.text,
-        ));
-        let sidebar = container(menu)
-            .width(220)
-            .height(Length::Fill)
-            .padding([20, 12])
-            .style(surface(k.header, k.border, 0.));
-        let (title, content) = match self.tab {
-            Tab::Monitor => ("Connection monitor", self.monitor(k)),
-            Tab::Vault => ("Encrypted Directories", self.vault(k)),
-            Tab::Settings => ("Settings", self.settings(k)),
-        };
-        let mut page = column![h(title, 29), content]
-            .spacing(14)
-            .padding([16, 0, 18, 4]);
-        if !self.notice.is_empty() {
-            page = page.push(text(&self.notice).size(14).style(k.warning))
-        }
-        let main = row![
-            sidebar,
-            pane(k, page).width(Length::Fill).height(Length::Fill)
-        ]
-        .padding([0, 10, 0, 0])
-        .spacing(16)
-        .height(Length::Fill);
-        let base: El = container(column![header, main])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(surface(k.bg, k.bg, 0.))
-            .into();
-        match &self.modal {
-            Some(m) => Element::new(Layers {
-                base,
-                dialog: self.dialog(k, m),
-            }),
-            None => base,
-        }
+        self.render()
     }
 }
 

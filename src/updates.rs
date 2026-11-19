@@ -15,12 +15,9 @@ pub struct Release {
     pub commit: String,
     pub version: String,
 }
-pub fn installed() -> String {
-    format!(
-        "{} · build {}",
-        env!("CARGO_PKG_VERSION"),
-        option_env!("SCREENGUARD_BUILD").unwrap_or("local")
-    )
+/// The version people see. The build number stays internal: it only orders releases.
+pub fn installed() -> &'static str {
+    env!("CARGO_PKG_VERSION")
 }
 fn parse(text: &str) -> Result<Release> {
     let fields: Vec<_> = text.split_whitespace().collect();
