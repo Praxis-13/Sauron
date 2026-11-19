@@ -1,0 +1,10 @@
+# Rust build output
+/target/
+
+# Generated release packages
+/screenguard-*.tar.gz
+/screenguard-*.zip
+
+# Python cache
+__pycache__/
+*.py[cod]
