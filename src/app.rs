@@ -60,6 +60,10 @@ pub enum Msg {
     RulePort(String),
     RuleLabel(String),
     SaveRule,
+    CheckUpdates,
+    UpdatesChecked(Result<Option<screenguard::updates::Release>, String>),
+    DownloadUpdate,
+    UpdateDownloaded(Result<std::path::PathBuf, String>),
     InstallGocryptfs,
     ChangePassword,
     CurrentPassword(String),
@@ -99,6 +103,9 @@ pub struct App {
     again: Zeroizing<String>,
     installing_helper: bool,
     helper_status: String,
+    update_status: String,
+    update_busy: bool,
+    update_release: Option<screenguard::updates::Release>,
     helper_ready: bool,
     setup_pending: bool,
     current_password: Zeroizing<String>,
@@ -470,6 +477,12 @@ impl App {
                 btn("Change directory password", (self.helper_ready && self.c.encrypt_dirs.iter().any(|d| vault::managed(&self.p, d)) && !self.installing_helper).then_some(Msg::ChangePassword), k.selected, k.text),
                 text("Uses your configured APT repositories. Mounting requires workstation FUSE access.").size(13).style(k.muted)
             ].spacing(8)),
+            card(k, column![h("Updates", 18),
+                text(format!("Installed {}", screenguard::updates::installed())),
+                text(&self.update_status),
+                row![btn("Check for updates", (!self.update_busy).then_some(Msg::CheckUpdates), k.selected, k.text),
+                    btn("Download update", (!self.update_busy && self.update_release.is_some()).then_some(Msg::DownloadUpdate), k.selected, k.text)].spacing(8)
+            ].spacing(8)),
             card(k, rules),
             card(k, column![h("Security preset", 18), text("Choose which remote services to monitor.").size(14).style(k.muted), presets].spacing(10)),
             card(
@@ -666,6 +679,9 @@ impl Application for App {
         let helper_ready = helper.is_ok();
         let helper_status = helper.map(|path| format!("Using {}", path.display())).unwrap_or_else(|e| e);
         let mut app = Self {
+            update_status: String::new(),
+            update_busy: false,
+            update_release: None,
             helper_status,
             helper_ready,
             setup_pending: false,
@@ -764,6 +780,46 @@ impl Application for App {
             Msg::Focus(true) => return iced::widget::focus_previous(),
             Msg::Focus(false) => return iced::widget::focus_next(),
             Msg::Frame => (),
+            Msg::CheckUpdates => {
+                if self.update_busy { return Command::none(); }
+                self.update_busy = true;
+                self.update_release = None;
+                self.update_status = "Checking for updates…".into();
+                return Command::perform(async {
+                    tokio::task::spawn_blocking(screenguard::updates::check).await.map_err(|e| e.to_string())?
+                }, Msg::UpdatesChecked);
+            }
+            Msg::UpdatesChecked(result) => {
+                self.update_busy = false;
+                self.update_status = match result {
+                    Ok(Some(release)) => {
+                        let message = format!("Version {} · build {} available", release.version, release.build);
+                        self.update_release = Some(release);
+                        message
+                    }
+                    Ok(None) => "Up to date".into(),
+                    Err(error) => error,
+                };
+            }
+            Msg::DownloadUpdate => {
+                if self.update_busy { return Command::none(); }
+                if let Some(release) = self.update_release.clone() {
+                    self.update_busy = true;
+                    self.update_status = "Downloading and verifying SHA-256…".into();
+                    let home = self.p.home_dir.clone();
+                    return Command::perform(async move {
+                        tokio::task::spawn_blocking(move || screenguard::updates::download(&release, &home))
+                            .await.map_err(|e| e.to_string())?
+                    }, Msg::UpdateDownloaded);
+                }
+            }
+            Msg::UpdateDownloaded(result) => {
+                self.update_busy = false;
+                self.update_status = match result {
+                    Ok(path) => { self.update_release = None; format!("Checksum verified. Saved {}", path.display()) }
+                    Err(error) => error,
+                };
+            }
             Msg::RulePort(v) => self.rule_port = v,
             Msg::RuleLabel(v) => self.rule_label = v,
             Msg::InstallGocryptfs => {
