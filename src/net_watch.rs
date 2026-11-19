@@ -95,7 +95,9 @@ fn endpoint(s: &str) -> Option<(IpAddr, u16)> {
     }
     let addr = match words.len() {
         4 => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(words).ok()?)),
-        16 => normalize_ip(IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(words).ok()?))),
+        16 => normalize_ip(IpAddr::V6(Ipv6Addr::from(
+            <[u8; 16]>::try_from(words).ok()?,
+        ))),
         _ => return None,
     };
     let port_num = u16::from_str_radix(port, 16).ok()?;
@@ -385,7 +387,11 @@ mod tests {
         assert_eq!(outbound(&c, 21117), Some("RustDesk"));
         // Your own VNC viewer connecting out is not a sign of being watched.
         assert_eq!(outbound(&c, 5900), None);
-        let off = Config { watch_tools: false, watch_vnc: false, ..Config::default() };
+        let off = Config {
+            watch_tools: false,
+            watch_vnc: false,
+            ..Config::default()
+        };
         assert_eq!(inbound(&off, 11100), None);
         assert_eq!(outbound(&off, 789), None);
         assert_eq!(outbound(&off, 5500), None);
@@ -402,7 +408,13 @@ mod tests {
             outbound: true,
         };
         assert_eq!(peer.detail(), "Epoptes :40000 -> 192.0.2.9:789 (outgoing)");
-        let inbound_peer = Peer { protocol: "VNC", remote: 51000, local: 5900, outbound: false, ..peer };
+        let inbound_peer = Peer {
+            protocol: "VNC",
+            remote: 51000,
+            local: 5900,
+            outbound: false,
+            ..peer
+        };
         assert_eq!(inbound_peer.detail(), "VNC 192.0.2.9:51000 -> :5900");
     }
 

@@ -5,13 +5,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-
 use beaucold::config::AppPaths;
 use beaucold::vault::{self, Mode};
 use zeroize::Zeroizing;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
 
 struct TestDir {
     path: PathBuf,
@@ -166,7 +164,13 @@ fn vault_manifest_hardening_rejects_traversal_and_symlinks() {
     let valid_sha = "a".repeat(64);
     let valid_dir = paths.home_dir.join("Priv");
 
-    for bad_archive in [".enc", ".hidden.enc", "..enc", "a..b.tar.enc", "../../etc/x"] {
+    for bad_archive in [
+        ".enc",
+        ".hidden.enc",
+        "..enc",
+        "a..b.tar.enc",
+        "../../etc/x",
+    ] {
         let m = format!(
             "count=1\n[entry_0]\noriginal_path={}\narchive_name={}\nsha256={}\n",
             valid_dir.display(),
@@ -222,18 +226,23 @@ fn vault_manifest_hardening_rejects_traversal_and_symlinks() {
     .is_err());
 }
 
-
 #[test]
 fn failed_import_keeps_source_and_does_not_create_archives() {
-    let tmp=TestDir::new("failed-import");
-    let p=AppPaths::from_home(tmp.path.clone());
-    let dir=p.home_dir.join("Private");
+    let tmp = TestDir::new("failed-import");
+    let p = AppPaths::from_home(tmp.path.clone());
+    let dir = p.home_dir.join("Private");
     fs::create_dir(&dir).unwrap();
-    fs::write(dir.join("note"),b"original").unwrap();
-    let result=vault::execute(&p,Mode::Encrypt,&[dir.clone()],Zeroizing::new(String::new()),None);
+    fs::write(dir.join("note"), b"original").unwrap();
+    let result = vault::execute(
+        &p,
+        Mode::Encrypt,
+        &[dir.clone()],
+        Zeroizing::new(String::new()),
+        None,
+    );
     assert!(result.is_err());
-    assert_eq!(fs::read(dir.join("note")).unwrap(),b"original");
-    assert_eq!(vault::count(&p),Ok(0));
+    assert_eq!(fs::read(dir.join("note")).unwrap(), b"original");
+    assert_eq!(vault::count(&p), Ok(0));
     assert!(!p.manifest_file.exists());
 }
 
@@ -250,12 +259,21 @@ fn insufficient_space_stops_the_entire_import_before_registration() {
     let source = second.join("sparse");
     let name = CString::new(p.home_dir.as_os_str().as_bytes()).unwrap();
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    assert_eq!(unsafe { libc::statvfs(name.as_ptr(), stat.as_mut_ptr()) }, 0);
+    assert_eq!(
+        unsafe { libc::statvfs(name.as_ptr(), stat.as_mut_ptr()) },
+        0
+    );
     let stat = unsafe { stat.assume_init() };
     let size = stat.f_bavail * stat.f_frsize + (1 << 20);
     fs::File::create(&source).unwrap().set_len(size).unwrap();
-    let error = vault::execute(&p, Mode::Encrypt, &[first.clone(), second.clone()],
-        Zeroizing::new("test".into()), None).unwrap_err();
+    let error = vault::execute(
+        &p,
+        Mode::Encrypt,
+        &[first.clone(), second.clone()],
+        Zeroizing::new("test".into()),
+        None,
+    )
+    .unwrap_err();
     assert!(error.contains("Insufficient storage"), "{error}");
     assert!(!vault::managed(&p, &first) && !vault::managed(&p, &second));
     assert_eq!(fs::metadata(source).unwrap().len(), size);
@@ -263,26 +281,59 @@ fn insufficient_space_stops_the_entire_import_before_registration() {
 
 #[test]
 fn recover_old_archive_then_offer_import() {
-    use sha2::{Digest,Sha256};
-    let tmp=TestDir::new("legacy");
-    let p=AppPaths::from_home(tmp.path.clone());
-    let dir=p.home_dir.join("Private");
+    use sha2::{Digest, Sha256};
+    let tmp = TestDir::new("legacy");
+    let p = AppPaths::from_home(tmp.path.clone());
+    let dir = p.home_dir.join("Private");
     fs::create_dir(&dir).unwrap();
-    fs::write(dir.join("note"),b"original").unwrap();
+    fs::write(dir.join("note"), b"original").unwrap();
     fs::create_dir_all(&p.vault_dir).unwrap();
-    fs::set_permissions(&p.vault_dir,fs::Permissions::from_mode(0o700)).unwrap();
-    let tar=p.home_dir.join("fixture.tar");
-    assert!(Command::new("/bin/tar").arg("-cf").arg(&tar).arg("-C").arg(&p.home_dir).arg("Private").status().unwrap().success());
-    let archive=p.vault_dir.join("vault_0.tar.enc");
-    assert!(Command::new("/usr/bin/openssl").args(["enc","-aes-256-cbc","-pbkdf2","-iter","200000","-salt","-pass","pass:test-fixture","-in"]).arg(tar).arg("-out").arg(&archive).status().unwrap().success());
-    let sha=format!("{:x}",Sha256::digest(fs::read(&archive).unwrap()));
-    fs::write(&p.manifest_file,format!("count=1\n[entry_0]\noriginal_path={}\narchive_name=vault_0.tar.enc\nsha256={sha}\n",dir.display())).unwrap();
+    fs::set_permissions(&p.vault_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let tar = p.home_dir.join("fixture.tar");
+    assert!(Command::new("/bin/tar")
+        .arg("-cf")
+        .arg(&tar)
+        .arg("-C")
+        .arg(&p.home_dir)
+        .arg("Private")
+        .status()
+        .unwrap()
+        .success());
+    let archive = p.vault_dir.join("vault_0.tar.enc");
+    assert!(Command::new("/usr/bin/openssl")
+        .args([
+            "enc",
+            "-aes-256-cbc",
+            "-pbkdf2",
+            "-iter",
+            "200000",
+            "-salt",
+            "-pass",
+            "pass:test-fixture",
+            "-in"
+        ])
+        .arg(tar)
+        .arg("-out")
+        .arg(&archive)
+        .status()
+        .unwrap()
+        .success());
+    let sha = format!("{:x}", Sha256::digest(fs::read(&archive).unwrap()));
+    fs::write(
+        &p.manifest_file,
+        format!(
+            "count=1\n[entry_0]\noriginal_path={}\narchive_name=vault_0.tar.enc\nsha256={sha}\n",
+            dir.display()
+        ),
+    )
+    .unwrap();
     fs::remove_dir_all(&dir).unwrap();
-    let recover=|pw:&str| vault::execute(&p,Mode::Startup,&[],Zeroizing::new(pw.into()),None);
+    let recover =
+        |pw: &str| vault::execute(&p, Mode::Startup, &[], Zeroizing::new(pw.into()), None);
     assert!(recover("wrong").is_err());
     assert!(archive.exists());
     assert!(recover("test-fixture").unwrap().decrypted);
-    assert_eq!(fs::read(dir.join("note")).unwrap(),b"original");
+    assert_eq!(fs::read(dir.join("note")).unwrap(), b"original");
 }
 
 #[test]
@@ -299,43 +350,54 @@ fn user_install_and_mount_roundtrip() {
 
 fn roundtrip(install: bool) {
     // Keep the fixture for recovery if a live mount fails.
-    let tmp=std::mem::ManuallyDrop::new(TestDir::new("live-fuse"));
-    let p=AppPaths::from_home(tmp.path.clone());
-    eprintln!("gocryptfs test home: {}",p.home_dir.display());
+    let tmp = std::mem::ManuallyDrop::new(TestDir::new("live-fuse"));
+    let p = AppPaths::from_home(tmp.path.clone());
+    eprintln!("gocryptfs test home: {}", p.home_dir.display());
     if install {
         vault::install_gocryptfs(&p).unwrap();
-        assert_eq!(vault::gocryptfs_path(&p).unwrap(), p.data_dir.join("bin/gocryptfs"));
+        assert_eq!(
+            vault::gocryptfs_path(&p).unwrap(),
+            p.data_dir.join("bin/gocryptfs")
+        );
     }
-    let dir=p.home_dir.join("Private");
+    let dir = p.home_dir.join("Private");
     fs::create_dir(&dir).unwrap();
-    fs::write(dir.join("note"),b"first").unwrap();
-    let run=|mode,pw:&str| vault::execute(&p,mode,&[dir.clone()],Zeroizing::new(pw.into()),None);
-    let result=run(Mode::Encrypt,"test").unwrap();
+    fs::write(dir.join("note"), b"first").unwrap();
+    let run =
+        |mode, pw: &str| vault::execute(&p, mode, &[dir.clone()], Zeroizing::new(pw.into()), None);
+    let result = run(Mode::Encrypt, "test").unwrap();
     assert!(!result.warnings.is_empty());
     assert!(dir.is_dir() && !dir.join("note").exists());
-    assert_eq!(vault::count(&p),Ok(1));
-    assert!(run(Mode::Decrypt,"wrong").is_err());
-    run(Mode::Decrypt,"test").unwrap();
-    assert_eq!(fs::read(dir.join("note")).unwrap(),b"first");
-    fs::write(dir.join("note"),b"second").unwrap();
-    let held=fs::File::open(dir.join("note")).unwrap();
-    assert!(run(Mode::Encrypt,"").is_err());
+    assert_eq!(vault::count(&p), Ok(1));
+    assert!(run(Mode::Decrypt, "wrong").is_err());
+    run(Mode::Decrypt, "test").unwrap();
+    assert_eq!(fs::read(dir.join("note")).unwrap(), b"first");
+    fs::write(dir.join("note"), b"second").unwrap();
+    let held = fs::File::open(dir.join("note")).unwrap();
+    assert!(run(Mode::Encrypt, "").is_err());
     drop(held);
-    run(Mode::Encrypt,"").unwrap();
-    run(Mode::Decrypt,"test").unwrap();
-    assert_eq!(fs::read(dir.join("note")).unwrap(),b"second");
-    run(Mode::Encrypt,"").unwrap();
+    run(Mode::Encrypt, "").unwrap();
+    run(Mode::Decrypt, "test").unwrap();
+    assert_eq!(fs::read(dir.join("note")).unwrap(), b"second");
+    run(Mode::Encrypt, "").unwrap();
     let second = p.home_dir.join("Second");
     fs::create_dir(&second).unwrap();
     fs::write(second.join("note"), b"another directory").unwrap();
-    vault::execute(&p, Mode::Encrypt, &[second.clone()], Zeroizing::new("test".into()), None).unwrap();
+    vault::execute(
+        &p,
+        Mode::Encrypt,
+        &[second.clone()],
+        Zeroizing::new("test".into()),
+        None,
+    )
+    .unwrap();
     assert!(vault::change_password(&p, "incorrect", "updated").is_err());
     vault::change_password(&p, "test", "updated").unwrap();
-    assert!(run(Mode::Decrypt,"test").is_err());
-    run(Mode::Decrypt,"updated").unwrap();
+    assert!(run(Mode::Decrypt, "test").is_err());
+    run(Mode::Decrypt, "updated").unwrap();
     assert_eq!(fs::read(dir.join("note")).unwrap(), b"second");
     assert_eq!(fs::read(second.join("note")).unwrap(), b"another directory");
-    run(Mode::Encrypt,"").unwrap();
+    run(Mode::Encrypt, "").unwrap();
     let config = beaucold::config::Config {
         encrypt_dirs: vec![dir.clone(), second.clone()],
         ..Default::default()
@@ -347,7 +409,7 @@ fn roundtrip(install: bool) {
     assert!(vault::remove_encryption(&p, &dir, "updated").is_err());
     assert_eq!(fs::read(dir.join("written-while-locked")).unwrap(), b"keep");
     fs::remove_file(dir.join("written-while-locked")).unwrap();
-    run(Mode::Decrypt,"updated").unwrap();
+    run(Mode::Decrypt, "updated").unwrap();
     let held = fs::File::open(dir.join("note")).unwrap();
     assert!(vault::remove_encryption(&p, &dir, "updated").is_err());
     drop(held);
@@ -365,7 +427,10 @@ fn roundtrip(install: bool) {
     assert_eq!(fs::read(backup.join("note")).unwrap(), b"first");
     assert!(!vault::managed(&p, &dir));
     assert!(vault::managed(&p, &second));
-    assert_eq!(beaucold::config::Config::load(&p).unwrap().encrypt_dirs, vec![second.clone()]);
+    assert_eq!(
+        beaucold::config::Config::load(&p).unwrap().encrypt_dirs,
+        vec![second.clone()]
+    );
     vault::remove_encryption(&p, &second, "updated").unwrap();
     assert_eq!(vault::count(&p), Ok(0));
     assert_eq!(fs::read(second.join("note")).unwrap(), b"another directory");
@@ -376,7 +441,8 @@ fn roundtrip(install: bool) {
 #[ignore = "requires gocryptfs, FUSE and a disposable Secret Service session"]
 fn face_unlock_keyring_roundtrip() {
     // Refuse to create credentials in the developer's normal desktop session.
-    let test_home = std::env::var_os("SCREENGUARD_TEST_KEYRING_HOME").expect("use disposable session");
+    let test_home =
+        std::env::var_os("SCREENGUARD_TEST_KEYRING_HOME").expect("use disposable session");
     assert_eq!(std::env::var_os("HOME").as_ref(), Some(&test_home));
     let p = AppPaths::from_home(test_home.into());
     let face = p.face_dir.clone();
@@ -397,7 +463,9 @@ if [ "$4" = enroll ]; then printf 'test profile' > "$BEAUCOLD_FACE_DIR/face.npy"
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("document"), b"latest").unwrap();
     let dirs = vec![dir.clone()];
-    let lock = |pw: &str| vault::execute(&p, Mode::Encrypt, &dirs, Zeroizing::new(pw.into()), None).unwrap();
+    let lock = |pw: &str| {
+        vault::execute(&p, Mode::Encrypt, &dirs, Zeroizing::new(pw.into()), None).unwrap()
+    };
     lock("test password");
 
     assert!(vault::face::enable(&p, "incorrect").is_err());

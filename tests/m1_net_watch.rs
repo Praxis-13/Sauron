@@ -100,7 +100,12 @@ fn net_watch_warns_only_after_connection_is_established() {
         &[
             proc_row(0, &hex_v4(lip, 5900), &hex_v4(rip1, 41001), "01"), // ESTABLISHED
             proc_row(1, &hex_v4(lip, 5911), &hex_v4(rip2, 41002), "03"), // SYN_RECV
-            proc_row(2, &hex_v4(lip, 5900), &hex_v4(Ipv4Addr::UNSPECIFIED, 0), "0A"), // LISTEN
+            proc_row(
+                2,
+                &hex_v4(lip, 5900),
+                &hex_v4(Ipv4Addr::UNSPECIFIED, 0),
+                "0A",
+            ), // LISTEN
             proc_row(3, &hex_v4(lip, 5901), &hex_v4(rip1, 41003), "06"), // TIME_WAIT
             proc_row(4, &hex_v4(lip, 5902), &hex_v4(rip1, 41004), "02"), // SYN_SENT
             proc_row(5, &hex_v4(lip, 5903), &hex_v4(rip1, 41005), "07"), // CLOSE
@@ -110,16 +115,14 @@ fn net_watch_warns_only_after_connection_is_established() {
     let ev = watch.poll_paths(&cfg, &tcp, &tcp6, &log, t0);
     assert_eq!(
         ev,
-        vec![
-            Peer {
-                protocol: "VNC",
-                ip: IpAddr::V4(rip1),
-                remote: 41001,
-                local_ip: IpAddr::V4(lip),
-                local: 5900,
-                outbound: false,
-            },
-        ]
+        vec![Peer {
+            protocol: "VNC",
+            ip: IpAddr::V4(rip1),
+            remote: 41001,
+            local_ip: IpAddr::V4(lip),
+            local: 5900,
+            outbound: false,
+        },]
     );
 
     // Transition rip2 from SYN_RECV (03) -> ESTABLISHED (01) must alert once
@@ -213,7 +216,12 @@ fn net_watch_ipv6_and_ipv4_mapped_normalization() {
     write_proc(
         &tcp6,
         &[
-            proc_row(0, &format!("{v6_loop}:170E"), &format!("{v6_loop}:B352"), "01"),
+            proc_row(
+                0,
+                &format!("{v6_loop}:170E"),
+                &format!("{v6_loop}:B352"),
+                "01",
+            ),
             proc_row(
                 1,
                 &format!("{v4_mapped}:170F"),
@@ -240,7 +248,12 @@ fn net_watch_ipv6_and_ipv4_mapped_normalization() {
     let mapped = Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc000, 0x022a);
     write_proc(
         &tcp6,
-        &[proc_row(0, &hex_v6(mapped, 5904), &hex_v6(mapped, 50000), "01")],
+        &[proc_row(
+            0,
+            &hex_v6(mapped, 5904),
+            &hex_v6(mapped, 50000),
+            "01",
+        )],
     );
     let ev2 = watch.poll_paths(&cfg, &tcp, &tcp6, &log, t0 + Duration::from_millis(500));
     assert_eq!(ev2.len(), 1);
@@ -534,18 +547,26 @@ fn custom_port_survives_tcp_table_outage_without_duplicate_warning() {
     let (tcp, tcp6, log) = tmp.fixtures();
     let mut cfg = Config::default();
     cfg.custom_ports.insert(2000, "Lab VNC".into());
-    let row = proc_row(0, &hex_v4(Ipv4Addr::LOCALHOST, 2000),
-        &hex_v4(Ipv4Addr::new(192, 0, 2, 1), 42000), "01");
+    let row = proc_row(
+        0,
+        &hex_v4(Ipv4Addr::LOCALHOST, 2000),
+        &hex_v4(Ipv4Addr::new(192, 0, 2, 1), 42000),
+        "01",
+    );
     let mut watch = Watch::default();
     write_proc(&tcp, std::slice::from_ref(&row));
     let events = watch.poll_paths(&cfg, &tcp, &tcp6, &log, Instant::now());
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].local, 2000);
     fs::remove_file(&tcp).unwrap();
-    assert!(watch.poll_paths(&cfg, &tcp, &tcp6, &log, Instant::now()).is_empty());
+    assert!(watch
+        .poll_paths(&cfg, &tcp, &tcp6, &log, Instant::now())
+        .is_empty());
     assert_eq!(watch.unavailable, [true, false]);
     write_proc(&tcp, &[row]);
     fs::remove_file(&tcp6).unwrap();
-    assert!(watch.poll_paths(&cfg, &tcp, &tcp6, &log, Instant::now()).is_empty());
+    assert!(watch
+        .poll_paths(&cfg, &tcp, &tcp6, &log, Instant::now())
+        .is_empty());
     assert_eq!(watch.unavailable, [false, true]);
 }

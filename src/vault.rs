@@ -21,9 +21,9 @@ use zeroize::Zeroizing;
 mod installer;
 pub use installer::{executable as gocryptfs_path, install_gocryptfs};
 pub mod face;
-mod space;
 mod overlay;
-pub use overlay::{change_password, managed, remove_encryption, retained_backup, removal_paths};
+mod space;
+pub use overlay::{change_password, managed, removal_paths, remove_encryption, retained_backup};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -58,8 +58,13 @@ fn validate(p: &AppPaths, path: &Path, exists: bool) -> Result<PathBuf> {
     }
     let mut base = p.home_dir.clone();
     for part in rel.components() {
-        if [b".screenguard-original-".as_slice(), b".screenguard-restore-"].iter()
-            .any(|prefix| part.as_os_str().as_bytes().starts_with(prefix)) {
+        if [
+            b".screenguard-original-".as_slice(),
+            b".screenguard-restore-",
+        ]
+        .iter()
+        .any(|prefix| part.as_os_str().as_bytes().starts_with(prefix))
+        {
             return Err("BeauCold backup and restore directories are reserved.".into());
         }
         base.push(part);
@@ -172,7 +177,8 @@ impl Drop for Temp {
 // Tar has already recorded the original modes. Change only staged directories;
 // anchor traversal and chmod to open directory descriptors, never symlink targets.
 fn prepare_cleanup(path: &Path) -> io::Result<()> {
-    let dir = OpenOptions::new().read(true)
+    let dir = OpenOptions::new()
+        .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(path)?;
     let mode = dir.metadata()?.mode();
@@ -280,7 +286,8 @@ fn cipher(input: &mut File, output: &mut File, pass: &str) -> Result<()> {
             }
         });
     }
-    run(&mut cmd).map_err(|_| "Legacy recovery failed. Check the archive and passphrase.".to_owned())?;
+    run(&mut cmd)
+        .map_err(|_| "Legacy recovery failed. Check the archive and passphrase.".to_owned())?;
     output.rewind().map_err(err)?;
     Ok(())
 }
@@ -534,7 +541,10 @@ pub fn execute(
     let mut validated = Vec::<PathBuf>::new();
     for dir in planned {
         let path = validate(p, dir, true)?;
-        if validated.iter().any(|d| path.starts_with(d) || d.starts_with(&path)) {
+        if validated
+            .iter()
+            .any(|d| path.starts_with(d) || d.starts_with(&path))
+        {
             return Err("Overlapping directory selections.".into());
         }
         validated.push(path);
@@ -546,11 +556,21 @@ pub fn execute(
     }
     let mut outcome = VaultOutcome::default();
     if legacy {
-        if !mode.decrypting() {return Err("Unlock the legacy vault before continuing.".into())}
+        if !mode.decrypting() {
+            return Err("Unlock the legacy vault before continuing.".into());
+        }
         decrypt(p, &pass)?;
-        outcome.warnings.push("Legacy folders restored. Select Protect and lock to import them into gocryptfs.".into());
+        outcome.warnings.push(
+            "Legacy folders restored. Select Protect and lock to import them into gocryptfs."
+                .into(),
+        );
         outcome.decrypted = true;
-        audit_best_effort(audit, &mut outcome, "LEGACY_RECOVERED", "Legacy folders restored");
+        audit_best_effort(
+            audit,
+            &mut outcome,
+            "LEGACY_RECOVERED",
+            "Legacy folders restored",
+        );
         return Ok(outcome);
     }
     if mode.decrypting() {

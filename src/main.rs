@@ -1,11 +1,11 @@
-mod sessions;
 mod app;
 mod layers;
+mod sessions;
 mod theme;
-use iced::Application;
 use beaucold::audit::AuditLogger;
 use beaucold::cli::{parse_cli_args, version_text, CliAction};
 use beaucold::config::{AppPaths, Config};
+use iced::Application;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -24,7 +24,8 @@ fn main() -> ExitCode {
             };
             for note in &moved {
                 eprintln!("{note}");
-                let _ = AuditLogger::new(paths.audit_log.clone()).log_event("FOLDER_MIGRATION", note);
+                let _ =
+                    AuditLogger::new(paths.audit_log.clone()).log_event("FOLDER_MIGRATION", note);
             }
             let config = match Config::load_with_fallback(&paths) {
                 Ok((c, warnings)) => {
@@ -44,8 +45,7 @@ fn main() -> ExitCode {
                     Config::default()
                 }
             };
-            let mut settings =
-                iced::Settings::with_flags((paths, config, initial_tab));
+            let mut settings = iced::Settings::with_flags((paths, config, initial_tab));
             settings.window.size = iced::Size::new(960., 600.);
             settings.window.min_size = Some(iced::Size::new(760., 460.));
             settings.window.position = iced::window::Position::Centered;

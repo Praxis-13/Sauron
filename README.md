@@ -226,7 +226,7 @@ Some tests are skipped by default because they need a real FUSE mount or the net
 cargo test --offline --test m1_vault real_mount_same_path_roundtrip -- --ignored --nocapture
 ```
 
-Every push to `main` runs the tests, builds a release, signs it, uploads it with its SHA-256 checksum, and publishes a GitHub Release. A separate lint job reports `cargo fmt` and `clippy` problems without blocking the release.
+Every push to `main` runs the tests, builds a release, signs it, uploads it with its SHA-256 checksum, and publishes a GitHub Release. Code must pass `cargo fmt --check` before a release is published, so run `cargo fmt` before you push. `clippy` warnings are reported but don't block a release.
 
 ### 🔑 Release signing key (maintainers)
 

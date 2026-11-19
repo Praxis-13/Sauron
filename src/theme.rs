@@ -1,8 +1,8 @@
+use beaucold::config::ThemeMode;
 use iced::{
     widget::{button, container},
     Border, Color, Theme,
 };
-use beaucold::config::ThemeMode;
 pub fn rgb(n: u32) -> Color {
     Color::from_rgb8((n >> 16) as u8, (n >> 8) as u8, n as u8)
 }
@@ -142,19 +142,29 @@ impl iced::widget::scrollable::StyleSheet for Rail {
     fn active(&self, _: &Theme) -> iced::widget::scrollable::Appearance {
         use iced::widget::scrollable::{Appearance, Scrollbar, Scroller};
         Appearance {
-            container: Default::default(), gap: None,
+            container: Default::default(),
+            gap: None,
             scrollbar: Scrollbar {
-                background: None, border: Border::default(),
+                background: None,
+                border: Border::default(),
                 scroller: Scroller {
-                    color: Color { a: 0.48, ..self.0.muted },
-                    border: Border { radius: 4.into(), ..Border::default() }
-                }
-            }
+                    color: Color {
+                        a: 0.48,
+                        ..self.0.muted
+                    },
+                    border: Border {
+                        radius: 4.into(),
+                        ..Border::default()
+                    },
+                },
+            },
         }
     }
     fn hovered(&self, theme: &Theme, on_rail: bool) -> iced::widget::scrollable::Appearance {
         let mut rail = self.active(theme);
-        if on_rail { rail.scrollbar.scroller.color = self.0.muted; }
+        if on_rail {
+            rail.scrollbar.scroller.color = self.0.muted;
+        }
         rail
     }
 }

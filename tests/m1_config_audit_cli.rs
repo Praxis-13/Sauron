@@ -446,10 +446,7 @@ fn audit_sanitizes_crlf_and_nul() {
     let logger = AuditLogger::new(paths.audit_log.clone());
 
     logger
-        .log_event(
-            "EV\r\nFAKE",
-            "msg\n[2026-01-01T00:00:00Z] FORGE: x\0y",
-        )
+        .log_event("EV\r\nFAKE", "msg\n[2026-01-01T00:00:00Z] FORGE: x\0y")
         .unwrap();
 
     let raw = fs::read(&paths.audit_log).unwrap();
@@ -509,7 +506,9 @@ fn audit_rotates_at_max_bytes_and_refuses_symlink_backup() {
 
     logger2.log_event("BIG", "second_entry").unwrap();
     assert!(backup2.exists());
-    assert!(fs::read_to_string(&backup2).unwrap().contains("first_entry"));
+    assert!(fs::read_to_string(&backup2)
+        .unwrap()
+        .contains("first_entry"));
     assert!(fs::read_to_string(&paths2.audit_log)
         .unwrap()
         .contains("second_entry"));
@@ -620,7 +619,10 @@ fn audit_cross_process_flock_blocks_until_release() {
     let status = child.wait().expect("wait flock child");
     assert!(status.success());
 
-    handle.join().expect("join logger thread").expect("log_event");
+    handle
+        .join()
+        .expect("join logger thread")
+        .expect("log_event");
     let content = fs::read_to_string(&paths.audit_log).unwrap();
     assert!(content.contains("AFTER_FLOCK: released"));
 }
@@ -633,11 +635,15 @@ fn audit_cross_process_flock_blocks_until_release() {
 fn cli_parser_and_binary_execution() {
     assert_eq!(
         parse_cli_args(Vec::<String>::new()),
-        Ok(CliAction::RunGui { initial_tab: Tab::Monitor })
+        Ok(CliAction::RunGui {
+            initial_tab: Tab::Monitor
+        })
     );
     assert_eq!(
         parse_cli_args(["--settings".to_string()]),
-        Ok(CliAction::RunGui { initial_tab: Tab::Settings })
+        Ok(CliAction::RunGui {
+            initial_tab: Tab::Settings
+        })
     );
     assert!(parse_cli_args(["--logout".to_string()]).is_err());
 
@@ -727,12 +733,19 @@ encrypt_dirs=/tmp/keep_one;/tmp/keep_two
     assert_eq!(cfg2.preset, SecurityPreset::Custom);
     assert_eq!(
         cfg2.encrypt_dirs,
-        vec![PathBuf::from("/tmp/keep_one"), PathBuf::from("/tmp/keep_two")]
+        vec![
+            PathBuf::from("/tmp/keep_one"),
+            PathBuf::from("/tmp/keep_two")
+        ]
     );
     assert_eq!(warnings2.len(), 2);
 
     // Control byte in encrypt_dirs rejected by strict load, recovered by fallback
-    fs::write(&paths.settings_file, "theme=light\nencrypt_dirs=/tmp/bad\rkey=1\n").unwrap();
+    fs::write(
+        &paths.settings_file,
+        "theme=light\nencrypt_dirs=/tmp/bad\rkey=1\n",
+    )
+    .unwrap();
     assert!(matches!(
         Config::load(&paths),
         Err(ConfigError::Parse { .. })
@@ -763,11 +776,7 @@ fn config_load_with_fallback_still_refuses_symlinks_and_non_files() {
     let paths2 = AppPaths::from_home(tmp2.path().to_path_buf());
     let real_dot_cfg = tmp2.path().join("real_dot_cfg");
     fs::create_dir_all(real_dot_cfg.join("beaucold")).unwrap();
-    fs::write(
-        real_dot_cfg.join("beaucold/settings.ini"),
-        b"theme=light\n",
-    )
-    .unwrap();
+    fs::write(real_dot_cfg.join("beaucold/settings.ini"), b"theme=light\n").unwrap();
     symlink(&real_dot_cfg, tmp2.path().join(".config")).unwrap();
 
     assert!(matches!(

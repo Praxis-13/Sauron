@@ -83,16 +83,25 @@ impl AppPaths {
         let home = self.home_dir.clone();
         let mut pick = |legacy: &str, new: PathBuf| -> PathBuf {
             let old = home.join(legacy);
-            let old_is_dir = fs::symlink_metadata(&old).map(|m| m.is_dir()).unwrap_or(false);
+            let old_is_dir = fs::symlink_metadata(&old)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
             if !old_is_dir {
                 return new;
             }
             if fs::symlink_metadata(&new).is_ok() {
-                notes.push(format!("Old ScreenGuard folder left in place: {}. BeauCold uses {}.", old.display(), new.display()));
+                notes.push(format!(
+                    "Old ScreenGuard folder left in place: {}. BeauCold uses {}.",
+                    old.display(),
+                    new.display()
+                ));
                 return new;
             }
             if busy {
-                notes.push(format!("Encrypted folders are unlocked, so {} keeps its old name until a later start.", old.display()));
+                notes.push(format!(
+                    "Encrypted folders are unlocked, so {} keeps its old name until a later start.",
+                    old.display()
+                ));
                 return old;
             }
             match fs::rename(&old, &new) {
@@ -101,7 +110,10 @@ impl AppPaths {
                     new
                 }
                 Err(e) => {
-                    notes.push(format!("Could not move {} ({e}); using it for now.", old.display()));
+                    notes.push(format!(
+                        "Could not move {} ({e}); using it for now.",
+                        old.display()
+                    ));
                     old
                 }
             }
@@ -116,9 +128,14 @@ impl AppPaths {
 /// True when any BeauCold gocryptfs view (tagged `sg-…`) is mounted.
 fn vault_mounted(mountinfo: &str) -> bool {
     mountinfo.lines().any(|line| {
-        let Some((_, tail)) = line.split_once(" - ") else { return false };
+        let Some((_, tail)) = line.split_once(" - ") else {
+            return false;
+        };
         let mut fields = tail.split_whitespace();
-        fields.next() == Some("fuse.gocryptfs") && fields.next().is_some_and(|source| source.starts_with("sg-"))
+        fields.next() == Some("fuse.gocryptfs")
+            && fields
+                .next()
+                .is_some_and(|source| source.starts_with("sg-"))
     })
 }
 
@@ -464,14 +481,23 @@ impl Config {
                     Err(e) => return Err(e),
                 },
                 "port_rule" => {
-                    let rule = std::str::from_utf8(val_bytes).ok().and_then(|s| s.split_once(' '))
+                    let rule = std::str::from_utf8(val_bytes)
+                        .ok()
+                        .and_then(|s| s.split_once(' '))
                         .and_then(|(port, label)| Some((port.parse::<u16>().ok()?, label.trim())))
                         .filter(|(port, label)| *port > 0 && Self::valid_port_label(label));
                     if let Some((port, label)) = rule {
                         custom_ports.insert(port, label.to_string());
                     } else {
-                        let err = ConfigError::Parse { line: line_num, message: "invalid port rule".into() };
-                        if lenient { warnings.push(err.to_string()); } else { return Err(err); }
+                        let err = ConfigError::Parse {
+                            line: line_num,
+                            message: "invalid port rule".into(),
+                        };
+                        if lenient {
+                            warnings.push(err.to_string());
+                        } else {
+                            return Err(err);
+                        }
                     }
                 }
                 "theme" => match parse_theme(val_bytes, line_num) {
@@ -481,39 +507,40 @@ impl Config {
                 },
                 "watch_vnc" => match parse_bool(val_bytes, line_num) {
                     Ok(v) => parsed_watch_vnc = Some(v),
-                    Err(err) if lenient => {
-                        warnings.push(format!("{err}; using default watch_vnc"))
-                    }
+                    Err(err) if lenient => warnings.push(format!("{err}; using default watch_vnc")),
                     Err(err) => return Err(err),
                 },
                 "watch_ssh" => match parse_bool(val_bytes, line_num) {
                     Ok(v) => parsed_watch_ssh = Some(v),
-                    Err(err) if lenient => {
-                        warnings.push(format!("{err}; using default watch_ssh"))
-                    }
+                    Err(err) if lenient => warnings.push(format!("{err}; using default watch_ssh")),
                     Err(err) => return Err(err),
                 },
                 "watch_rdp" => match parse_bool(val_bytes, line_num) {
                     Ok(v) => parsed_watch_rdp = Some(v),
-                    Err(err) if lenient => {
-                        warnings.push(format!("{err}; using default watch_rdp"))
-                    }
+                    Err(err) if lenient => warnings.push(format!("{err}; using default watch_rdp")),
                     Err(err) => return Err(err),
                 },
                 "watch_tools" => match parse_bool(val_bytes, line_num) {
                     Ok(v) => parsed_watch_tools = Some(v),
-                    Err(err) if lenient => warnings.push(format!("{err}; using default watch_tools")),
+                    Err(err) if lenient => {
+                        warnings.push(format!("{err}; using default watch_tools"))
+                    }
                     Err(err) => return Err(err),
                 },
                 "watch_processes" => match parse_bool(val_bytes, line_num) {
                     Ok(v) => parsed_watch_processes = Some(v),
-                    Err(err) if lenient => warnings.push(format!("{err}; using default watch_processes")),
+                    Err(err) if lenient => {
+                        warnings.push(format!("{err}; using default watch_processes"))
+                    }
                     Err(err) => return Err(err),
                 },
                 "vnc_log" => match std::str::from_utf8(trim_ascii_bytes(val_bytes))
                     .map_err(|_| "vnc_log must be UTF-8")
                     .and_then(|v| Self::valid_vnc_log(v).map(|_| PathBuf::from(v)))
-                    .map_err(|message| ConfigError::Parse { line: line_num, message: message.into() }) {
+                    .map_err(|message| ConfigError::Parse {
+                        line: line_num,
+                        message: message.into(),
+                    }) {
                     Ok(v) => parsed_vnc_log = Some(v),
                     Err(err) if lenient => warnings.push(format!("{err}; using default vnc_log")),
                     Err(err) => return Err(err),
@@ -580,7 +607,11 @@ impl Config {
 
     /// The x11vnc log must be an absolute, single-line path.
     pub fn valid_vnc_log(path: &str) -> Result<(), &'static str> {
-        if !path.starts_with('/') || path.len() > 4096 || path.chars().any(char::is_control) || path.trim() != path {
+        if !path.starts_with('/')
+            || path.len() > 4096
+            || path.chars().any(char::is_control)
+            || path.trim() != path
+        {
             return Err("vnc_log must be an absolute path on one line");
         }
         Ok(())
@@ -599,7 +630,10 @@ impl Config {
         out.extend_from_slice(format!("watch_sessions={}\n", self.watch_sessions).as_bytes());
         for (port, label) in &self.custom_ports {
             if *port == 0 || !Self::valid_port_label(label) {
-                return Err(ConfigError::Parse { line: 0, message: "invalid custom port rule".into() });
+                return Err(ConfigError::Parse {
+                    line: 0,
+                    message: "invalid custom port rule".into(),
+                });
             }
             out.extend_from_slice(format!("port_rule={port} {label}\n").as_bytes());
         }
@@ -608,8 +642,13 @@ impl Config {
         out.extend_from_slice(format!("watch_rdp={}\n", self.watch_rdp).as_bytes());
         out.extend_from_slice(format!("watch_tools={}\n", self.watch_tools).as_bytes());
         out.extend_from_slice(format!("watch_processes={}\n", self.watch_processes).as_bytes());
-        let log = self.vnc_log.to_str().filter(|v| Self::valid_vnc_log(v).is_ok())
-            .ok_or_else(|| ConfigError::InvalidPath("vnc_log must be an absolute path on one line".into()))?;
+        let log = self
+            .vnc_log
+            .to_str()
+            .filter(|v| Self::valid_vnc_log(v).is_ok())
+            .ok_or_else(|| {
+                ConfigError::InvalidPath("vnc_log must be an absolute path on one line".into())
+            })?;
         out.extend_from_slice(format!("vnc_log={log}\n").as_bytes());
         out.extend_from_slice(format!("auto_alert_modal={}\n", self.auto_alert_modal).as_bytes());
         out.extend_from_slice(b"encrypt_dirs=");
@@ -620,7 +659,10 @@ impl Config {
             if bytes.is_empty() {
                 continue;
             }
-            if bytes.iter().any(|&b| b == b'\0' || b == b'\n' || b == b'\r') {
+            if bytes
+                .iter()
+                .any(|&b| b == b'\0' || b == b'\n' || b == b'\r')
+            {
                 return Err(ConfigError::InvalidPath(
                     "encrypt_dirs entry contains forbidden control character (\\0, \\n, or \\r)"
                         .to_string(),
@@ -996,8 +1038,14 @@ mod tests {
         let (paths, notes) = AppPaths::from_home(home.clone()).migrate_with(Some(""));
         assert_eq!(paths, AppPaths::from_home(home.clone()));
         assert_eq!(notes.len(), 3);
-        assert_eq!(fs::read_to_string(paths.data_dir.join("marker")).unwrap(), LEGACY_DATA);
-        assert_eq!(fs::read_to_string(paths.face_dir.join("marker")).unwrap(), LEGACY_FACE);
+        assert_eq!(
+            fs::read_to_string(paths.data_dir.join("marker")).unwrap(),
+            LEGACY_DATA
+        );
+        assert_eq!(
+            fs::read_to_string(paths.face_dir.join("marker")).unwrap(),
+            LEGACY_FACE
+        );
         assert!(!home.join(LEGACY_CONFIG).exists());
 
         // Both present: keep the new folder and leave the old one alone.
@@ -1069,7 +1117,9 @@ encrypt_dirs=/home/example/Documents/very_secret_files_pls;
         assert!(cfg.auto_alert_modal);
         assert_eq!(
             cfg.encrypt_dirs,
-            vec![PathBuf::from("/home/example/Documents/very_secret_files_pls")]
+            vec![PathBuf::from(
+                "/home/example/Documents/very_secret_files_pls"
+            )]
         );
     }
 

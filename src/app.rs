@@ -2,13 +2,6 @@ use crate::{
     layers::Layers,
     theme::{rgb, surface, Colors, Paint},
 };
-use iced::{
-    alignment, executor, theme,
-    widget::{
-        button, column, container, row, scrollable, text, text_input, toggler, Column, Row, Space,
-    },
-    Alignment, Application, Color, Command, Element, Font, Length, Subscription, Theme,
-};
 use beaucold::{
     audit::AuditLogger,
     cli::Tab,
@@ -16,6 +9,13 @@ use beaucold::{
     net_watch::{Peer, Watch},
     procs::{Scan, Sharer},
     vault::{self, Mode, VaultOutcome},
+};
+use iced::{
+    alignment, executor, theme,
+    widget::{
+        button, column, container, row, scrollable, text, text_input, toggler, Column, Row, Space,
+    },
+    Alignment, Application, Color, Command, Element, Font, Length, Subscription, Theme,
 };
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -164,10 +164,17 @@ fn btn<'a>(s: &str, msg: Option<Msg>, bg: Color, fg: Color) -> iced::widget::But
         .style(theme::Button::Custom(Box::new(Paint(bg, fg))))
 }
 fn pane<'a>(k: Colors, content: impl Into<El<'a>>) -> scrollable::Scrollable<'a, Msg> {
-    let rail = scrollable::Properties::new().width(7).scroller_width(5).margin(2);
-    scrollable(container(content).width(Length::Fill).padding([0, 12, 0, 0]))
-        .direction(scrollable::Direction::Vertical(rail))
-        .style(theme::Scrollable::Custom(Box::new(crate::theme::Rail(k))))
+    let rail = scrollable::Properties::new()
+        .width(7)
+        .scroller_width(5)
+        .margin(2);
+    scrollable(
+        container(content)
+            .width(Length::Fill)
+            .padding([0, 12, 0, 0]),
+    )
+    .direction(scrollable::Direction::Vertical(rail))
+    .style(theme::Scrollable::Custom(Box::new(crate::theme::Rail(k))))
 }
 fn card<'a>(k: Colors, content: impl Into<El<'a>>) -> El<'a> {
     container(content)
@@ -193,17 +200,33 @@ fn control<'a>(k: Colors, name: &str, hint: &str, state: bool, key: Switch) -> E
     .into()
 }
 fn system_theme() -> ThemeMode {
-    let setting = |key: &str| std::process::Command::new(beaucold::tools::path("gsettings"))
-        .args(["get", "org.gnome.desktop.interface", key]).output().ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().trim_matches('\'').to_lowercase())
-        .unwrap_or_default();
+    let setting = |key: &str| {
+        std::process::Command::new(beaucold::tools::path("gsettings"))
+            .args(["get", "org.gnome.desktop.interface", key])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .trim_matches('\'')
+                    .to_lowercase()
+            })
+            .unwrap_or_default()
+    };
     let dark = match setting("color-scheme").as_str() {
         "prefer-dark" => true,
         "prefer-light" => false,
-        _ => std::env::var("GTK_THEME").unwrap_or_else(|_| setting("gtk-theme")).to_lowercase().contains("dark"),
+        _ => std::env::var("GTK_THEME")
+            .unwrap_or_else(|_| setting("gtk-theme"))
+            .to_lowercase()
+            .contains("dark"),
     };
-    if dark { ThemeMode::Dark } else { ThemeMode::Light }
+    if dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    }
 }
 
 fn notify(notifications: Vec<String>) -> Command<Msg> {
@@ -211,18 +234,25 @@ fn notify(notifications: Vec<String>) -> Command<Msg> {
         return Command::none();
     }
     let body = notifications.join("\n");
-    Command::perform(tokio::task::spawn_blocking(move || {
-        std::process::Command::new(beaucold::tools::path("notify-send"))
-            .args(["--", "BeauCold", &body])
-            .status()
-            .map(|status| !status.success())
-            .unwrap_or(true)
-    }), |result| Msg::NotificationFailed(result.unwrap_or(true)))
+    Command::perform(
+        tokio::task::spawn_blocking(move || {
+            std::process::Command::new(beaucold::tools::path("notify-send"))
+                .args(["--", "BeauCold", &body])
+                .status()
+                .map(|status| !status.success())
+                .unwrap_or(true)
+        }),
+        |result| Msg::NotificationFailed(result.unwrap_or(true)),
+    )
 }
 
 impl App {
     fn appearance(&self) -> ThemeMode {
-        if self.c.theme == ThemeMode::System { self.system_theme } else { self.c.theme }
+        if self.c.theme == ThemeMode::System {
+            self.system_theme
+        } else {
+            self.c.theme
+        }
     }
     fn log(&mut self, event: &str, detail: &str) {
         if let Err(e) = self.audit.log_event(event, detail) {
@@ -237,7 +267,9 @@ impl App {
         self.feed.truncate(500);
     }
     fn open(&mut self, m: Modal) {
-        if matches!(m, Modal::FaceSettings) { self.face_enrolled = vault::face::enrolled(&self.p); }
+        if matches!(m, Modal::FaceSettings) {
+            self.face_enrolled = vault::face::enrolled(&self.p);
+        }
         self.current_password.zeroize();
         self.pass.zeroize();
         self.again.zeroize();
@@ -253,7 +285,9 @@ impl App {
         self.error.clear();
         if std::mem::take(&mut self.setup_pending) {
             self.directory_setup();
-            if self.modal.is_some() { return; }
+            if self.modal.is_some() {
+                return;
+            }
         }
         if self.c.auto_alert_modal {
             if let Some(warning) = self.pending.pop_front() {
@@ -265,7 +299,13 @@ impl App {
         self.tab = Tab::Vault;
         if self.count != Ok(0) {
             self.open(Modal::Pass(Mode::Decrypt));
-        } else if self.c.encrypt_dirs.is_empty() || self.c.encrypt_dirs.iter().any(|d| !vault::managed(&self.p, d)) {
+        } else if self.c.encrypt_dirs.is_empty()
+            || self
+                .c
+                .encrypt_dirs
+                .iter()
+                .any(|d| !vault::managed(&self.p, d))
+        {
             self.open(Modal::Pass(Mode::Encrypt));
         } else {
             self.notice = "Your encrypted directories are already set up.".into();
@@ -281,22 +321,50 @@ impl App {
         self.c.monitoring && (self.c.watch_sessions || self.c.watch_processes || self.tcp_enabled())
     }
     fn tcp_enabled(&self) -> bool {
-        self.c.watch_vnc || self.c.watch_ssh || self.c.watch_rdp || self.c.watch_tools || !self.c.custom_ports.is_empty()
+        self.c.watch_vnc
+            || self.c.watch_ssh
+            || self.c.watch_rdp
+            || self.c.watch_tools
+            || !self.c.custom_ports.is_empty()
     }
     fn limited_coverage(&self) -> bool {
-        (self.tcp_enabled() && self.watch.unavailable.contains(&true)) || self.sessions_unavailable
+        (self.tcp_enabled() && self.watch.unavailable.contains(&true))
+            || self.sessions_unavailable
             || (self.c.watch_processes && (self.processes_unavailable || self.processes_hidden))
     }
     fn needs_passphrase(&self, mode: Mode) -> bool {
-        mode.decrypting() || (mode == Mode::Encrypt
-            && self.c.encrypt_dirs.iter().any(|dir| !vault::managed(&self.p, dir)))
+        mode.decrypting()
+            || (mode == Mode::Encrypt
+                && self
+                    .c
+                    .encrypt_dirs
+                    .iter()
+                    .any(|dir| !vault::managed(&self.p, dir)))
     }
     fn monitor(&self, k: Colors) -> El<'_> {
         let switches = column![
-            control(k, "Monitoring", "Turn all detectors on or off together.", self.c.monitoring, Switch::Monitoring),
+            control(
+                k,
+                "Monitoring",
+                "Turn all detectors on or off together.",
+                self.c.monitoring,
+                Switch::Monitoring
+            ),
             h("Connection detectors", 18),
-            control(k, "Remote login sessions", "Sessions marked remote by logind for your account.", self.c.watch_sessions, Switch::Sessions),
-            control(k, "Screen-sharing programs", "Running VNC, remote desktop, classroom and remote-support programs.", self.c.watch_processes, Switch::Processes),
+            control(
+                k,
+                "Remote login sessions",
+                "Sessions marked remote by logind for your account.",
+                self.c.watch_sessions,
+                Switch::Sessions
+            ),
+            control(
+                k,
+                "Screen-sharing programs",
+                "Running VNC, remote desktop, classroom and remote-support programs.",
+                self.c.watch_processes,
+                Switch::Processes
+            ),
             control(
                 k,
                 "VNC detector",
@@ -304,7 +372,13 @@ impl App {
                 self.c.watch_vnc,
                 Switch::Vnc
             ),
-            control(k, "Monitoring and remote-support tools", "Veyon 11100, NoMachine 4000  ·  outgoing Epoptes, TeamViewer, AnyDesk, RustDesk", self.c.watch_tools, Switch::Tools),
+            control(
+                k,
+                "Monitoring and remote-support tools",
+                "Veyon 11100, NoMachine 4000  ·  outgoing Epoptes, TeamViewer, AnyDesk, RustDesk",
+                self.c.watch_tools,
+                Switch::Tools
+            ),
             control(k, "SSH detector", "Port 22", self.c.watch_ssh, Switch::Ssh),
             control(
                 k,
@@ -318,7 +392,11 @@ impl App {
         let logs = if self.feed.is_empty() {
             Column::new().push(
                 mono(if self.active() {
-                    if self.limited_coverage() { "Monitoring has limited coverage" } else { "Waiting for monitoring events" }
+                    if self.limited_coverage() {
+                        "Monitoring has limited coverage"
+                    } else {
+                        "Waiting for monitoring events"
+                    }
                 } else {
                     "Monitoring paused"
                 })
@@ -343,12 +421,7 @@ impl App {
                 .width(Length::Fill)
                 .style(surface(k.inset, k.border, 7.)),
             row![
-                btn(
-                    "Test alert",
-                    Some(Msg::Simulate),
-                    k.selected,
-                    k.text
-                ),
+                btn("Test alert", Some(Msg::Simulate), k.selected, k.text),
                 space(),
                 btn(
                     "Clear Feed",
@@ -359,14 +432,20 @@ impl App {
             ]
         ]
         .spacing(10);
-        column![card(k, feed), card(k, switches)]
-            .spacing(12)
-            .into()
+        column![card(k, feed), card(k, switches)].spacing(12).into()
     }
     fn vault(&self, k: Colors) -> El<'_> {
         let locked = self.count != Ok(0);
         let status = match &self.count {
-            Ok(0) if self.c.encrypt_dirs.iter().any(|d| vault::managed(&self.p,d)) => "Mounted".into(),
+            Ok(0)
+                if self
+                    .c
+                    .encrypt_dirs
+                    .iter()
+                    .any(|d| vault::managed(&self.p, d)) =>
+            {
+                "Mounted".into()
+            }
             Ok(0) => "Ready to protect".into(),
             Ok(n) => format!("Unlock required ({n})"),
             Err(_) => "Manifest needs attention".into(),
@@ -386,8 +465,13 @@ impl App {
                         mono(p.display()),
                         space(),
                         btn(
-                            if vault::managed(&self.p, p) { "Remove encryption" } else { "Remove" },
-                            (!self.busy && (!locked || vault::managed(&self.p, p))).then_some(Msg::Remove(i)),
+                            if vault::managed(&self.p, p) {
+                                "Remove encryption"
+                            } else {
+                                "Remove"
+                            },
+                            (!self.busy && (!locked || vault::managed(&self.p, p)))
+                                .then_some(Msg::Remove(i)),
                             rgb(0xc7162b),
                             Color::WHITE
                         )
@@ -446,12 +530,20 @@ impl App {
         if !self.dir_error.is_empty() {
             manager = manager.push(text(&self.dir_error).size(14).style(k.error));
         }
-        manager = manager.push(pane(k, dirs).height(if self.c.encrypt_dirs.is_empty() { 26 } else { 100 }));
+        manager = manager.push(pane(k, dirs).height(if self.c.encrypt_dirs.is_empty() {
+            26
+        } else {
+            100
+        }));
         column![
             card(k, manager),
             row![
                 btn(
-                    if self.needs_passphrase(Mode::Encrypt) { "Protect selected directories" } else { "Lock directories" },
+                    if self.needs_passphrase(Mode::Encrypt) {
+                        "Protect selected directories"
+                    } else {
+                        "Lock directories"
+                    },
                     (!locked && !self.c.encrypt_dirs.is_empty())
                         .then_some(Msg::Open(Mode::Encrypt)),
                     rgb(0x109b26),
@@ -492,16 +584,30 @@ impl App {
                 },
             ))
         }
-        let log_card = column![h("x11vnc log", 18),
-            text("BeauCold reads this log to catch VNC viewers. Save settings to apply.").size(14).style(k.muted),
-            text_input(beaucold::config::DEFAULT_VNC_LOG, &self.vnc_log).on_input(Msg::VncLog)].spacing(8);
-        let mut rules = column![h("Custom TCP ports", 18),
+        let log_card = column![
+            h("x11vnc log", 18),
+            text("BeauCold reads this log to catch VNC viewers. Save settings to apply.")
+                .size(14)
+                .style(k.muted),
+            text_input(beaucold::config::DEFAULT_VNC_LOG, &self.vnc_log).on_input(Msg::VncLog)
+        ]
+        .spacing(8);
+        let mut rules = column![
+            h("Custom TCP ports", 18),
             text_input("Local port", &self.rule_port).on_input(Msg::RulePort),
-            text_input("Category or description (e.g. VNC · Lab display)", &self.rule_label).on_input(Msg::RuleLabel),
-            btn("Save port rule", Some(Msg::SaveRule), k.selected, k.text)].spacing(8);
+            text_input(
+                "Category or description (e.g. VNC · Lab display)",
+                &self.rule_label
+            )
+            .on_input(Msg::RuleLabel),
+            btn("Save port rule", Some(Msg::SaveRule), k.selected, k.text)
+        ]
+        .spacing(8);
         for (port, label) in &self.c.custom_ports {
-            rules = rules.push(row![text(format!("{port} · {label}")).width(Length::Fill),
-                btn("Remove", Some(Msg::DropRule(*port)), k.selected, k.text)]);
+            rules = rules.push(row![
+                text(format!("{port} · {label}")).width(Length::Fill),
+                btn("Remove", Some(Msg::DropRule(*port)), k.selected, k.text)
+            ]);
         }
         column![
             card(k, column![
@@ -553,7 +659,11 @@ impl App {
         .into()
     }
     fn theme_name(&self) -> &'static str {
-        match self.c.theme { ThemeMode::System => "System", ThemeMode::Dark => "Dark", ThemeMode::Light => "Light" }
+        match self.c.theme {
+            ThemeMode::System => "System",
+            ThemeMode::Dark => "Dark",
+            ThemeMode::Light => "Light",
+        }
     }
     fn dialog(&self, k: Colors, m: &Modal) -> El<'_> {
         let mut body = Column::new().spacing(14);
@@ -564,32 +674,76 @@ impl App {
                 } else {
                     std::net::SocketAddr::new(peer.ip, peer.remote).to_string()
                 };
-                let port = if peer.remote == 0 { "Unavailable in log".into() } else { peer.local.to_string() };
-                let detail = |label, value: String| row![
-                    text(label).size(14).style(k.muted).width(105), mono(value)
-                ].spacing(8);
+                let port = if peer.remote == 0 {
+                    "Unavailable in log".into()
+                } else {
+                    peer.local.to_string()
+                };
+                let detail = |label, value: String| {
+                    row![text(label).size(14).style(k.muted).width(105), mono(value)].spacing(8)
+                };
                 body = body
                     .push(h("Remote connection", 14).style(k.warning))
-                    .push(h(if peer.remote == 0 { "VNC server reported a connection" } else if peer.outbound { "This machine is sending to a remote viewer" } else { "Established TCP connection" }, 26))
-                    .push(container(column![
-                        detail("Remote peer", endpoint),
-                        detail("Local port", port),
-                        detail("Rule", if peer.remote != 0 { self.c.custom_ports.get(&peer.local).cloned() } else { None }.unwrap_or_else(|| peer.protocol.into())),
-                        detail("Detected", time.clone())
-                    ].spacing(9)).padding(14).width(Length::Fill).style(surface(k.inset,k.border,8.)))
-                    .push(row![space(), btn("Dismiss", Some(Msg::Close), k.text, k.bg)]);
+                    .push(h(
+                        if peer.remote == 0 {
+                            "VNC server reported a connection"
+                        } else if peer.outbound {
+                            "This machine is sending to a remote viewer"
+                        } else {
+                            "Established TCP connection"
+                        },
+                        26,
+                    ))
+                    .push(
+                        container(
+                            column![
+                                detail("Remote peer", endpoint),
+                                detail("Local port", port),
+                                detail(
+                                    "Rule",
+                                    if peer.remote != 0 {
+                                        self.c.custom_ports.get(&peer.local).cloned()
+                                    } else {
+                                        None
+                                    }
+                                    .unwrap_or_else(|| peer.protocol.into())
+                                ),
+                                detail("Detected", time.clone())
+                            ]
+                            .spacing(9),
+                        )
+                        .padding(14)
+                        .width(Length::Fill)
+                        .style(surface(k.inset, k.border, 8.)),
+                    )
+                    .push(row![
+                        space(),
+                        btn("Dismiss", Some(Msg::Close), k.text, k.bg)
+                    ]);
             }
             Modal::Session(detail) => {
-                body = body.push(h("Remote login session", 24)).push(text(detail))
-                    .push(row![space(), btn("Dismiss", Some(Msg::Close), k.text, k.bg)]);
+                body = body
+                    .push(h("Remote login session", 24))
+                    .push(text(detail))
+                    .push(row![
+                        space(),
+                        btn("Dismiss", Some(Msg::Close), k.text, k.bg)
+                    ]);
             }
             Modal::Program(detail) => {
-                body = body.push(h("Screen-sharing program", 14).style(k.warning))
-                    .push(h("Someone may be able to see your screen", 24)).push(text(detail))
-                    .push(row![space(), btn("Dismiss", Some(Msg::Close), k.text, k.bg)]);
+                body = body
+                    .push(h("Screen-sharing program", 14).style(k.warning))
+                    .push(h("Someone may be able to see your screen", 24))
+                    .push(text(detail))
+                    .push(row![
+                        space(),
+                        btn("Dismiss", Some(Msg::Close), k.text, k.bg)
+                    ]);
             }
             Modal::RemoveEncryption(path) => {
-                let input = text_input("Current directory password", &self.pass).secure(true).padding(9);
+                let input = text_input("Current directory password", &self.pass)
+                    .secure(true)
+                    .padding(9);
                 body = body.push(h("Remove encryption?", 24))
                     .push(mono(path.display()))
                     .push(text("Close apps using this folder. BeauCold will check free space, restore your latest files here as ordinary unencrypted files, verify the copy, then delete this folder’s encrypted storage."))
@@ -606,7 +760,9 @@ impl App {
                         btn("Forget face", (!self.busy).then_some(Msg::Confirm), rgb(0xc7162b), Color::WHITE)].spacing(8));
             }
             Modal::FaceSettings => {
-                let input = text_input("Current directory password", &self.pass).secure(true).padding(9);
+                let input = text_input("Current directory password", &self.pass)
+                    .secure(true)
+                    .padding(9);
                 body = body.push(h("Face unlock", 24))
                     .push(text(if self.face_enrolled { "A face is enrolled on this computer." } else { "Enroll your face with the infrared camera first." }))
                     .push(row![btn("Enroll face", (!self.busy && !self.face_enrolled).then_some(Msg::FaceEnroll), k.selected, k.text),
@@ -621,7 +777,11 @@ impl App {
             Modal::ChangePassword => {
                 let password = |label, value, msg: fn(String) -> Msg| {
                     let input = text_input(label, value).secure(true).padding(9);
-                    if self.busy { input } else { input.on_input(msg).on_submit(Msg::Confirm) }
+                    if self.busy {
+                        input
+                    } else {
+                        input.on_input(msg).on_submit(Msg::Confirm)
+                    }
                 };
                 body = body.push(h("Change directory password", 24))
                     .push(text("Use the current password to change the password for all enrolled directories."))
@@ -643,42 +803,70 @@ impl App {
                     .push(h(title, 24))
                     .push(text(explanation).size(15).style(k.muted));
                 if mode.decrypting() {
-                    body = body.push(row![
-                        btn("Unlock with face", (!self.busy).then_some(Msg::FaceUnlock), k.selected, k.text),
-                        btn("Set up face unlock", (!self.busy).then_some(Msg::FaceSettings), k.selected, k.text)
-                    ].spacing(8));
+                    body = body.push(
+                        row![
+                            btn(
+                                "Unlock with face",
+                                (!self.busy).then_some(Msg::FaceUnlock),
+                                k.selected,
+                                k.text
+                            ),
+                            btn(
+                                "Set up face unlock",
+                                (!self.busy).then_some(Msg::FaceSettings),
+                                k.selected,
+                                k.text
+                            )
+                        ]
+                        .spacing(8),
+                    );
                 }
-                if *mode == Mode::Encrypt && (self.c.encrypt_dirs.is_empty() || self.needs_passphrase(*mode)) {
-                    for dir in &self.c.encrypt_dirs { body = body.push(mono(dir.display())); }
+                if *mode == Mode::Encrypt
+                    && (self.c.encrypt_dirs.is_empty() || self.needs_passphrase(*mode))
+                {
+                    for dir in &self.c.encrypt_dirs {
+                        body = body.push(mono(dir.display()));
+                    }
                     if !self.busy {
-                        body = body.push(row![text_input("~/Private", &self.dir).on_input(Msg::Path).on_submit(Msg::Add),
-                            btn("Add directory", Some(Msg::Add), k.selected, k.text)].spacing(8));
-                        if !self.dir_error.is_empty() { body = body.push(text(&self.dir_error).style(k.error)); }
+                        body = body.push(
+                            row![
+                                text_input("~/Private", &self.dir)
+                                    .on_input(Msg::Path)
+                                    .on_submit(Msg::Add),
+                                btn("Add directory", Some(Msg::Add), k.selected, k.text)
+                            ]
+                            .spacing(8),
+                        );
+                        if !self.dir_error.is_empty() {
+                            body = body.push(text(&self.dir_error).style(k.error));
+                        }
                     }
                 }
-                if self.needs_passphrase(*mode) || (*mode == Mode::Encrypt && self.c.encrypt_dirs.is_empty()) {
-                let mut input = text_input("Passphrase", &self.pass)
-                    .style(theme::TextInput::Custom(Box::new(
-                        crate::theme::EntryPaint(k),
-                    )))
-                    .secure(true)
-                    .padding(10);
-                if !self.busy {
-                    input = input.on_input(Msg::Pass).on_submit(Msg::Confirm)
-                }
-                body = body.push(input);
-                if !mode.decrypting() {
-                    let mut confirm = text_input("Confirm passphrase", &self.again)
+                if self.needs_passphrase(*mode)
+                    || (*mode == Mode::Encrypt && self.c.encrypt_dirs.is_empty())
+                {
+                    let mut input = text_input("Passphrase", &self.pass)
                         .style(theme::TextInput::Custom(Box::new(
                             crate::theme::EntryPaint(k),
                         )))
                         .secure(true)
                         .padding(10);
                     if !self.busy {
-                        confirm = confirm.on_input(Msg::Again).on_submit(Msg::Confirm)
+                        input = input.on_input(Msg::Pass).on_submit(Msg::Confirm)
                     }
-                    body = body.push(confirm)
-                }
+                    body = body.push(input);
+                    if !mode.decrypting() {
+                        let mut confirm = text_input("Confirm passphrase", &self.again)
+                            .style(theme::TextInput::Custom(Box::new(
+                                crate::theme::EntryPaint(k),
+                            )))
+                            .secure(true)
+                            .padding(10);
+                        if !self.busy {
+                            confirm = confirm.on_input(Msg::Again).on_submit(Msg::Confirm)
+                        }
+                        body = body.push(confirm)
+                    }
                 }
                 if !self.error.is_empty() {
                     body = body.push(text(&self.error).style(k.error).size(14))
@@ -720,7 +908,15 @@ impl App {
         let panel = container(pane(k, body))
             .padding(24)
             .max_width(580)
-            .style(surface(k.card, if matches!(m, Modal::Threat(..)) { rgb(0xe95420) } else { k.border }, 10.));
+            .style(surface(
+                k.card,
+                if matches!(m, Modal::Threat(..)) {
+                    rgb(0xe95420)
+                } else {
+                    k.border
+                },
+                10.,
+            ));
         let f = (self.opened.elapsed().as_secs_f32() / 0.16).min(1.);
         container(panel)
             .padding(20)
@@ -743,7 +939,9 @@ impl Application for App {
     type Flags = (AppPaths, Config, Tab);
     fn new((p, mut c, tab): Self::Flags) -> (Self, Command<Msg>) {
         for path in vault::removal_paths(&p).unwrap_or_default() {
-            if !c.encrypt_dirs.contains(&path) { c.encrypt_dirs.push(path); }
+            if !c.encrypt_dirs.contains(&path) {
+                c.encrypt_dirs.push(path);
+            }
         }
         let count = vault::count(&p);
         let modal = if count != Ok(0) {
@@ -755,7 +953,9 @@ impl Application for App {
         let vnc_log = c.vnc_log.display().to_string();
         let helper = vault::gocryptfs_path(&p);
         let helper_ready = helper.is_ok();
-        let helper_status = helper.map(|path| format!("Using {}", path.display())).unwrap_or_else(|e| e);
+        let helper_status = helper
+            .map(|path| format!("Using {}", path.display()))
+            .unwrap_or_else(|e| e);
         let mut app = Self {
             update_status: String::new(),
             update_busy: false,
@@ -801,7 +1001,8 @@ impl Application for App {
             app.notice = e.clone();
         }
         let startup = if std::env::var_os("SCREENGUARD_LOGIN").as_deref()
-            == Some(std::ffi::OsStr::new("1")) && app.modal.is_none()
+            == Some(std::ffi::OsStr::new("1"))
+            && app.modal.is_none()
         {
             app.focused = false;
             iced::window::minimize(iced::window::Id::MAIN, true)
@@ -830,20 +1031,40 @@ impl Application for App {
         Subscription::batch([
             if self.c.monitoring && self.c.watch_sessions {
                 let generation = self.session_generation;
-                iced::subscription::unfold(("remote sessions", generation), false, move |started| async move {
-                    if started { tokio::time::sleep(Duration::from_secs(5)).await; }
-                    let result = tokio::task::spawn_blocking(crate::sessions::snapshot).await.unwrap_or(Err(()));
-                    (Msg::Sessions(generation, result), true)
-                })
-            } else { Subscription::none() },
+                iced::subscription::unfold(
+                    ("remote sessions", generation),
+                    false,
+                    move |started| async move {
+                        if started {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        let result = tokio::task::spawn_blocking(crate::sessions::snapshot)
+                            .await
+                            .unwrap_or(Err(()));
+                        (Msg::Sessions(generation, result), true)
+                    },
+                )
+            } else {
+                Subscription::none()
+            },
             if self.c.monitoring && self.c.watch_processes {
                 let generation = self.process_generation;
-                iced::subscription::unfold(("screen-sharing programs", generation), false, move |started| async move {
-                    if started { tokio::time::sleep(Duration::from_secs(3)).await; }
-                    let result = tokio::task::spawn_blocking(beaucold::procs::scan).await.unwrap_or(Err(()));
-                    (Msg::Processes(generation, result), true)
-                })
-            } else { Subscription::none() },
+                iced::subscription::unfold(
+                    ("screen-sharing programs", generation),
+                    false,
+                    move |started| async move {
+                        if started {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
+                        let result = tokio::task::spawn_blocking(beaucold::procs::scan)
+                            .await
+                            .unwrap_or(Err(()));
+                        (Msg::Processes(generation, result), true)
+                    },
+                )
+            } else {
+                Subscription::none()
+            },
             iced::time::every(Duration::from_millis(500)).map(|_| Msg::Tick),
             iced::event::listen_with(|e, _| match e {
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
@@ -851,9 +1072,15 @@ impl Application for App {
                     modifiers,
                     ..
                 }) => Some(Msg::Focus(modifiers.shift())),
-                iced::Event::Window(_, iced::window::Event::CloseRequested) => Some(Msg::Background),
-                iced::Event::Window(_, iced::window::Event::Focused) => Some(Msg::WindowFocus(true)),
-                iced::Event::Window(_, iced::window::Event::Unfocused) => Some(Msg::WindowFocus(false)),
+                iced::Event::Window(_, iced::window::Event::CloseRequested) => {
+                    Some(Msg::Background)
+                }
+                iced::Event::Window(_, iced::window::Event::Focused) => {
+                    Some(Msg::WindowFocus(true))
+                }
+                iced::Event::Window(_, iced::window::Event::Unfocused) => {
+                    Some(Msg::WindowFocus(false))
+                }
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                     ..
@@ -873,19 +1100,29 @@ impl Application for App {
             Msg::Focus(false) => return iced::widget::focus_next(),
             Msg::Frame => (),
             Msg::CheckUpdates => {
-                if self.update_busy { return Command::none(); }
+                if self.update_busy {
+                    return Command::none();
+                }
                 self.update_busy = true;
                 self.update_release = None;
                 self.update_status = "Checking for updates…".into();
-                return Command::perform(async {
-                    tokio::task::spawn_blocking(beaucold::updates::check).await.map_err(|e| e.to_string())?
-                }, Msg::UpdatesChecked);
+                return Command::perform(
+                    async {
+                        tokio::task::spawn_blocking(beaucold::updates::check)
+                            .await
+                            .map_err(|e| e.to_string())?
+                    },
+                    Msg::UpdatesChecked,
+                );
             }
             Msg::UpdatesChecked(result) => {
                 self.update_busy = false;
                 self.update_status = match result {
                     Ok(Some(release)) => {
-                        let message = format!("Version {} · build {} available", release.version, release.build);
+                        let message = format!(
+                            "Version {} · build {} available",
+                            release.version, release.build
+                        );
                         self.update_release = Some(release);
                         message
                     }
@@ -894,14 +1131,22 @@ impl Application for App {
                 };
             }
             Msg::DownloadUpdate => {
-                if self.busy || self.installing_helper || self.update_busy { return Command::none(); }
+                if self.busy || self.installing_helper || self.update_busy {
+                    return Command::none();
+                }
                 if let Some(release) = self.update_release.clone() {
                     self.update_busy = true;
                     self.update_status = "Downloading and verifying SHA-256…".into();
-                    return Command::perform(async move {
-                        tokio::task::spawn_blocking(move || beaucold::updates::install_and_restart(&release))
-                            .await.map_err(|e| e.to_string())?
-                    }, Msg::UpdateDownloaded);
+                    return Command::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                beaucold::updates::install_and_restart(&release)
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?
+                        },
+                        Msg::UpdateDownloaded,
+                    );
                 }
             }
             Msg::UpdateDownloaded(result) => {
@@ -914,7 +1159,9 @@ impl Application for App {
             Msg::RulePort(v) => self.rule_port = v,
             Msg::RuleLabel(v) => self.rule_label = v,
             Msg::InstallGocryptfs => {
-                if self.installing_helper || self.update_busy { return Command::none(); }
+                if self.installing_helper || self.update_busy {
+                    return Command::none();
+                }
                 if vault::gocryptfs_path(&self.p).is_ok() {
                     self.helper_ready = true;
                     self.directory_setup();
@@ -923,23 +1170,39 @@ impl Application for App {
                 self.installing_helper = true;
                 self.helper_status = "Downloading and checking gocryptfs…".into();
                 let paths = self.p.clone();
-                return Command::perform(async move {
-                    tokio::task::spawn_blocking(move || vault::install_gocryptfs(&paths))
-                        .await.map_err(|e| e.to_string())?
-                }, Msg::GocryptfsInstalled);
+                return Command::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || vault::install_gocryptfs(&paths))
+                            .await
+                            .map_err(|e| e.to_string())?
+                    },
+                    Msg::GocryptfsInstalled,
+                );
             }
             Msg::GocryptfsInstalled(result) => {
                 self.installing_helper = false;
                 self.helper_ready = result.is_ok();
                 if self.helper_ready {
-                    if self.modal.is_some() { self.setup_pending = true; } else { self.directory_setup(); }
+                    if self.modal.is_some() {
+                        self.setup_pending = true;
+                    } else {
+                        self.directory_setup();
+                    }
                 }
                 self.helper_status = result.unwrap_or_else(|e| format!("Installation failed: {e}"));
             }
             Msg::SaveRule => {
-                if let Some(port) = self.rule_port.trim().parse::<u16>().ok().filter(|p| *p != 0) {
+                if let Some(port) = self
+                    .rule_port
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|p| *p != 0)
+                {
                     if Config::valid_port_label(&self.rule_label) {
-                        self.c.custom_ports.insert(port, self.rule_label.trim().to_string());
+                        self.c
+                            .custom_ports
+                            .insert(port, self.rule_label.trim().to_string());
                         self.rule_port.clear();
                         self.rule_label.clear();
                         self.save();
@@ -948,14 +1211,20 @@ impl Application for App {
                 }
                 self.notice = "Enter a port from 1–65535 and a label of up to 128 bytes.".into();
             }
-            Msg::DropRule(port) => { self.c.custom_ports.remove(&port); self.save(); }
+            Msg::DropRule(port) => {
+                self.c.custom_ports.remove(&port);
+                self.save();
+            }
             Msg::WindowFocus(v) => {
                 self.focused = v;
                 if v && self.c.theme == ThemeMode::System {
                     self.system_theme = system_theme();
                 }
             }
-            Msg::NotificationFailed(true) => self.notice = "Desktop notification delivery failed. Check the connection feed.".into(),
+            Msg::NotificationFailed(true) => {
+                self.notice =
+                    "Desktop notification delivery failed. Check the connection feed.".into()
+            }
             Msg::NotificationFailed(false) => (),
             Msg::Background => {
                 self.focused = false;
@@ -971,8 +1240,14 @@ impl Application for App {
                 self.notice.clear()
             }
             Msg::Theme => {
-                self.c.theme = match self.c.theme { ThemeMode::System => ThemeMode::Dark, ThemeMode::Dark => ThemeMode::Light, ThemeMode::Light => ThemeMode::System };
-                if self.c.theme == ThemeMode::System { self.system_theme = system_theme(); }
+                self.c.theme = match self.c.theme {
+                    ThemeMode::System => ThemeMode::Dark,
+                    ThemeMode::Dark => ThemeMode::Light,
+                    ThemeMode::Light => ThemeMode::System,
+                };
+                if self.c.theme == ThemeMode::System {
+                    self.system_theme = system_theme();
+                }
                 self.save();
             }
             Msg::Toggle(key, v) => {
@@ -1054,18 +1329,34 @@ impl Application for App {
             }
             Msg::ReviewBackup(dir) => {
                 if let Some(path) = vault::retained_backup(&self.p, &dir) {
-                    return Command::perform(async move {
-                        tokio::task::spawn_blocking(move || {
-                            let status = std::process::Command::new(beaucold::tools::path("xdg-open")).arg(&path)
-                                .status().map_err(|e| format!("Could not open {}: {e}", path.display()))?;
-                            if status.success() { Ok(()) } else { Err(format!("Open {} in your file manager.", path.display())) }
-                        }).await.map_err(|e| e.to_string())?
-                    }, Msg::BackupOpened);
+                    return Command::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let status =
+                                    std::process::Command::new(beaucold::tools::path("xdg-open"))
+                                        .arg(&path)
+                                        .status()
+                                        .map_err(|e| {
+                                            format!("Could not open {}: {e}", path.display())
+                                        })?;
+                                if status.success() {
+                                    Ok(())
+                                } else {
+                                    Err(format!("Open {} in your file manager.", path.display()))
+                                }
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?
+                        },
+                        Msg::BackupOpened,
+                    );
                 }
                 self.notice = "The original backup is no longer at the recorded path.".into();
             }
             Msg::BackupOpened(result) => {
-                if let Err(error) = result { self.notice = error; }
+                if let Err(error) = result {
+                    self.notice = error;
+                }
             }
             Msg::EncryptionRemoved(path, result) => {
                 self.busy = false;
@@ -1076,16 +1367,25 @@ impl Application for App {
                         self.notice = message;
                         self.next();
                     }
-                    Err(error) => { self.error = error; }
+                    Err(error) => {
+                        self.error = error;
+                    }
                 }
             }
             Msg::Sessions(generation, result) => {
-                if generation != self.session_generation || !self.c.monitoring || !self.c.watch_sessions {
+                if generation != self.session_generation
+                    || !self.c.monitoring
+                    || !self.c.watch_sessions
+                {
                     return Command::none();
                 }
                 if self.sessions_unavailable != result.is_err() {
                     self.sessions_unavailable = result.is_err();
-                    let status = if self.sessions_unavailable { "Remote login monitoring unavailable" } else { "Remote login monitoring restored" };
+                    let status = if self.sessions_unavailable {
+                        "Remote login monitoring unavailable"
+                    } else {
+                        "Remote login monitoring restored"
+                    };
                     self.entry(status.into());
                     self.log("monitor_status", status);
                 }
@@ -1098,38 +1398,58 @@ impl Application for App {
                         self.entry(detail.clone());
                         self.log("remote_session", &detail);
                         if self.c.auto_alert_modal {
-                            if !self.focused { notifications.push(detail.clone()); }
-                            if self.modal.is_none() { self.open(Modal::Session(detail)); }
-                            else if self.pending.len() < 128 { self.pending.push_back(Modal::Session(detail)); }
+                            if !self.focused {
+                                notifications.push(detail.clone());
+                            }
+                            if self.modal.is_none() {
+                                self.open(Modal::Session(detail));
+                            } else if self.pending.len() < 128 {
+                                self.pending.push_back(Modal::Session(detail));
+                            }
                         }
                     }
                     return notify(notifications);
                 }
             }
             Msg::Processes(generation, result) => {
-                if generation != self.process_generation || !self.c.monitoring || !self.c.watch_processes {
+                if generation != self.process_generation
+                    || !self.c.monitoring
+                    || !self.c.watch_processes
+                {
                     return Command::none();
                 }
                 if self.processes_unavailable != result.is_err() {
                     self.processes_unavailable = result.is_err();
-                    let status = if self.processes_unavailable { "Program monitoring unavailable" } else { "Program monitoring restored" };
+                    let status = if self.processes_unavailable {
+                        "Program monitoring unavailable"
+                    } else {
+                        "Program monitoring restored"
+                    };
                     self.entry(status.into());
                     self.log("monitor_status", status);
                 }
-                let Ok(scan) = result else { return Command::none() };
+                let Ok(scan) = result else {
+                    return Command::none();
+                };
                 if self.processes_hidden != scan.hidden {
                     self.processes_hidden = scan.hidden;
                     let status = if scan.hidden {
                         "Other users' programs are hidden from your account (hidepid). Program monitoring only sees your own."
-                    } else { "Other users' programs are visible again" };
+                    } else {
+                        "Other users' programs are visible again"
+                    };
                     self.entry(status.into());
                     self.log("monitor_status", status);
                 }
                 let current: BTreeSet<Sharer> = scan.found.into_iter().collect();
                 let previous = std::mem::replace(&mut self.sharers, current);
                 for gone in previous.difference(&self.sharers) {
-                    let detail = format!("{} stopped ({}, pid {})", gone.tool, gone.program, gone.pid);
-                    self.feed.push_front(format!("[{}] {detail}", chrono::Local::now().format("%H:%M:%S")));
+                    let detail =
+                        format!("{} stopped ({}, pid {})", gone.tool, gone.program, gone.pid);
+                    self.feed.push_front(format!(
+                        "[{}] {detail}",
+                        chrono::Local::now().format("%H:%M:%S")
+                    ));
                     let _ = self.audit.log_event("sharing_program_stopped", &detail);
                 }
                 self.feed.truncate(500);
@@ -1140,20 +1460,31 @@ impl Application for App {
                     self.entry(detail.clone());
                     self.log("sharing_program", &detail);
                     if self.c.auto_alert_modal {
-                        if !self.focused { notifications.push(detail.clone()); }
-                        if self.modal.is_none() { self.open(Modal::Program(detail)); }
-                        else if self.pending.len() < 128 { self.pending.push_back(Modal::Program(detail)); }
+                        if !self.focused {
+                            notifications.push(detail.clone());
+                        }
+                        if self.modal.is_none() {
+                            self.open(Modal::Program(detail));
+                        } else if self.pending.len() < 128 {
+                            self.pending.push_back(Modal::Program(detail));
+                        }
                     }
                 }
                 return notify(notifications);
             }
             Msg::Tick => {
-                if !self.c.monitoring || !self.tcp_enabled() { return Command::none(); }
+                if !self.c.monitoring || !self.tcp_enabled() {
+                    return Command::none();
+                }
                 let previous = self.watch.unavailable;
                 let peers = self.watch.poll(&self.c);
                 for (i, family) in ["IPv4", "IPv6"].iter().enumerate() {
                     if previous[i] != self.watch.unavailable[i] {
-                        let state = if self.watch.unavailable[i] { "unavailable" } else { "restored" };
+                        let state = if self.watch.unavailable[i] {
+                            "unavailable"
+                        } else {
+                            "restored"
+                        };
                         let detail = format!("{family} TCP monitoring {state}");
                         self.entry(detail.clone());
                         self.log("monitor_status", &detail);
@@ -1170,11 +1501,18 @@ impl Application for App {
                     }
                     self.entry(detail.clone());
                     self.log("remote_connection", &detail);
-                    if !self.focused && self.c.auto_alert_modal { notifications.push(detail); }
+                    if !self.focused && self.c.auto_alert_modal {
+                        notifications.push(detail);
+                    }
                     if self.c.auto_alert_modal {
                         if self.modal.is_none() {
                             self.open(Modal::Threat(peer, time))
-                        } else if self.pending.len() < 128 && !self.pending.iter().any(|m| matches!(m, Modal::Threat(p, _) if p == &peer)) {
+                        } else if self.pending.len() < 128
+                            && !self
+                                .pending
+                                .iter()
+                                .any(|m| matches!(m, Modal::Threat(p, _) if p == &peer))
+                        {
                             self.pending.push_back(Modal::Threat(peer, time))
                         }
                     }
@@ -1191,7 +1529,10 @@ impl Application for App {
                     outbound: false,
                 };
                 self.entry(format!("Simulated · {}", peer.detail()));
-                self.open(Modal::Threat(peer, chrono::Local::now().format("%F  %T").to_string()))
+                self.open(Modal::Threat(
+                    peer,
+                    chrono::Local::now().format("%F  %T").to_string(),
+                ))
             }
             Msg::Clear => self.feed.clear(),
             Msg::Close => {
@@ -1203,10 +1544,15 @@ impl Application for App {
             Msg::Pass(s) => *self.pass = s,
             Msg::Again(s) => *self.again = s,
             Msg::FaceSettings => {
-                if !self.busy { self.open(Modal::FaceSettings); }
+                if !self.busy {
+                    self.open(Modal::FaceSettings);
+                }
             }
             Msg::FaceUnlock => {
-                if self.busy || self.update_busy || !matches!(self.modal, Some(Modal::Pass(mode)) if mode.decrypting()) {
+                if self.busy
+                    || self.update_busy
+                    || !matches!(self.modal, Some(Modal::Pass(mode)) if mode.decrypting())
+                {
                     return Command::none();
                 }
                 self.busy = true;
@@ -1214,21 +1560,33 @@ impl Application for App {
                 self.error = "Look at your infrared camera.".into();
                 let paths = self.p.clone();
                 let audit = self.audit.clone();
-                return Command::perform(async move {
-                    tokio::task::spawn_blocking(move || vault::face::unlock(&paths, Some(&audit)))
-                        .await.map_err(|e| e.to_string())?
-                }, Msg::Done);
+                return Command::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            vault::face::unlock(&paths, Some(&audit))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    },
+                    Msg::Done,
+                );
             }
             Msg::FaceEnroll => {
-                if self.busy || !matches!(self.modal, Some(Modal::FaceSettings)) { return Command::none(); }
+                if self.busy || !matches!(self.modal, Some(Modal::FaceSettings)) {
+                    return Command::none();
+                }
                 self.busy = true;
                 self.pass.zeroize();
                 self.error = "Look straight at your infrared camera.".into();
                 let paths = self.p.clone();
-                return Command::perform(async move {
-                    tokio::task::spawn_blocking(move || vault::face::enroll(&paths))
-                        .await.map_err(|e| e.to_string())?
-                }, Msg::FaceProfileChanged);
+                return Command::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || vault::face::enroll(&paths))
+                            .await
+                            .map_err(|e| e.to_string())?
+                    },
+                    Msg::FaceProfileChanged,
+                );
             }
             Msg::ForgetFacePrompt => {
                 if !self.busy && matches!(self.modal, Some(Modal::FaceSettings)) {
@@ -1238,23 +1596,35 @@ impl Application for App {
             Msg::FaceProfileChanged(result) => {
                 self.busy = false;
                 self.open(Modal::FaceSettings);
-                if let Err(error) = result { self.error = error; }
+                if let Err(error) = result {
+                    self.error = error;
+                }
             }
             Msg::FaceForget => {
-                if self.busy || !matches!(self.modal, Some(Modal::FaceSettings)) { return Command::none(); }
+                if self.busy || !matches!(self.modal, Some(Modal::FaceSettings)) {
+                    return Command::none();
+                }
                 self.busy = true;
                 self.pass.zeroize();
                 self.error.clear();
                 let paths = self.p.clone();
-                return Command::perform(async move {
-                    tokio::task::spawn_blocking(move || vault::face::forget(&paths))
-                        .await.map_err(|e| e.to_string())?.map(|_| "Saved face-unlock password cleared.".into())
-                }, Msg::FaceConfigured);
+                return Command::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || vault::face::forget(&paths))
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .map(|_| "Saved face-unlock password cleared.".into())
+                    },
+                    Msg::FaceConfigured,
+                );
             }
             Msg::FaceConfigured(result) => {
                 self.busy = false;
                 match result {
-                    Ok(message) => { self.notice = message; self.next(); }
+                    Ok(message) => {
+                        self.notice = message;
+                        self.next();
+                    }
                     Err(error) => self.error = error,
                 }
             }
@@ -1263,26 +1633,37 @@ impl Application for App {
             Msg::PasswordChanged(result) => {
                 self.busy = false;
                 match result {
-                    Ok(()) => { self.notice = "Directory password changed.".into(); self.next(); }
+                    Ok(()) => {
+                        self.notice = "Directory password changed.".into();
+                        self.next();
+                    }
                     Err(e) => self.error = e,
                 }
             }
             Msg::Confirm => {
-                if self.update_busy { return Command::none(); }
+                if self.update_busy {
+                    return Command::none();
+                }
                 if matches!(self.modal, Some(Modal::ForgetFace)) && !self.busy {
                     self.busy = true;
                     let paths = self.p.clone();
-                    return Command::perform(async move {
-                        tokio::task::spawn_blocking(move || vault::face::forget_face(&paths))
-                            .await.map_err(|e| e.to_string())?
-                    }, Msg::FaceProfileChanged);
+                    return Command::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || vault::face::forget_face(&paths))
+                                .await
+                                .map_err(|e| e.to_string())?
+                        },
+                        Msg::FaceProfileChanged,
+                    );
                 }
                 if matches!(self.modal, Some(Modal::FaceSettings)) {
                     if !self.face_enrolled {
                         self.error = "Choose Enroll face first.".into();
                         return Command::none();
                     }
-                    if self.busy { return Command::none(); }
+                    if self.busy {
+                        return Command::none();
+                    }
                     if self.pass.is_empty() {
                         self.error = "Enter your current directory password.".into();
                         return Command::none();
@@ -1291,13 +1672,20 @@ impl Application for App {
                     let pass = std::mem::take(&mut self.pass);
                     self.busy = true;
                     self.error = "Look at your infrared camera.".into();
-                    return Command::perform(async move {
-                        tokio::task::spawn_blocking(move || vault::face::enable(&paths, &pass))
-                            .await.map_err(|e| e.to_string())?.map(|_| "Face unlock enabled.".into())
-                    }, Msg::FaceConfigured);
+                    return Command::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || vault::face::enable(&paths, &pass))
+                                .await
+                                .map_err(|e| e.to_string())?
+                                .map(|_| "Face unlock enabled.".into())
+                        },
+                        Msg::FaceConfigured,
+                    );
                 }
                 if let Some(Modal::RemoveEncryption(path)) = &self.modal {
-                    if self.busy { return Command::none(); }
+                    if self.busy {
+                        return Command::none();
+                    }
                     if self.pass.is_empty() {
                         self.error = "Enter your current directory password.".into();
                         return Command::none();
@@ -1307,16 +1695,27 @@ impl Application for App {
                     let pass = std::mem::take(&mut self.pass);
                     self.busy = true;
                     self.error.clear();
-                    return Command::perform(async move {
-                        let selected = path.clone();
-                        let result = tokio::task::spawn_blocking(move || vault::remove_encryption(&paths, &selected, &pass))
-                            .await.map_err(|e| e.to_string()).and_then(|r| r);
-                        (path, result)
-                    }, |(path, result)| Msg::EncryptionRemoved(path, result));
+                    return Command::perform(
+                        async move {
+                            let selected = path.clone();
+                            let result = tokio::task::spawn_blocking(move || {
+                                vault::remove_encryption(&paths, &selected, &pass)
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r);
+                            (path, result)
+                        },
+                        |(path, result)| Msg::EncryptionRemoved(path, result),
+                    );
                 }
                 if matches!(self.modal, Some(Modal::ChangePassword)) && !self.busy {
-                    if self.current_password.is_empty() || self.pass.is_empty() || self.pass != self.again {
-                        self.error = "Enter the current password and confirm the new password.".into();
+                    if self.current_password.is_empty()
+                        || self.pass.is_empty()
+                        || self.pass != self.again
+                    {
+                        self.error =
+                            "Enter the current password and confirm the new password.".into();
                         return Command::none();
                     }
                     self.busy = true;
@@ -1324,10 +1723,16 @@ impl Application for App {
                     let old = std::mem::take(&mut self.current_password);
                     let new = std::mem::take(&mut self.pass);
                     self.again.zeroize();
-                    return Command::perform(async move {
-                        tokio::task::spawn_blocking(move || vault::change_password(&paths, &old, &new))
-                            .await.map_err(|e| e.to_string())?
-                    }, Msg::PasswordChanged);
+                    return Command::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                vault::change_password(&paths, &old, &new)
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?
+                        },
+                        Msg::PasswordChanged,
+                    );
                 }
                 if let Some(Modal::Pass(mode)) = self.modal {
                     if self.busy {
@@ -1368,7 +1773,9 @@ impl Application for App {
                 self.count = vault::count(&self.p);
                 match result {
                     Ok(outcome) => {
-                        if outcome.encrypted && !outcome.warnings.is_empty() { self.tab = Tab::Vault; }
+                        if outcome.encrypted && !outcome.warnings.is_empty() {
+                            self.tab = Tab::Vault;
+                        }
                         self.notice = if outcome.warnings.is_empty() {
                             "Directory operation completed.".into()
                         } else {
@@ -1394,7 +1801,17 @@ impl Application for App {
         let pill = container(
             row![
                 dot,
-                h(if active && self.limited_coverage() { "Limited coverage" } else if active { "Active" } else { "Off" }, 13).style(signal)
+                h(
+                    if active && self.limited_coverage() {
+                        "Limited coverage"
+                    } else if active {
+                        "Active"
+                    } else {
+                        "Off"
+                    },
+                    13
+                )
+                .style(signal)
             ]
             .spacing(6)
             .align_items(Alignment::Center),
@@ -1463,7 +1880,12 @@ impl Application for App {
                     )))),
             );
         }
-        menu = menu.push(Space::with_height(Length::Fill)).push(btn("Quit BeauCold", (!self.busy).then_some(Msg::Quit), k.selected, k.text));
+        menu = menu.push(Space::with_height(Length::Fill)).push(btn(
+            "Quit BeauCold",
+            (!self.busy).then_some(Msg::Quit),
+            k.selected,
+            k.text,
+        ));
         let sidebar = container(menu)
             .width(220)
             .height(Length::Fill)
@@ -1474,7 +1896,9 @@ impl Application for App {
             Tab::Vault => ("Encrypted Directories", self.vault(k)),
             Tab::Settings => ("Settings", self.settings(k)),
         };
-        let mut page = column![h(title, 29), content].spacing(14).padding([16, 0, 18, 4]);
+        let mut page = column![h(title, 29), content]
+            .spacing(14)
+            .padding([16, 0, 18, 4]);
         if !self.notice.is_empty() {
             page = page.push(text(&self.notice).size(14).style(k.warning))
         }
@@ -1549,8 +1973,11 @@ mod tests {
 
     #[test]
     fn master_switch_keeps_selected_detectors_and_vault_preferences() {
-        let home = std::env::temp_dir().join(format!("sg-switch-{}-{}", std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+        let home = std::env::temp_dir().join(format!(
+            "sg-switch-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
         std::fs::create_dir(&home).unwrap();
         let paths = AppPaths::from_home(home.clone());
         let (mut app, _) = App::new((paths, Config::default(), Tab::Monitor));

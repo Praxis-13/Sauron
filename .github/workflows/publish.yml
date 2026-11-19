@@ -9,11 +9,10 @@ concurrency:
   group: publish-main
   cancel-in-progress: false
 jobs:
-  # Reports formatting and lint problems without blocking a release.
-  # Make it required once the codebase has been formatted with cargo fmt.
+  # Code must be formatted with cargo fmt before it can be released.
+  # Clippy warnings are reported but do not block a release.
   lint:
     runs-on: ubuntu-22.04
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v5
       - name: Install build dependencies
@@ -31,6 +30,7 @@ jobs:
         run: cargo clippy --locked --all-targets
 
   publish:
+    needs: lint
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5

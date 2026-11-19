@@ -51,7 +51,11 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliActi
         return Ok(CliAction::PrintVersion);
     }
 
-    let initial_tab = if has_settings { Tab::Settings } else { Tab::Monitor };
+    let initial_tab = if has_settings {
+        Tab::Settings
+    } else {
+        Tab::Monitor
+    };
     Ok(CliAction::RunGui { initial_tab })
 }
 

@@ -5,10 +5,16 @@ use super::*;
 fn id(path: &Path) -> String {
     format!("sg-{:x}", Sha256::digest(path.as_os_str().as_bytes()))
 }
-pub(super) fn store(p: &AppPaths, path: &Path) -> PathBuf { p.vault_dir.join(id(path)) }
-pub fn managed(p: &AppPaths, path: &Path) -> bool { store(p,path).exists() }
+pub(super) fn store(p: &AppPaths, path: &Path) -> PathBuf {
+    p.vault_dir.join(id(path))
+}
+pub fn managed(p: &AppPaths, path: &Path) -> bool {
+    store(p, path).exists()
+}
 fn backup(path: &Path) -> PathBuf {
-    path.parent().unwrap().join(format!(".screenguard-original-{}", id(path)))
+    path.parent()
+        .unwrap()
+        .join(format!(".screenguard-original-{}", id(path)))
 }
 pub fn retained_backup(p: &AppPaths, path: &Path) -> Option<PathBuf> {
     let root = store(p, path);
@@ -24,177 +30,276 @@ fn put(path: &Path, bytes: &[u8]) -> Result<()> {
     f.write_all(bytes).and_then(|_| f.sync_all()).map_err(err)
 }
 fn identity(path: &Path) -> Result<String> {
-    let m=fs::symlink_metadata(path).map_err(err)?;
-    if !m.is_dir() {return Err(format!("Expected directory: {}", path.display()))}
-    Ok(format!("{}:{}",m.dev(),m.ino()))
+    let m = fs::symlink_metadata(path).map_err(err)?;
+    if !m.is_dir() {
+        return Err(format!("Expected directory: {}", path.display()));
+    }
+    Ok(format!("{}:{}", m.dev(), m.ino()))
 }
 pub(super) fn registered(p: &AppPaths) -> Result<Vec<PathBuf>> {
-    let mut out=Vec::new();
+    let mut out = Vec::new();
     for entry in fs::read_dir(&p.vault_dir).map_err(err)? {
-        let e=entry.map_err(err)?;
-        if !e.file_name().to_string_lossy().starts_with("sg-"){continue}
-        if !e.file_type().map_err(err)?.is_dir(){return Err("Invalid vault registry".into())}
-        let path=validate(p,Path::new(&fs::read_to_string(e.path().join("path")).map_err(err)?),true)?;
-        if store(p,&path)!=e.path(){return Err("Vault path mismatch".into())}
+        let e = entry.map_err(err)?;
+        if !e.file_name().to_string_lossy().starts_with("sg-") {
+            continue;
+        }
+        if !e.file_type().map_err(err)?.is_dir() {
+            return Err("Invalid vault registry".into());
+        }
+        let path = validate(
+            p,
+            Path::new(&fs::read_to_string(e.path().join("path")).map_err(err)?),
+            true,
+        )?;
+        if store(p, &path) != e.path() {
+            return Err("Vault path mismatch".into());
+        }
         out.push(path);
     }
     Ok(out)
 }
-fn mounted(path:&Path, tag:&str)->Result<bool> {
-    let table=fs::read_to_string("/proc/self/mountinfo").map_err(err)?;
+fn mounted(path: &Path, tag: &str) -> Result<bool> {
+    let table = fs::read_to_string("/proc/self/mountinfo").map_err(err)?;
     let actual = path.canonicalize().map_err(err)?;
-    let encoded=actual.to_str().ok_or("Invalid path")?.replace('\\',"\\134").replace(' ',"\\040");
-    for line in table.lines().rev(){
-        if line.split_whitespace().nth(4)!=Some(&encoded){continue}
-        let mut tail=line.split_once(" - ").ok_or("Invalid mount record")?.1.split_whitespace();
-        if tail.next()==Some("fuse.gocryptfs") && tail.next()==Some(tag){return Ok(true)}
-        return Err(format!("Another filesystem occupies {}",path.display()))
+    let encoded = actual
+        .to_str()
+        .ok_or("Invalid path")?
+        .replace('\\', "\\134")
+        .replace(' ', "\\040");
+    for line in table.lines().rev() {
+        if line.split_whitespace().nth(4) != Some(&encoded) {
+            continue;
+        }
+        let mut tail = line
+            .split_once(" - ")
+            .ok_or("Invalid mount record")?
+            .1
+            .split_whitespace();
+        if tail.next() == Some("fuse.gocryptfs") && tail.next() == Some(tag) {
+            return Ok(true);
+        }
+        return Err(format!("Another filesystem occupies {}", path.display()));
     }
     Ok(false)
 }
-fn crypt(p:&AppPaths, cipher:&Path, target:Option<&Path>, tag:&str, pass:&str)->Result<()> {
-    let mut cmd=Command::new(gocryptfs_path(p)?);
-    cmd.args(["-q","-passfile","/dev/stdin"]);
-    if let Some(view)=target {
-        if fs::read_dir(view).map_err(err)?.next().is_some(){return Err(format!("Mount point is occupied: {}",view.display()))}
-        cmd.args(["-fsname",tag]).arg(cipher).arg(view);
-    } else {cmd.arg("-init").arg(cipher);}
-    let mut child=cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
-        .spawn().map_err(|e|format!("Cannot start gocryptfs: {e}"))?;
-    let mut pipe=child.stdin.take().unwrap();
-    let write=pipe.write_all(pass.as_bytes()).and_then(|_|pipe.write_all(b"\n"));
+fn crypt(p: &AppPaths, cipher: &Path, target: Option<&Path>, tag: &str, pass: &str) -> Result<()> {
+    let mut cmd = Command::new(gocryptfs_path(p)?);
+    cmd.args(["-q", "-passfile", "/dev/stdin"]);
+    if let Some(view) = target {
+        if fs::read_dir(view).map_err(err)?.next().is_some() {
+            return Err(format!("Mount point is occupied: {}", view.display()));
+        }
+        cmd.args(["-fsname", tag]).arg(cipher).arg(view);
+    } else {
+        cmd.arg("-init").arg(cipher);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Cannot start gocryptfs: {e}"))?;
+    let mut pipe = child.stdin.take().unwrap();
+    let write = pipe
+        .write_all(pass.as_bytes())
+        .and_then(|_| pipe.write_all(b"\n"));
     drop(pipe);
-    let status=child.wait().map_err(err)?;
-    if !status.success(){return Err(format!("gocryptfs exited with {status}. Check the passphrase, FUSE access and mount point."))}
+    let status = child.wait().map_err(err)?;
+    if !status.success() {
+        return Err(format!(
+            "gocryptfs exited with {status}. Check the passphrase, FUSE access and mount point."
+        ));
+    }
     write.map_err(err)?;
-    if let Some(view)=target {if !mounted(view,tag)?{return Err("Mount could not be verified".into())}}
-    Ok(())
-}
-fn unmount(path:&Path, tag:&str)->Result<()> {
-    if mounted(path,tag)? {
-        run(Command::new(crate::tools::first(&["fusermount3","fusermount"])).args(["-u","--"]).arg(path))?;
-        if mounted(path,tag)?{return Err("Vault is still mounted".into())}
+    if let Some(view) = target {
+        if !mounted(view, tag)? {
+            return Err("Mount could not be verified".into());
+        }
     }
     Ok(())
 }
-fn sync_contents(from:&Path,to:&Path,verify:bool)->Result<()> {
-    let mut cmd=Command::new(crate::tools::path("rsync"));
+fn unmount(path: &Path, tag: &str) -> Result<()> {
+    if mounted(path, tag)? {
+        run(
+            Command::new(crate::tools::first(&["fusermount3", "fusermount"]))
+                .args(["-u", "--"])
+                .arg(path),
+        )?;
+        if mounted(path, tag)? {
+            return Err("Vault is still mounted".into());
+        }
+    }
+    Ok(())
+}
+fn sync_contents(from: &Path, to: &Path, verify: bool) -> Result<()> {
+    let mut cmd = Command::new(crate::tools::path("rsync"));
     cmd.arg("-aHAXS").arg("--numeric-ids");
-    if verify {cmd.args(["--dry-run","--checksum","--delete","--itemize-changes"]);}
-    let out=cmd.arg("--").arg(from.join("")).arg(to.join("")).output().map_err(err)?;
-    if !out.status.success(){return Err(format!("rsync failed: {}",String::from_utf8_lossy(&out.stderr)))}
-    if verify && !out.stdout.is_empty(){return Err("Imported files differ from the originals. Close writers and retry.".into())}
-    Ok(())
-}
-fn exchange(a:&Path,b:&Path)->Result<()> {
-    let a=CString::new(a.as_os_str().as_bytes()).map_err(err)?;
-    let b=CString::new(b.as_os_str().as_bytes()).map_err(err)?;
-    if unsafe{libc::renameat2(libc::AT_FDCWD,a.as_ptr(),libc::AT_FDCWD,b.as_ptr(),libc::RENAME_EXCHANGE)}!=0{
-        return Err(err(io::Error::last_os_error()))
+    if verify {
+        cmd.args(["--dry-run", "--checksum", "--delete", "--itemize-changes"]);
+    }
+    let out = cmd
+        .arg("--")
+        .arg(from.join(""))
+        .arg(to.join(""))
+        .output()
+        .map_err(err)?;
+    if !out.status.success() {
+        return Err(format!(
+            "rsync failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    if verify && !out.stdout.is_empty() {
+        return Err("Imported files differ from the originals. Close writers and retry.".into());
     }
     Ok(())
 }
-fn enroll(p:&AppPaths,path:&Path,pass:&str)->Result<()> {
+fn exchange(a: &Path, b: &Path) -> Result<()> {
+    let a = CString::new(a.as_os_str().as_bytes()).map_err(err)?;
+    let b = CString::new(b.as_os_str().as_bytes()).map_err(err)?;
+    if unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            a.as_ptr(),
+            libc::AT_FDCWD,
+            b.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    } != 0
+    {
+        return Err(err(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+fn enroll(p: &AppPaths, path: &Path, pass: &str) -> Result<()> {
     removable_tree(path)?;
     space::check_copy(std::iter::once(path), &p.vault_dir)?;
     gocryptfs_path(p)?;
-    OpenOptions::new().read(true).write(true).open("/dev/fuse")
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fuse")
         .map_err(|e| format!("FUSE access is required: {e}"))?;
-    let tag=id(path);
-    let root=store(p,path);
-    let original=backup(path);
-    let saved=original.join("original");
-    let stage=p.vault_dir.join(format!(".import-{}",unique()));
+    let tag = id(path);
+    let root = store(p, path);
+    let original = backup(path);
+    let saved = original.join("original");
+    let stage = p.vault_dir.join(format!(".import-{}", unique()));
     mkdir(&stage)?;
     // Until the registry is published, a failure removes the private staging
     // copy so it does not keep a full encrypted duplicate on disk.
     let staged = (|| -> Result<()> {
-        put(&stage.join("tag"),tag.as_bytes())?;
-        let cipher=stage.join("cipher");
-        let view=stage.join("view");
+        put(&stage.join("tag"), tag.as_bytes())?;
+        let cipher = stage.join("cipher");
+        let view = stage.join("view");
         mkdir(&cipher)?;
         mkdir(&view)?;
-        crypt(p,&cipher,None,&tag,pass)?;
-        crypt(p,&cipher,Some(&view),&tag,pass)?;
-        let copied = sync_contents(path,&view,false).and_then(|_| flush_filesystem(&view));
-        unmount(&view,&tag)?;
+        crypt(p, &cipher, None, &tag, pass)?;
+        crypt(p, &cipher, Some(&view), &tag, pass)?;
+        let copied = sync_contents(path, &view, false).and_then(|_| flush_filesystem(&view));
+        unmount(&view, &tag)?;
         copied?;
-        crypt(p,&cipher,Some(&view),&tag,pass)?;
-        let verified=sync_contents(path,&view,true);
-        unmount(&view,&tag)?;
+        crypt(p, &cipher, Some(&view), &tag, pass)?;
+        let verified = sync_contents(path, &view, true);
+        unmount(&view, &tag)?;
         verified?;
         // Flush the backing filesystem too, before publishing the registry.
         let backing = File::open(&cipher).map_err(err)?;
         if unsafe { libc::syncfs(backing.as_raw_fd()) } != 0 {
             return Err(err(io::Error::last_os_error()));
         }
-        let source_id=identity(path)?;
+        let source_id = identity(path)?;
         // Recover an empty, private placeholder from a pre-commit interruption.
         if original.try_exists().map_err(err)? {
-            let m=fs::symlink_metadata(&original).map_err(err)?;
-            if !m.is_dir() || m.uid()!=unsafe{libc::geteuid()} || m.mode() & 0o077 != 0 {
+            let m = fs::symlink_metadata(&original).map_err(err)?;
+            if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
                 return Err(format!("Unsafe backup directory: {}", original.display()));
             }
-        } else {mkdir(&original)?;}
+        } else {
+            mkdir(&original)?;
+        }
         if saved.try_exists().map_err(err)? {
             identity(&saved)?;
-            if fs::read_dir(&saved).map_err(err)?.next().is_some(){return Err(format!("Backup already contains data: {}",saved.display()))}
-        } else {mkdir(&saved)?;}
-        put(&stage.join("mount-id"),identity(&saved)?.as_bytes())?;
-        put(&stage.join("source-id"),source_id.as_bytes())?;
-        put(&stage.join("path"),path.as_os_str().as_bytes())?;
+            if fs::read_dir(&saved).map_err(err)?.next().is_some() {
+                return Err(format!("Backup already contains data: {}", saved.display()));
+            }
+        } else {
+            mkdir(&saved)?;
+        }
+        put(&stage.join("mount-id"), identity(&saved)?.as_bytes())?;
+        put(&stage.join("source-id"), source_id.as_bytes())?;
+        put(&stage.join("path"), path.as_os_str().as_bytes())?;
         sync_dir(&original)?;
         sync_dir(&stage)?;
         Ok(())
     })();
     if let Err(error) = staged {
         let _ = unmount(&stage.join("view"), &tag);
-        if removable_tree(&stage).is_ok() { let _ = remove_staged_tree(&stage); }
+        if removable_tree(&stage).is_ok() {
+            let _ = remove_staged_tree(&stage);
+        }
         return Err(error);
     }
-    move_new(&stage,&root)?;
+    move_new(&stage, &root)?;
     sync_dir(&p.vault_dir)?;
-    finish_import(p,path,pass)
+    finish_import(p, path, pass)
 }
 // A crash after publishing the registry but before exchange can be resumed.
 // Never rotate a plaintext directory that has changed since verification.
-fn finish_import(p:&AppPaths,path:&Path,pass:&str)->Result<()> {
-    let root=store(p,path);
-    let tag=id(path);
+fn finish_import(p: &AppPaths, path: &Path, pass: &str) -> Result<()> {
+    let root = store(p, path);
+    let tag = id(path);
     if root.join("restore-record").try_exists().map_err(err)? {
-        return Err(format!("Finish removing encryption from {} in Encrypted Directories.", path.display()));
+        return Err(format!(
+            "Finish removing encryption from {} in Encrypted Directories.",
+            path.display()
+        ));
     }
-    let expected=fs::read_to_string(root.join("mount-id")).map_err(err)?;
-    if mounted(path,&tag)? || identity(path)?==expected{return Ok(())}
-    let backup_dir=backup(path);
-    let saved=backup_dir.join("original");
-    if identity(&saved)?!=expected || identity(path)?!=fs::read_to_string(root.join("source-id")).map_err(err)? {
-        return Err("Mount point identity changed. Original and encrypted data retained.".into())
+    let expected = fs::read_to_string(root.join("mount-id")).map_err(err)?;
+    if mounted(path, &tag)? || identity(path)? == expected {
+        return Ok(());
     }
-    let view=root.join("view");
-    if !mounted(&view,&tag)? {crypt(p,&root.join("cipher"),Some(&view),&tag,pass)?;}
-    let verified=sync_contents(path,&view,true);
-    unmount(&view,&tag)?;
+    let backup_dir = backup(path);
+    let saved = backup_dir.join("original");
+    if identity(&saved)? != expected
+        || identity(path)? != fs::read_to_string(root.join("source-id")).map_err(err)?
+    {
+        return Err("Mount point identity changed. Original and encrypted data retained.".into());
+    }
+    let view = root.join("view");
+    if !mounted(&view, &tag)? {
+        crypt(p, &root.join("cipher"), Some(&view), &tag, pass)?;
+    }
+    let verified = sync_contents(path, &view, true);
+    unmount(&view, &tag)?;
     verified?;
-    if fs::read_dir(&saved).map_err(err)?.next().is_some(){return Err("Import placeholder is occupied.".into())}
-    exchange(path,&saved)?;
+    if fs::read_dir(&saved).map_err(err)?.next().is_some() {
+        return Err("Import placeholder is occupied.".into());
+    }
+    exchange(path, &saved)?;
     sync_dir(&backup_dir)?;
     sync_dir(path.parent().unwrap())
 }
-pub(super) fn locked_count(p:&AppPaths)->Result<usize>{
-    if !p.vault_dir.try_exists().map_err(err)?{return Ok(0)}
+pub(super) fn locked_count(p: &AppPaths) -> Result<usize> {
+    if !p.vault_dir.try_exists().map_err(err)? {
+        return Ok(0);
+    }
     private_tree(p)?;
-    let mut n=0;
-    for path in registered(p)? {if !mounted(&path,&id(&path))?{n+=1}}
+    let mut n = 0;
+    for path in registered(p)? {
+        if !mounted(&path, &id(&path))? {
+            n += 1
+        }
+    }
     Ok(n)
 }
-pub(super) fn unlock(p:&AppPaths,pass:&str)->Result<()>{
+pub(super) fn unlock(p: &AppPaths, pass: &str) -> Result<()> {
     let mut opened = Vec::<PathBuf>::new();
     for path in registered(p)? {
         let tag = id(&path);
         let result = finish_import(p, &path, pass).and_then(|_| {
             if !mounted(&path, &tag)? {
-                crypt(p,&store(p,&path).join("cipher"), Some(&path), &tag, pass)?;
+                crypt(p, &store(p, &path).join("cipher"), Some(&path), &tag, pass)?;
                 opened.push(path.clone());
             }
             Ok(())
@@ -210,20 +315,20 @@ pub(super) fn unlock(p:&AppPaths,pass:&str)->Result<()>{
     }
     Ok(())
 }
-pub(super) fn lock(p:&AppPaths,dirs:&[PathBuf],pass:&str)->Result<Vec<String>>{
+pub(super) fn lock(p: &AppPaths, dirs: &[PathBuf], pass: &str) -> Result<Vec<String>> {
     // Do not declare the vault locked while an interrupted import has a
     // decrypted staging mount. Only unmount our specifically tagged views.
     for e in fs::read_dir(&p.vault_dir).map_err(err)? {
-        let e=e.map_err(err)?;
+        let e = e.map_err(err)?;
         if e.file_name().to_string_lossy().starts_with(".import-") {
-            let view=e.path().join("view");
+            let view = e.path().join("view");
             if view.try_exists().map_err(err)? {
-                let tag=fs::read_to_string(e.path().join("tag")).map_err(err)?;
-                unmount(&view,&tag)?;
+                let tag = fs::read_to_string(e.path().join("tag")).map_err(err)?;
+                unmount(&view, &tag)?;
             }
         }
     }
-    let mut all=registered(p)?;
+    let mut all = registered(p)?;
     let new_dirs: Vec<_> = dirs.iter().filter(|dir| !all.contains(dir)).collect();
     if !new_dirs.is_empty() {
         for path in &new_dirs {
@@ -233,31 +338,41 @@ pub(super) fn lock(p:&AppPaths,dirs:&[PathBuf],pass:&str)->Result<Vec<String>>{
         // A single unlock prompt covers every folder. Authenticate the existing
         // volumes before accepting a passphrase for an additional one.
         for path in &all {
-            let root = store(p,path);
+            let root = store(p, path);
             let view = root.join("view");
             let tag = id(path);
             unmount(&view, &tag)?;
-            crypt(p,&root.join("cipher"), Some(&view), &tag, pass)?;
+            crypt(p, &root.join("cipher"), Some(&view), &tag, pass)?;
             unmount(&view, &tag)?;
         }
     }
     for dir in dirs {
-        let path=validate(p,dir,true)?;
-        if !all.contains(&path){
-            if all.iter().any(|v|v.starts_with(&path)||path.starts_with(v)){return Err("Overlapping vaults".into())}
-            enroll(p,&path,pass)?;
+        let path = validate(p, dir, true)?;
+        if !all.contains(&path) {
+            if all
+                .iter()
+                .any(|v| v.starts_with(&path) || path.starts_with(v))
+            {
+                return Err("Overlapping vaults".into());
+            }
+            enroll(p, &path, pass)?;
             all.push(path);
         }
     }
-    let mut warnings=Vec::new();
+    let mut warnings = Vec::new();
     for path in &all {
-        finish_import(p,path,pass)?;
-        unmount(&store(p,path).join("view"), &id(path))?;
-        unmount(path,&id(path))?;
-        if fs::read_dir(path).map_err(err)?.next().is_some(){return Err(format!("Plaintext files remain at {}",path.display()))}
-        let saved=backup(path).join("original");
-        if saved.try_exists().map_err(err)?{
-            warnings.push(format!("Plaintext backup retained at {}. Review before deleting it yourself.",saved.display()));
+        finish_import(p, path, pass)?;
+        unmount(&store(p, path).join("view"), &id(path))?;
+        unmount(path, &id(path))?;
+        if fs::read_dir(path).map_err(err)?.next().is_some() {
+            return Err(format!("Plaintext files remain at {}", path.display()));
+        }
+        let saved = backup(path).join("original");
+        if saved.try_exists().map_err(err)? {
+            warnings.push(format!(
+                "Plaintext backup retained at {}. Review before deleting it yourself.",
+                saved.display()
+            ));
         }
     }
     Ok(warnings)
@@ -266,9 +381,13 @@ pub(super) fn lock(p:&AppPaths,dirs:&[PathBuf],pass:&str)->Result<Vec<String>>{
 // Include interrupted removals in the manager even if settings were saved just
 // before a crash. The registry remains authoritative until retirement.
 pub fn removal_paths(p: &AppPaths) -> Result<Vec<PathBuf>> {
-    if !p.vault_dir.try_exists().map_err(err)? { return Ok(Vec::new()); }
-    Ok(registered(p)?.into_iter()
-        .filter(|path| store(p, path).join("restore-record").is_file()).collect())
+    if !p.vault_dir.try_exists().map_err(err)? {
+        return Ok(Vec::new());
+    }
+    Ok(registered(p)?
+        .into_iter()
+        .filter(|path| store(p, path).join("restore-record").is_file())
+        .collect())
 }
 
 fn flush_filesystem(path: &Path) -> Result<()> {
@@ -295,7 +414,9 @@ pub fn remove_encryption(p: &AppPaths, selected: &Path, pass: &str) -> Result<St
     let record = root.join("restore-record");
     let mount_id = fs::read_to_string(root.join("mount-id")).map_err(err)?;
     let resuming = record.try_exists().map_err(err)?;
-    if !resuming { finish_import(p, &path, pass)?; }
+    if !resuming {
+        finish_import(p, &path, pass)?;
+    }
 
     // Require a real password check even if the normal view was already open.
     unmount(&path, &tag)?;
@@ -307,15 +428,22 @@ pub fn remove_encryption(p: &AppPaths, selected: &Path, pass: &str) -> Result<St
         let current = identity(&path)?;
         if resuming {
             let restored = fs::read_to_string(&record).map_err(err)?;
-            if current == restored { return Ok(restored); }
+            if current == restored {
+                return Ok(restored);
+            }
             if current != mount_id || identity(&files)? != restored {
-                return Err("Restore directory identity changed. The encrypted data has been kept.".into());
+                return Err(
+                    "Restore directory identity changed. The encrypted data has been kept.".into(),
+                );
             }
             sync_contents(&view, &files, true)?;
             return Ok(restored);
         }
         if current != mount_id || fs::read_dir(&path).map_err(err)?.next().is_some() {
-            return Err(format!("The original mount point must be empty and unchanged: {}", path.display()));
+            return Err(format!(
+                "The original mount point must be empty and unchanged: {}",
+                path.display()
+            ));
         }
         space::check_copy(std::iter::once(view.as_path()), parent)?;
         mkdir(&stage).map_err(|e| format!("Cannot create private restore folder {}: {e}. If it is left over from an interrupted copy, move it somewhere private and retry", stage.display()))?;
@@ -340,9 +468,13 @@ pub fn remove_encryption(p: &AppPaths, selected: &Path, pass: &str) -> Result<St
     unmount(&view, &tag)?;
     let restored = prepared?;
     if identity(&path)? != restored {
-        if identity(&path)? != mount_id || identity(&files)? != restored ||
-            fs::read_dir(&path).map_err(err)?.next().is_some() {
-            return Err("The mount point changed during restoration. Both copies have been kept.".into());
+        if identity(&path)? != mount_id
+            || identity(&files)? != restored
+            || fs::read_dir(&path).map_err(err)?.next().is_some()
+        {
+            return Err(
+                "The mount point changed during restoration. Both copies have been kept.".into(),
+            );
         }
         exchange(&path, &files)?;
     }
@@ -350,7 +482,9 @@ pub fn remove_encryption(p: &AppPaths, selected: &Path, pass: &str) -> Result<St
     if stage.try_exists().map_err(err)? {
         sync_dir(&stage)?;
         if files.try_exists().map_err(err)? {
-            if identity(&files)? != mount_id { return Err("Unexpected restore placeholder.".into()); }
+            if identity(&files)? != mount_id {
+                return Err("Unexpected restore placeholder.".into());
+            }
             fs::remove_dir(&files).map_err(err)?;
         }
         fs::remove_dir(&stage).map_err(err)?;
@@ -365,12 +499,23 @@ pub fn remove_encryption(p: &AppPaths, selected: &Path, pass: &str) -> Result<St
     removable_tree(&root)?;
     let retired = p.vault_dir.join(format!(".removed-{tag}-{}", unique()));
     move_new(&root, &retired)?;
-    let mut message = format!("Encryption removed. Your current files are in {}.", path.display());
-    if let Err(error) = sync_dir(&p.vault_dir).and_then(|_| remove_staged_tree(&retired).map_err(err)) {
-        message.push_str(&format!(" Encrypted storage cleanup at {} needs attention: {error}.", retired.display()));
+    let mut message = format!(
+        "Encryption removed. Your current files are in {}.",
+        path.display()
+    );
+    if let Err(error) =
+        sync_dir(&p.vault_dir).and_then(|_| remove_staged_tree(&retired).map_err(err))
+    {
+        message.push_str(&format!(
+            " Encrypted storage cleanup at {} needs attention: {error}.",
+            retired.display()
+        ));
     }
     if let Some(backup) = backup {
-        message.push_str(&format!(" The separate, unencrypted setup backup is still at {}.", backup.display()));
+        message.push_str(&format!(
+            " The separate, unencrypted setup backup is still at {}.",
+            backup.display()
+        ));
     }
     Ok(message)
 }
@@ -378,13 +523,18 @@ pub fn remove_encryption(p: &AppPaths, selected: &Path, pass: &str) -> Result<St
 // Once the staged set is published, finish it before any further vault operation.
 pub(super) fn finish_password_change(p: &AppPaths) -> Result<()> {
     let pending = p.vault_dir.join(".password-change");
-    if !pending.try_exists().map_err(err)? { return Ok(()); }
+    if !pending.try_exists().map_err(err)? {
+        return Ok(());
+    }
     for entry in fs::read_dir(&pending).map_err(err)? {
         let entry = entry.map_err(err)?;
         let name = entry.file_name();
         let id = name.to_str().ok_or("Invalid password change record")?;
-        if !id.strip_prefix("sg-").is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            || !entry.file_type().map_err(err)?.is_file() {
+        if !id
+            .strip_prefix("sg-")
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            || !entry.file_type().map_err(err)?.is_file()
+        {
             return Err("Invalid password change record".into());
         }
         let cipher = p.vault_dir.join(id).join("cipher");
@@ -396,18 +546,33 @@ pub(super) fn finish_password_change(p: &AppPaths) -> Result<()> {
     sync_dir(&p.vault_dir)
 }
 
-pub(super) fn rewrap_copy(p: &AppPaths, path: &Path, program: &Path, work: &Path,
-    old: &str, new: &str) -> Result<PathBuf> {
+pub(super) fn rewrap_copy(
+    p: &AppPaths,
+    path: &Path,
+    program: &Path,
+    work: &Path,
+    old: &str,
+    new: &str,
+) -> Result<PathBuf> {
     let config = work.join("gocryptfs.conf");
     fs::copy(store(p, path).join("cipher/gocryptfs.conf"), &config).map_err(err)?;
-    let mut child = Command::new(program).args(["-q", "-passwd"]).arg(work)
-        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(err)?;
+    let mut child = Command::new(program)
+        .args(["-q", "-passwd"])
+        .arg(work)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(err)?;
     let write = {
         let mut pipe = child.stdin.take().unwrap();
         writeln!(pipe, "{old}").and_then(|_| writeln!(pipe, "{new}"))
     };
     if !child.wait().map_err(err)?.success() {
-        return Err(format!("Could not verify the password for {}. Check the current password.", path.display()));
+        return Err(format!(
+            "Could not verify the password for {}. Check the current password.",
+            path.display()
+        ));
     }
     write.map_err(err)?;
     Ok(config)
@@ -415,7 +580,10 @@ pub(super) fn rewrap_copy(p: &AppPaths, path: &Path, program: &Path, work: &Path
 
 pub fn change_password(p: &AppPaths, old: &str, new: &str) -> Result<()> {
     for password in [old, new] {
-        if password.is_empty() || password.len() > 1023 || password.bytes().any(|b| matches!(b, 0 | 10 | 13)) {
+        if password.is_empty()
+            || password.len() > 1023
+            || password.bytes().any(|b| matches!(b, 0 | 10 | 13))
+        {
             return Err("Enter single-line passwords of up to 1023 bytes.".into());
         }
     }
@@ -431,7 +599,9 @@ pub fn change_password(p: &AppPaths, old: &str, new: &str) -> Result<()> {
     for path in paths {
         let work = Temp::new(&stage.0)?;
         let config = rewrap_copy(p, &path, &program, &work.0, old, new)?;
-        File::open(&config).and_then(|f| f.sync_all()).map_err(err)?;
+        File::open(&config)
+            .and_then(|f| f.sync_all())
+            .map_err(err)?;
         fs::rename(config, prepared.join(id(&path))).map_err(err)?;
     }
     sync_dir(&prepared)?;
@@ -455,24 +625,24 @@ mod tests {
         sync_contents(&src, &dst, false).unwrap();
         sync_contents(&src, &dst, true).unwrap();
         fs::write(dst.join("note"), b"other").unwrap();
-        assert!(sync_contents(&src,&dst,true).is_err());
+        assert!(sync_contents(&src, &dst, true).is_err());
         fs::write(dst.join("extra"), b"keep").unwrap();
-        assert!(sync_contents(&src,&dst,true).is_err());
+        assert!(sync_contents(&src, &dst, true).is_err());
         assert!(dst.join("extra").exists());
         assert_eq!(fs::read(src.join("note")).unwrap(), b"first");
     }
     #[test]
     fn exchange_keeps_original_inode_and_bytes() {
-        let work=Temp::new(&std::env::temp_dir()).unwrap();
-        let original=work.0.join("Private");
-        let saved=work.0.join("saved");
+        let work = Temp::new(&std::env::temp_dir()).unwrap();
+        let original = work.0.join("Private");
+        let saved = work.0.join("saved");
         mkdir(&original).unwrap();
         mkdir(&saved).unwrap();
-        fs::write(original.join("note"),b"original").unwrap();
-        let before=identity(&original).unwrap();
-        exchange(&original,&saved).unwrap();
-        assert_eq!(identity(&saved).unwrap(),before);
-        assert_eq!(fs::read(saved.join("note")).unwrap(),b"original");
+        fs::write(original.join("note"), b"original").unwrap();
+        let before = identity(&original).unwrap();
+        exchange(&original, &saved).unwrap();
+        assert_eq!(identity(&saved).unwrap(), before);
+        assert_eq!(fs::read(saved.join("note")).unwrap(), b"original");
         assert!(fs::read_dir(&original).unwrap().next().is_none());
     }
 }

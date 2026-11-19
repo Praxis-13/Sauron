@@ -229,10 +229,11 @@ impl AuditLogger {
                 }
             }
 
-            file.write_all(line.as_bytes()).map_err(|err| AuditError::Io {
-                path: self.log_path.clone(),
-                source: err,
-            })?;
+            file.write_all(line.as_bytes())
+                .map_err(|err| AuditError::Io {
+                    path: self.log_path.clone(),
+                    source: err,
+                })?;
             file.flush().map_err(|err| AuditError::Io {
                 path: self.log_path.clone(),
                 source: err,

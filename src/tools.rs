@@ -5,7 +5,13 @@
 //! passwords or vault data.
 use std::path::{Path, PathBuf};
 
-const SYSTEM_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/run/current-system/sw/bin"];
+const SYSTEM_DIRS: &[&str] = &[
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+    "/run/current-system/sw/bin",
+];
 
 /// The first system copy of `name`, or `/usr/bin/<name>` so errors name a real location.
 pub fn path(name: &str) -> PathBuf {
@@ -14,11 +20,16 @@ pub fn path(name: &str) -> PathBuf {
 
 /// The first of several alternative programs that is installed.
 pub fn first(names: &[&str]) -> PathBuf {
-    names.iter().find_map(|name| find_in(SYSTEM_DIRS, name)).unwrap_or_else(|| path(names[0]))
+    names
+        .iter()
+        .find_map(|name| find_in(SYSTEM_DIRS, name))
+        .unwrap_or_else(|| path(names[0]))
 }
 
 fn find_in(dirs: &[&str], name: &str) -> Option<PathBuf> {
-    dirs.iter().map(|dir| Path::new(dir).join(name)).find(|candidate| candidate.is_file())
+    dirs.iter()
+        .map(|dir| Path::new(dir).join(name))
+        .find(|candidate| candidate.is_file())
 }
 
 #[cfg(test)]
@@ -28,7 +39,10 @@ mod tests {
     #[test]
     fn finds_system_programs_and_falls_back_to_usr_bin() {
         assert!(path("sh").is_file());
-        assert_eq!(path("beaucold-no-such-tool"), PathBuf::from("/usr/bin/beaucold-no-such-tool"));
+        assert_eq!(
+            path("beaucold-no-such-tool"),
+            PathBuf::from("/usr/bin/beaucold-no-such-tool")
+        );
         assert!(first(&["beaucold-no-such-tool", "sh"]).ends_with("sh"));
     }
 }

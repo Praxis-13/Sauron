@@ -23,8 +23,13 @@ impl Estimate {
                 }
             } else if m.nlink() == 1 || links.insert((m.dev(), m.ino())) {
                 let blocks = m.len().div_ceil(4096);
-                let size = m.len().saturating_add(blocks.saturating_mul(32)).saturating_add(18);
-                self.bytes = self.bytes.saturating_add(size.div_ceil(block).saturating_mul(block));
+                let size = m
+                    .len()
+                    .saturating_add(blocks.saturating_mul(32))
+                    .saturating_add(18);
+                self.bytes = self
+                    .bytes
+                    .saturating_add(size.div_ceil(block).saturating_mul(block));
             }
         }
         self.bytes = self.bytes.saturating_add(1024 * 1024);
@@ -33,12 +38,20 @@ impl Estimate {
 
     fn check(&self, path: &Path, free: u64, inodes: Option<u64>) -> Result<()> {
         if self.bytes > free {
-            return Err(format!("Insufficient storage at {}. Estimated need {} MiB, available {} MiB.",
-                path.display(), self.bytes.div_ceil(1 << 20), free >> 20));
+            return Err(format!(
+                "Insufficient storage at {}. Estimated need {} MiB, available {} MiB.",
+                path.display(),
+                self.bytes.div_ceil(1 << 20),
+                free >> 20
+            ));
         }
         if let Some(available) = inodes.filter(|n| self.inodes > *n) {
-            return Err(format!("Insufficient free file entries at {}. Estimated need {}, available {}.",
-                path.display(), self.inodes, available));
+            return Err(format!(
+                "Insufficient free file entries at {}. Estimated need {}, available {}.",
+                path.display(),
+                self.inodes,
+                available
+            ));
         }
         Ok(())
     }
@@ -55,8 +68,11 @@ pub(super) fn check_copy<'a>(sources: impl Iterator<Item = &'a Path>, dst: &Path
     for source in sources {
         estimate.include(source, stat.f_frsize.max(1))?;
     }
-    estimate.check(dst, stat.f_bavail.saturating_mul(stat.f_frsize),
-        (stat.f_files > 0).then_some(stat.f_favail))
+    estimate.check(
+        dst,
+        stat.f_bavail.saturating_mul(stat.f_frsize),
+        (stat.f_files > 0).then_some(stat.f_favail),
+    )
 }
 
 #[cfg(test)]
@@ -75,6 +91,8 @@ mod tests {
         assert_eq!(estimate.bytes, 2 * first);
         assert!(estimate.check(&temp.0, first, None).is_err());
         assert!(estimate.check(&temp.0, estimate.bytes, Some(1)).is_err());
-        assert!(estimate.check(&temp.0, estimate.bytes, Some(estimate.inodes)).is_ok());
+        assert!(estimate
+            .check(&temp.0, estimate.bytes, Some(estimate.inodes))
+            .is_ok());
     }
 }
