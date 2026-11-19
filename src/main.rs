@@ -1,0 +1,67 @@
+mod sessions;
+mod app;
+mod layers;
+mod theme;
+use iced::Application;
+use screenguard::audit::AuditLogger;
+use screenguard::cli::{parse_cli_args, version_text, CliAction};
+use screenguard::config::{AppPaths, Config};
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    match parse_cli_args(std::env::args().skip(1)) {
+        Ok(CliAction::PrintVersion) => {
+            println!("{}", version_text());
+            ExitCode::SUCCESS
+        }
+        Ok(CliAction::RunGui {
+            initial_tab,
+            logout_on_start,
+        }) => {
+            let paths = match AppPaths::from_env() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let config = match Config::load_with_fallback(&paths) {
+                Ok((c, warnings)) => {
+                    if !warnings.is_empty() {
+                        for w in &warnings {
+                            eprintln!("Config warning: {w}");
+                        }
+                        let _ = AuditLogger::new(paths.audit_log.clone())
+                            .log_event("CONFIG_WARNING", &warnings.join("; "));
+                    }
+                    c
+                }
+                Err(e) => {
+                    eprintln!("Warning: {e}; using default configuration");
+                    let _ = AuditLogger::new(paths.audit_log.clone())
+                        .log_event("CONFIG_WARNING", &e.to_string());
+                    Config::default()
+                }
+            };
+            let mut settings =
+                iced::Settings::with_flags((paths, config, initial_tab, logout_on_start));
+            settings.window.size = iced::Size::new(960., 600.);
+            settings.window.min_size = Some(iced::Size::new(760., 460.));
+            settings.window.position = iced::window::Position::Centered;
+            settings.window.exit_on_close_request = false;
+            settings.default_font = iced::Font::with_name("Fira Sans");
+            settings.default_text_size = iced::Pixels(15.);
+            match app::App::run(settings) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("Error: {err}");
+            ExitCode::from(2)
+        }
+    }
+}

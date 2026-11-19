@@ -1,0 +1,15 @@
+[package]
+name = "screenguard"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+
+[dependencies]
+# Use only the tiny-skia software renderer.
+iced = { version = "0.12.1", default-features = false, features = ["fira-sans", "tokio", "advanced"] }
+tokio = { version = "=1.53.3", default-features = false, features = ["rt", "rt-multi-thread", "time", "sync"] }
+sha2 = "0.10.9"
+libc = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Pin <1.9 because zeroize 1.9.x requires edition2024 / rustc 1.85
+zeroize = ">=1.7, <1.9"
