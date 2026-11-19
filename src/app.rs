@@ -276,7 +276,7 @@ impl App {
         (self.tcp_enabled() && self.watch.unavailable.contains(&true)) || self.sessions_unavailable
     }
     fn needs_passphrase(&self, mode: Mode) -> bool {
-        mode.decrypting() || ((mode == Mode::Encrypt || self.c.encrypt_on_logout)
+        mode.decrypting() || (mode == Mode::Encrypt
             && self.c.encrypt_dirs.iter().any(|dir| !vault::managed(&self.p, dir)))
     }
     fn monitor(&self, k: Colors) -> El<'_> {
@@ -615,8 +615,6 @@ impl App {
                     Mode::Decrypt => ("Unlock encrypted directories", "Enter your directory password to access your folders."),
                     Mode::Encrypt if self.c.encrypt_dirs.is_empty() || self.c.encrypt_dirs.iter().any(|d| !vault::managed(&self.p, d)) => ("Set up directory encryption", "Select folders and enter a password. Use your current password when adding to an existing set. Close apps using these folders before confirming. ScreenGuard retains a plaintext backup of each original for review."),
                     Mode::Encrypt => ("Lock directories", "Close apps using these directories before unmounting them."),
-                    Mode::Logout if !self.needs_passphrase(*mode) => ("Lock directories and log out", "Unmount encrypted directories and log out. A busy mount stops logout."),
-                    Mode::Logout => ("Lock directories and log out", "Import selected folders and unmount the encrypted directories. Review retained plaintext backups before logout."),
                 };
                 body = body
                     .push(h(title, 24))
@@ -719,15 +717,13 @@ impl Application for App {
     type Executor = executor::Default;
     type Message = Msg;
     type Theme = Theme;
-    type Flags = (AppPaths, Config, Tab, bool);
-    fn new((p, mut c, tab, logout): Self::Flags) -> (Self, Command<Msg>) {
+    type Flags = (AppPaths, Config, Tab);
+    fn new((p, mut c, tab): Self::Flags) -> (Self, Command<Msg>) {
         for path in vault::removal_paths(&p).unwrap_or_default() {
             if !c.encrypt_dirs.contains(&path) { c.encrypt_dirs.push(path); }
         }
         let count = vault::count(&p);
-        let modal = if logout {
-            Some(Modal::Pass(Mode::Logout))
-        } else if count != Ok(0) {
+        let modal = if count != Ok(0) {
             Some(Modal::Pass(Mode::Startup))
         } else {
             None
@@ -1252,14 +1248,13 @@ impl Application for App {
                         self.error.clear();
                         let p = self.p.clone();
                         let dirs = self.c.encrypt_dirs.clone();
-                        let enabled = self.c.encrypt_on_logout;
                         let pass = std::mem::take(&mut self.pass);
                         let audit = self.audit.clone();
                         self.again.zeroize();
                         return Command::perform(
                             async move {
                                 tokio::task::spawn_blocking(move || {
-                                    vault::execute(&p, mode, &dirs, enabled, pass, Some(&audit))
+                                    vault::execute(&p, mode, &dirs, pass, Some(&audit))
                                 })
                                 .await
                                 .map_err(|e| e.to_string())?
@@ -1414,7 +1409,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("sg-setup-{}", std::process::id()));
         std::fs::create_dir(&home).unwrap();
         let paths = AppPaths::from_home(home.clone());
-        let (mut app, _) = App::new((paths, Config::default(), Tab::Settings, false));
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Settings));
         let _ = app.update(Msg::GocryptfsInstalled(Ok("Installed".into())));
         assert!(matches!(app.modal, Some(Modal::Pass(Mode::Encrypt))));
         let _ = app.update(Msg::Confirm);
@@ -1434,7 +1429,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("sg-sessions-{}", std::process::id()));
         std::fs::create_dir(&home).unwrap();
         let paths = AppPaths::from_home(home.clone());
-        let (mut app, _) = App::new((paths, Config::default(), Tab::Monitor, false));
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Monitor));
         let sample = Msg::Sessions(0, Ok(BTreeSet::from(["c42".into()])));
         let _ = app.update(sample.clone());
         assert!(matches!(app.modal, Some(Modal::Session(_))));
@@ -1459,10 +1454,10 @@ mod tests {
             chrono::Utc::now().timestamp_nanos_opt().unwrap()));
         std::fs::create_dir(&home).unwrap();
         let paths = AppPaths::from_home(home.clone());
-        let (mut app, _) = App::new((paths, Config::default(), Tab::Monitor, false));
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Monitor));
         let _ = app.update(Msg::Toggle(Switch::Monitoring, false));
         assert!(!app.active());
-        assert!(app.c.watch_vnc && app.c.encrypt_on_logout);
+        assert!(app.c.watch_vnc && app.c.auto_alert_modal);
         let _ = app.update(Msg::Background);
         assert!(!app.focused);
         let _ = app.update(Msg::Toggle(Switch::Monitoring, true));

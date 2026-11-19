@@ -1,7 +1,7 @@
 use crate::{audit::AuditLogger, config::AppPaths};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::{CString, OsString},
+    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{self, Seek, Write},
     os::unix::{
@@ -489,99 +489,11 @@ pub enum Mode {
     Startup,
     Decrypt,
     Encrypt,
-    Logout,
 }
 impl Mode {
     pub fn decrypting(self) -> bool {
         matches!(self, Self::Startup | Self::Decrypt)
     }
-}
-
-#[derive(Clone, Debug)]
-struct ToolPaths {
-    ft_lock: OsString,
-    logout_cmd: Option<OsString>,
-    gnome_session_quit: OsString,
-    loginctl: OsString,
-    xdg_session_id: Option<String>,
-}
-
-impl ToolPaths {
-    fn from_values(
-        ft_lock_env: Option<OsString>,
-        logout_cmd_env: Option<OsString>,
-        xdg_session_env: Option<String>,
-    ) -> Self {
-        let ft_lock = ft_lock_env
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| OsString::from("/usr/local/bin/ft_lock"));
-        let logout_cmd = logout_cmd_env.filter(|v| !v.is_empty());
-        let xdg_session_id = xdg_session_env
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        Self {
-            ft_lock,
-            logout_cmd,
-            gnome_session_quit: OsString::from("/usr/bin/gnome-session-quit"),
-            loginctl: OsString::from("/usr/bin/loginctl"),
-            xdg_session_id,
-        }
-    }
-
-    fn from_env() -> Self {
-        Self::from_values(
-            std::env::var_os("SCREENGUARD_FT_LOCK_BIN"),
-            std::env::var_os("SCREENGUARD_LOGOUT_CMD"),
-            std::env::var("XDG_SESSION_ID").ok(),
-        )
-    }
-}
-
-fn parse_session_id(raw: &str) -> Option<String> {
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if let Some(val) = trimmed.strip_prefix("Id=") {
-            let sid = val.trim();
-            if !sid.is_empty() {
-                return Some(sid.to_owned());
-            }
-        }
-    }
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() && !trimmed.contains('=') {
-            return Some(trimmed.to_owned());
-        }
-    }
-    None
-}
-
-fn execute_logout(tools: &ToolPaths) -> Result<()> {
-    if let Some(cmd) = &tools.logout_cmd {
-        return run(&mut Command::new(cmd));
-    }
-    if run(Command::new(&tools.gnome_session_quit).args(["--logout", "--no-prompt"])).is_ok() {
-        return Ok(());
-    }
-    let sid = match &tools.xdg_session_id {
-        Some(id) => id.clone(),
-        None => {
-            let output = Command::new(&tools.loginctl)
-                .args(["show-session", "auto", "-p", "Id", "--value"])
-                .output()
-                .map_err(err)?;
-            if !output.status.success() {
-                return Err(format!(
-                    "{} failed. {}",
-                    tools.loginctl.to_string_lossy(),
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ));
-            }
-            parse_session_id(&String::from_utf8_lossy(&output.stdout))
-                .ok_or_else(|| "Unable to determine active session ID for loginctl.".to_owned())?
-        }
-    };
-    run(Command::new(&tools.loginctl).args(["terminate-session", &sid]))
 }
 
 fn audit_best_effort(
@@ -599,25 +511,6 @@ fn audit_best_effort(
     }
 }
 
-pub fn execute(
-    p: &AppPaths,
-    mode: Mode,
-    dirs: &[PathBuf],
-    encrypt_on_logout: bool,
-    pass: Zeroizing<String>,
-    audit: Option<&AuditLogger>,
-) -> Result<VaultOutcome> {
-    execute_with_tools(
-        p,
-        mode,
-        dirs,
-        encrypt_on_logout,
-        pass,
-        audit,
-        &ToolPaths::from_env(),
-    )
-}
-
 fn operation_lock(p: &AppPaths) -> Result<File> {
     private_tree(p)?;
     let lock = File::open(&p.vault_dir).map_err(err)?;
@@ -628,18 +521,16 @@ fn operation_lock(p: &AppPaths) -> Result<File> {
     Ok(lock)
 }
 
-fn execute_with_tools(
+pub fn execute(
     p: &AppPaths,
     mode: Mode,
     dirs: &[PathBuf],
-    encrypt_on_logout: bool,
     pass: Zeroizing<String>,
     audit: Option<&AuditLogger>,
-    tools: &ToolPaths,
 ) -> Result<VaultOutcome> {
     let _lock = operation_lock(p)?;
     let legacy = legacy_count(p)? > 0;
-    let planned = if mode == Mode::Encrypt || (mode == Mode::Logout && encrypt_on_logout) { dirs } else { &[] };
+    let planned = if mode == Mode::Encrypt { dirs } else { &[] };
     let mut validated = Vec::<PathBuf>::new();
     for dir in planned {
         let path = validate(p, dir, true)?;
@@ -667,148 +558,9 @@ fn execute_with_tools(
         outcome.decrypted = true;
         audit_best_effort(audit, &mut outcome, "VAULT_UNLOCKED", "Vault mounts opened");
     } else {
-        if mode == Mode::Logout {
-            run(&mut Command::new(&tools.ft_lock))?;
-        }
-        outcome.warnings = overlay::lock(p, planned, &pass, mode == Mode::Logout)?;
+        outcome.warnings = overlay::lock(p, planned, &pass)?;
         outcome.encrypted = true;
         audit_best_effort(audit, &mut outcome, "VAULT_LOCKED", "Vault mounts closed");
-        if mode == Mode::Logout {execute_logout(tools)?;}
     }
     Ok(outcome)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn write_script(dir: &Path, name: &str, body: &str) -> OsString {
-        let path = dir.join(name);
-        fs::write(&path, body).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        path.into_os_string()
-    }
-
-    #[test]
-    fn unit_parse_session_id_variants() {
-        assert_eq!(parse_session_id("c99\n"), Some("c99".into()));
-        assert_eq!(parse_session_id("Id=c42\n"), Some("c42".into()));
-        assert_eq!(parse_session_id("User=1000\nId=c30\n"), Some("c30".into()));
-        assert_eq!(parse_session_id(""), None);
-        assert_eq!(parse_session_id("Id=\n"), None);
-    }
-
-    #[test]
-    fn unit_execute_logout_gnome_and_loginctl_fallback_chain() {
-        let tmp = Temp::new(&std::env::temp_dir()).unwrap();
-        let marker = tmp.0.join("calls.log");
-
-        // 1. gnome-session-quit succeeds -> loginctl not called
-        let gsq_ok = write_script(
-            &tmp.0,
-            "gsq_ok.sh",
-            &format!("#!/bin/sh\necho \"gsq:$*\" >> \"{}\"\n", marker.display()),
-        );
-        let loginctl_script = write_script(
-            &tmp.0,
-            "loginctl.sh",
-            &format!(
-                "#!/bin/sh\necho \"loginctl:$*\" >> \"{}\"\nif [ \"$1\" = \"show-session\" ]; then echo 'c99'; exit 0; fi\n",
-                marker.display()
-            ),
-        );
-        let tools_ok = ToolPaths {
-            ft_lock: OsString::from("/bin/true"),
-            logout_cmd: None,
-            gnome_session_quit: gsq_ok,
-            loginctl: loginctl_script.clone(),
-            xdg_session_id: None,
-        };
-        execute_logout(&tools_ok).unwrap();
-        assert_eq!(
-            fs::read_to_string(&marker).unwrap(),
-            "gsq:--logout --no-prompt\n"
-        );
-
-        // 2. gnome-session-quit fails + XDG_SESSION_ID set -> terminate-session directly
-        fs::write(&marker, "").unwrap();
-        let gsq_fail = write_script(&tmp.0, "gsq_fail.sh", "#!/bin/sh\nexit 1\n");
-        let tools_xdg = ToolPaths {
-            ft_lock: OsString::from("/bin/true"),
-            logout_cmd: None,
-            gnome_session_quit: gsq_fail.clone(),
-            loginctl: loginctl_script.clone(),
-            xdg_session_id: Some("sess77".into()),
-        };
-        execute_logout(&tools_xdg).unwrap();
-        assert_eq!(
-            fs::read_to_string(&marker).unwrap(),
-            "loginctl:terminate-session sess77\n"
-        );
-
-        // 3. gnome-session-quit fails + no XDG_SESSION_ID -> show-session bare "c99"
-        fs::write(&marker, "").unwrap();
-        let tools_show = ToolPaths {
-            ft_lock: OsString::from("/bin/true"),
-            logout_cmd: None,
-            gnome_session_quit: gsq_fail.clone(),
-            loginctl: loginctl_script,
-            xdg_session_id: None,
-        };
-        execute_logout(&tools_show).unwrap();
-        assert_eq!(
-            fs::read_to_string(&marker).unwrap(),
-            "loginctl:show-session auto -p Id --value\nloginctl:terminate-session c99\n"
-        );
-
-        // 4. gnome-session-quit fails + show-session returns Id=c42
-        fs::write(&marker, "").unwrap();
-        let loginctl_kv = write_script(
-            &tmp.0,
-            "loginctl_kv.sh",
-            &format!(
-                "#!/bin/sh\necho \"loginctl:$*\" >> \"{}\"\nif [ \"$1\" = \"show-session\" ]; then echo 'Id=c42'; exit 0; fi\n",
-                marker.display()
-            ),
-        );
-        let tools_kv = ToolPaths {
-            ft_lock: OsString::from("/bin/true"),
-            logout_cmd: None,
-            gnome_session_quit: gsq_fail.clone(),
-            loginctl: loginctl_kv,
-            xdg_session_id: None,
-        };
-        execute_logout(&tools_kv).unwrap();
-        assert_eq!(
-            fs::read_to_string(&marker).unwrap(),
-            "loginctl:show-session auto -p Id --value\nloginctl:terminate-session c42\n"
-        );
-
-        // 5. Double failure -> Err
-        let tools_fail = ToolPaths {
-            ft_lock: OsString::from("/bin/true"),
-            logout_cmd: None,
-            gnome_session_quit: gsq_fail.clone(),
-            loginctl: gsq_fail,
-            xdg_session_id: None,
-        };
-        assert!(execute_logout(&tools_fail).is_err());
-    }
-
-    #[test]
-    fn unit_tool_paths_empty_env_falls_back_to_explicit_system_paths() {
-        let tools = ToolPaths::from_values(
-            Some(OsString::from("")),
-            Some(OsString::from("")),
-            Some("   ".into()),
-        );
-        assert_eq!(tools.ft_lock, OsString::from("/usr/local/bin/ft_lock"));
-        assert_eq!(tools.logout_cmd, None);
-        assert_eq!(
-            tools.gnome_session_quit,
-            OsString::from("/usr/bin/gnome-session-quit")
-        );
-        assert_eq!(tools.loginctl, OsString::from("/usr/bin/loginctl"));
-        assert_eq!(tools.xdg_session_id, None);
-    }
 }

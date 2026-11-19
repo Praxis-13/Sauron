@@ -7,10 +7,7 @@ pub enum Tab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliAction {
-    RunGui {
-        initial_tab: Tab,
-        logout_on_start: bool,
-    },
+    RunGui { initial_tab: Tab },
     PrintVersion,
 }
 
@@ -24,14 +21,12 @@ pub fn usage_text() -> &'static str {
      Options:\n\
      \x20 --gui       Launch GUI on Live VNC Monitor tab (default)\n\
      \x20 --settings  Launch GUI on Alert & Crypto Settings tab\n\
-     \x20 --logout    Open Vault Passphrase Modal immediately for Lock, Encrypt & Log Out\n\
      \x20 --version, -V  Print version information and exit\n\
      \x20 --help, -h     Print this help information"
 }
 
 pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction, String> {
     let mut has_settings = false;
-    let mut has_logout = false;
     let mut has_version = false;
 
     for arg in args {
@@ -39,9 +34,6 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliActi
             "--gui" => {}
             "--settings" => {
                 has_settings = true;
-            }
-            "--logout" => {
-                has_logout = true;
             }
             "--version" | "-V" => {
                 has_version = true;
@@ -59,18 +51,8 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliActi
         return Ok(CliAction::PrintVersion);
     }
 
-    let initial_tab = if has_settings {
-        Tab::Settings
-    } else if has_logout {
-        Tab::Vault
-    } else {
-        Tab::Monitor
-    };
-
-    Ok(CliAction::RunGui {
-        initial_tab,
-        logout_on_start: has_logout,
-    })
+    let initial_tab = if has_settings { Tab::Settings } else { Tab::Monitor };
+    Ok(CliAction::RunGui { initial_tab })
 }
 
 #[cfg(test)]
@@ -81,94 +63,29 @@ mod tests {
         parse_cli_args(args.iter().map(|s| (*s).to_string()))
     }
 
+    fn gui(initial_tab: Tab) -> Result<CliAction, String> {
+        Ok(CliAction::RunGui { initial_tab })
+    }
+
     #[test]
     fn cli_no_args_defaults_to_monitor() {
-        assert_eq!(
-            parse(&[]),
-            Ok(CliAction::RunGui {
-                initial_tab: Tab::Monitor,
-                logout_on_start: false,
-            })
-        );
+        assert_eq!(parse(&[]), gui(Tab::Monitor));
     }
 
     #[test]
     fn cli_gui_flag_selects_monitor() {
-        assert_eq!(
-            parse(&["--gui"]),
-            Ok(CliAction::RunGui {
-                initial_tab: Tab::Monitor,
-                logout_on_start: false,
-            })
-        );
+        assert_eq!(parse(&["--gui"]), gui(Tab::Monitor));
     }
 
     #[test]
     fn cli_settings_flag_selects_settings() {
-        assert_eq!(
-            parse(&["--settings"]),
-            Ok(CliAction::RunGui {
-                initial_tab: Tab::Settings,
-                logout_on_start: false,
-            })
-        );
-    }
-
-    #[test]
-    fn cli_logout_flag_selects_vault_and_logout_on_start() {
-        assert_eq!(
-            parse(&["--logout"]),
-            Ok(CliAction::RunGui {
-                initial_tab: Tab::Vault,
-                logout_on_start: true,
-            })
-        );
+        assert_eq!(parse(&["--settings"]), gui(Tab::Settings));
     }
 
     #[test]
     fn cli_combined_flags_are_order_independent() {
-        assert_eq!(
-            parse(&["--gui", "--settings"]),
-            Ok(CliAction::RunGui {
-                initial_tab: Tab::Settings,
-                logout_on_start: false,
-            })
-        );
-        assert_eq!(
-            parse(&["--settings", "--gui"]),
-            Ok(CliAction::RunGui {
-                initial_tab: Tab::Settings,
-                logout_on_start: false,
-            })
-        );
-        assert_eq!(
-            parse(&["--gui", "--logout"]),
-            Ok(CliAction::RunGui {
-                initial_tab: Tab::Vault,
-                logout_on_start: true,
-            })
-        );
-        assert_eq!(
-            parse(&["--logout", "--gui"]),
-            Ok(CliAction::RunGui {
-                initial_tab: Tab::Vault,
-                logout_on_start: true,
-            })
-        );
-        assert_eq!(
-            parse(&["--settings", "--logout"]),
-            Ok(CliAction::RunGui {
-                initial_tab: Tab::Settings,
-                logout_on_start: true,
-            })
-        );
-        assert_eq!(
-            parse(&["--logout", "--settings"]),
-            Ok(CliAction::RunGui {
-                initial_tab: Tab::Settings,
-                logout_on_start: true,
-            })
-        );
+        assert_eq!(parse(&["--gui", "--settings"]), gui(Tab::Settings));
+        assert_eq!(parse(&["--settings", "--gui"]), gui(Tab::Settings));
     }
 
     #[test]
@@ -185,10 +102,11 @@ mod tests {
     }
 
     #[test]
-    fn cli_rejects_unknown_empty_and_positional_args() {
+    fn cli_rejects_unknown_empty_positional_and_removed_args() {
         assert!(parse(&["--bogus"]).is_err());
         assert!(parse(&[""]).is_err());
         assert!(parse(&["unexpected-positional"]).is_err());
+        assert!(parse(&["--logout"]).is_err());
         assert!(parse(&["--help"]).is_err());
         assert!(parse(&["-h"]).is_err());
     }

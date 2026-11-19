@@ -104,7 +104,6 @@ pub struct Config {
     pub watch_ssh: bool,
     pub watch_rdp: bool,
     pub auto_alert_modal: bool,
-    pub encrypt_on_logout: bool,
     pub encrypt_dirs: Vec<PathBuf>,
 }
 
@@ -120,7 +119,6 @@ impl Default for Config {
             watch_ssh: false,
             watch_rdp: false,
             auto_alert_modal: true,
-            encrypt_on_logout: true,
             encrypt_dirs: Vec::new(),
         }
     }
@@ -183,21 +181,18 @@ impl Config {
                 self.watch_ssh = false;
                 self.watch_rdp = false;
                 self.auto_alert_modal = false;
-                self.encrypt_on_logout = false;
             }
             SecurityPreset::Normal => {
                 self.watch_vnc = true;
                 self.watch_ssh = false;
                 self.watch_rdp = false;
                 self.auto_alert_modal = true;
-                self.encrypt_on_logout = true;
             }
             SecurityPreset::Strict => {
                 self.watch_vnc = true;
                 self.watch_ssh = true;
                 self.watch_rdp = true;
                 self.auto_alert_modal = true;
-                self.encrypt_on_logout = true;
             }
             SecurityPreset::Custom => {}
         }
@@ -209,11 +204,10 @@ impl Config {
             self.watch_ssh,
             self.watch_rdp,
             self.auto_alert_modal,
-            self.encrypt_on_logout,
         ) {
-            (true, false, false, false, false) => SecurityPreset::Relaxed,
-            (true, false, false, true, true) => SecurityPreset::Normal,
-            (true, true, true, true, true) => SecurityPreset::Strict,
+            (true, false, false, false) => SecurityPreset::Relaxed,
+            (true, false, false, true) => SecurityPreset::Normal,
+            (true, true, true, true) => SecurityPreset::Strict,
             _ => SecurityPreset::Custom,
         };
     }
@@ -329,7 +323,6 @@ impl Config {
         let mut parsed_watch_ssh: Option<bool> = None;
         let mut parsed_watch_rdp: Option<bool> = None;
         let mut parsed_auto_alert_modal: Option<bool> = None;
-        let mut parsed_encrypt_on_logout: Option<bool> = None;
         let mut parsed_encrypt_dirs: Option<Vec<PathBuf>> = None;
 
         for (idx, mut line_bytes) in content.split(|&b| b == b'\n').enumerate() {
@@ -426,13 +419,6 @@ impl Config {
                     }
                     Err(err) => return Err(err),
                 },
-                "encrypt_on_logout" => match parse_bool(val_bytes, line_num) {
-                    Ok(v) => parsed_encrypt_on_logout = Some(v),
-                    Err(err) if lenient => {
-                        warnings.push(format!("{err}; using default encrypt_on_logout"))
-                    }
-                    Err(err) => return Err(err),
-                },
                 "encrypt_dirs" => match parse_encrypt_dirs(val_bytes, line_num) {
                     Ok(v) => parsed_encrypt_dirs = Some(v),
                     Err(err) if lenient => {
@@ -470,9 +456,6 @@ impl Config {
         if let Some(v) = parsed_auto_alert_modal {
             cfg.auto_alert_modal = v;
         }
-        if let Some(v) = parsed_encrypt_on_logout {
-            cfg.encrypt_on_logout = v;
-        }
         if let Some(dirs) = parsed_encrypt_dirs {
             cfg.encrypt_dirs = dirs;
         }
@@ -501,7 +484,6 @@ impl Config {
         out.extend_from_slice(format!("watch_ssh={}\n", self.watch_ssh).as_bytes());
         out.extend_from_slice(format!("watch_rdp={}\n", self.watch_rdp).as_bytes());
         out.extend_from_slice(format!("auto_alert_modal={}\n", self.auto_alert_modal).as_bytes());
-        out.extend_from_slice(format!("encrypt_on_logout={}\n", self.encrypt_on_logout).as_bytes());
         out.extend_from_slice(b"encrypt_dirs=");
 
         let mut first = true;
@@ -927,7 +909,6 @@ encrypt_dirs=/home/example/Documents/very_secret_files_pls;
         assert!(cfg.watch_ssh);
         assert!(cfg.watch_rdp);
         assert!(cfg.auto_alert_modal);
-        assert!(cfg.encrypt_on_logout);
         assert_eq!(
             cfg.encrypt_dirs,
             vec![PathBuf::from("/home/example/Documents/very_secret_files_pls")]
@@ -942,7 +923,6 @@ encrypt_dirs=/home/example/Documents/very_secret_files_pls;
         assert!(cfg.watch_ssh);
         assert!(!cfg.watch_rdp);
         assert!(cfg.auto_alert_modal);
-        assert!(cfg.encrypt_on_logout);
         assert_eq!(cfg.preset, SecurityPreset::Custom);
     }
 

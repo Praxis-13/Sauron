@@ -151,7 +151,6 @@ fn vault_path_validation_and_add_path_boundaries() {
         &paths,
         Mode::Encrypt,
         &[fifo_dir],
-        true,
         Zeroizing::new("pw123".into()),
         None,
     )
@@ -217,7 +216,6 @@ fn vault_manifest_hardening_rejects_traversal_and_symlinks() {
         &paths,
         Mode::Decrypt,
         &[],
-        true,
         Zeroizing::new("pw".into()),
         None,
     )
@@ -232,7 +230,7 @@ fn failed_import_keeps_source_and_does_not_create_archives() {
     let dir=p.home_dir.join("Private");
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("note"),b"original").unwrap();
-    let result=vault::execute(&p,Mode::Encrypt,&[dir.clone()],true,Zeroizing::new(String::new()),None);
+    let result=vault::execute(&p,Mode::Encrypt,&[dir.clone()],Zeroizing::new(String::new()),None);
     assert!(result.is_err());
     assert_eq!(fs::read(dir.join("note")).unwrap(),b"original");
     assert_eq!(vault::count(&p),Ok(0));
@@ -256,7 +254,7 @@ fn insufficient_space_stops_the_entire_import_before_registration() {
     let stat = unsafe { stat.assume_init() };
     let size = stat.f_bavail * stat.f_frsize + (1 << 20);
     fs::File::create(&source).unwrap().set_len(size).unwrap();
-    let error = vault::execute(&p, Mode::Encrypt, &[first.clone(), second.clone()], true,
+    let error = vault::execute(&p, Mode::Encrypt, &[first.clone(), second.clone()],
         Zeroizing::new("test".into()), None).unwrap_err();
     assert!(error.contains("Insufficient storage"), "{error}");
     assert!(!vault::managed(&p, &first) && !vault::managed(&p, &second));
@@ -280,7 +278,7 @@ fn recover_old_archive_then_offer_import() {
     let sha=format!("{:x}",Sha256::digest(fs::read(&archive).unwrap()));
     fs::write(&p.manifest_file,format!("count=1\n[entry_0]\noriginal_path={}\narchive_name=vault_0.tar.enc\nsha256={sha}\n",dir.display())).unwrap();
     fs::remove_dir_all(&dir).unwrap();
-    let recover=|pw:&str| vault::execute(&p,Mode::Startup,&[],true,Zeroizing::new(pw.into()),None);
+    let recover=|pw:&str| vault::execute(&p,Mode::Startup,&[],Zeroizing::new(pw.into()),None);
     assert!(recover("wrong").is_err());
     assert!(archive.exists());
     assert!(recover("test-fixture").unwrap().decrypted);
@@ -311,7 +309,7 @@ fn roundtrip(install: bool) {
     let dir=p.home_dir.join("Private");
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("note"),b"first").unwrap();
-    let run=|mode,pw:&str| vault::execute(&p,mode,&[dir.clone()],true,Zeroizing::new(pw.into()),None);
+    let run=|mode,pw:&str| vault::execute(&p,mode,&[dir.clone()],Zeroizing::new(pw.into()),None);
     let result=run(Mode::Encrypt,"test").unwrap();
     assert!(!result.warnings.is_empty());
     assert!(dir.is_dir() && !dir.join("note").exists());
@@ -330,7 +328,7 @@ fn roundtrip(install: bool) {
     let second = p.home_dir.join("Second");
     fs::create_dir(&second).unwrap();
     fs::write(second.join("note"), b"another directory").unwrap();
-    vault::execute(&p, Mode::Encrypt, &[second.clone()], true, Zeroizing::new("test".into()), None).unwrap();
+    vault::execute(&p, Mode::Encrypt, &[second.clone()], Zeroizing::new("test".into()), None).unwrap();
     assert!(vault::change_password(&p, "incorrect", "updated").is_err());
     vault::change_password(&p, "test", "updated").unwrap();
     assert!(run(Mode::Decrypt,"test").is_err());
@@ -399,7 +397,7 @@ if [ "$4" = enroll ]; then printf 'test profile' > "$HOME/.local/share/screengua
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("document"), b"latest").unwrap();
     let dirs = vec![dir.clone()];
-    let lock = |pw: &str| vault::execute(&p, Mode::Encrypt, &dirs, false, Zeroizing::new(pw.into()), None).unwrap();
+    let lock = |pw: &str| vault::execute(&p, Mode::Encrypt, &dirs, Zeroizing::new(pw.into()), None).unwrap();
     lock("test password");
 
     assert!(vault::face::enable(&p, "incorrect").is_err());

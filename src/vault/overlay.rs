@@ -205,7 +205,7 @@ pub(super) fn unlock(p:&AppPaths,pass:&str)->Result<()>{
     }
     Ok(())
 }
-pub(super) fn lock(p:&AppPaths,dirs:&[PathBuf],pass:&str,logout:bool)->Result<Vec<String>>{
+pub(super) fn lock(p:&AppPaths,dirs:&[PathBuf],pass:&str)->Result<Vec<String>>{
     // Do not declare the vault locked while an interrupted import has a
     // decrypted staging mount. Only unmount our specifically tagged views.
     for e in fs::read_dir(&p.vault_dir).map_err(err)? {
@@ -255,7 +255,6 @@ pub(super) fn lock(p:&AppPaths,dirs:&[PathBuf],pass:&str,logout:bool)->Result<Ve
             warnings.push(format!("Plaintext backup retained at {}. Review before deleting it yourself.",saved.display()));
         }
     }
-    if logout && !warnings.is_empty(){return Err(format!("Logout stopped. {}",warnings.join(" ")))}
     Ok(warnings)
 }
 

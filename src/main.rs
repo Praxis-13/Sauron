@@ -14,10 +14,7 @@ fn main() -> ExitCode {
             println!("{}", version_text());
             ExitCode::SUCCESS
         }
-        Ok(CliAction::RunGui {
-            initial_tab,
-            logout_on_start,
-        }) => {
+        Ok(CliAction::RunGui { initial_tab }) => {
             let paths = match AppPaths::from_env() {
                 Ok(p) => p,
                 Err(e) => {
@@ -44,7 +41,7 @@ fn main() -> ExitCode {
                 }
             };
             let mut settings =
-                iced::Settings::with_flags((paths, config, initial_tab, logout_on_start));
+                iced::Settings::with_flags((paths, config, initial_tab));
             settings.window.size = iced::Size::new(960., 600.);
             settings.window.min_size = Some(iced::Size::new(760., 460.));
             settings.window.position = iced::window::Position::Centered;

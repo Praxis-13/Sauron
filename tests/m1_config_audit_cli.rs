@@ -95,7 +95,6 @@ fn config_load_missing_returns_normal_defaults() {
     assert!(!cfg.watch_ssh);
     assert!(!cfg.watch_rdp);
     assert!(cfg.auto_alert_modal);
-    assert!(cfg.encrypt_on_logout);
     assert!(cfg.encrypt_dirs.is_empty());
     assert!(!paths.config_dir.exists());
     assert!(!paths.settings_file.exists());
@@ -172,7 +171,6 @@ encrypt_dirs=/tmp/secret_one;/tmp/secret_two;
     assert!(cfg.watch_ssh);
     assert!(cfg.watch_rdp);
     assert!(cfg.auto_alert_modal);
-    assert!(cfg.encrypt_on_logout);
     assert_eq!(
         cfg.encrypt_dirs,
         vec![
@@ -229,13 +227,13 @@ fn config_presets_and_sync_from_toggles() {
 
     cfg.apply_preset(SecurityPreset::Relaxed);
     assert!(cfg.watch_vnc && !cfg.watch_ssh && !cfg.watch_rdp);
-    assert!(!cfg.auto_alert_modal && !cfg.encrypt_on_logout);
+    assert!(!cfg.auto_alert_modal);
     cfg.sync_preset_from_toggles();
     assert_eq!(cfg.preset, SecurityPreset::Relaxed);
 
     cfg.apply_preset(SecurityPreset::Strict);
     assert!(cfg.watch_vnc && cfg.watch_ssh && cfg.watch_rdp);
-    assert!(cfg.auto_alert_modal && cfg.encrypt_on_logout);
+    assert!(cfg.auto_alert_modal);
     cfg.sync_preset_from_toggles();
     assert_eq!(cfg.preset, SecurityPreset::Strict);
 
@@ -635,18 +633,13 @@ fn audit_cross_process_flock_blocks_until_release() {
 fn cli_parser_and_binary_execution() {
     assert_eq!(
         parse_cli_args(Vec::<String>::new()),
-        Ok(CliAction::RunGui {
-            initial_tab: Tab::Monitor,
-            logout_on_start: false,
-        })
+        Ok(CliAction::RunGui { initial_tab: Tab::Monitor })
     );
     assert_eq!(
-        parse_cli_args(["--settings".to_string(), "--logout".to_string()]),
-        Ok(CliAction::RunGui {
-            initial_tab: Tab::Settings,
-            logout_on_start: true,
-        })
+        parse_cli_args(["--settings".to_string()]),
+        Ok(CliAction::RunGui { initial_tab: Tab::Settings })
     );
+    assert!(parse_cli_args(["--logout".to_string()]).is_err());
 
     let tmp = TestDir::new("cli_bin");
     let bin = env!("CARGO_BIN_EXE_screenguard");
