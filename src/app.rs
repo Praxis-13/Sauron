@@ -18,6 +18,7 @@ use screenguard::{
 };
 use std::{
     collections::{BTreeSet, VecDeque},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -54,6 +55,9 @@ pub enum Msg {
     Path(String),
     Add,
     Remove(usize),
+    ReviewBackup(PathBuf),
+    BackupOpened(Result<(), String>),
+    EncryptionRemoved(PathBuf, Result<String, String>),
     Background,
     WindowFocus(bool),
     NotificationFailed(bool),
@@ -65,6 +69,13 @@ pub enum Msg {
     DownloadUpdate,
     UpdateDownloaded(Result<(), String>),
     InstallGocryptfs,
+    FaceSettings,
+    FaceUnlock,
+    FaceForget,
+    FaceEnroll,
+    ForgetFacePrompt,
+    FaceProfileChanged(Result<(), String>),
+    FaceConfigured(Result<String, String>),
     ChangePassword,
     CurrentPassword(String),
     PasswordChanged(Result<(), String>),
@@ -78,6 +89,9 @@ impl std::fmt::Debug for Msg {
     }
 }
 enum Modal {
+    FaceSettings,
+    ForgetFace,
+    RemoveEncryption(PathBuf),
     ChangePassword,
     Threat(Peer, String),
     Session(String),
@@ -108,6 +122,7 @@ pub struct App {
     update_release: Option<screenguard::updates::Release>,
     helper_ready: bool,
     setup_pending: bool,
+    face_enrolled: bool,
     current_password: Zeroizing<String>,
     busy: bool,
     dir: String,
@@ -211,6 +226,7 @@ impl App {
         self.feed.truncate(500);
     }
     fn open(&mut self, m: Modal) {
+        if matches!(m, Modal::FaceSettings) { self.face_enrolled = vault::face::enrolled(&self.p); }
         self.current_password.zeroize();
         self.pass.zeroize();
         self.again.zeroize();
@@ -356,8 +372,8 @@ impl App {
                         mono(p.display()),
                         space(),
                         btn(
-                            "Remove",
-                            (!locked && !vault::managed(&self.p,p)).then_some(Msg::Remove(i)),
+                            if vault::managed(&self.p, p) { "Remove encryption" } else { "Remove" },
+                            (!self.busy && (!locked || vault::managed(&self.p, p))).then_some(Msg::Remove(i)),
                             rgb(0xc7162b),
                             Color::WHITE
                         )
@@ -405,10 +421,12 @@ impl App {
         .spacing(12);
         for dir in &self.c.encrypt_dirs {
             if let Some(backup) = vault::retained_backup(&self.p, dir) {
-                manager = manager.push(text(format!(
-                    "Plaintext backup: {}. Check your mounted files before removing this backup.",
-                    backup.display()
-                )).size(14).style(k.warning));
+                manager = manager.push(column![
+                    h(format!("Original backup of {}", dir.display()), 16),
+                    text("This unencrypted folder holds the files from first setup. Later edits go into the encrypted directory. Unlock it and check your current files, then use your file manager to copy this backup elsewhere or delete the original backup folder.").size(14),
+                    mono(backup.display()),
+                    btn("Open original backup", Some(Msg::ReviewBackup(dir.clone())), k.selected, k.text)
+                ].spacing(5));
             }
         }
         if !self.dir_error.is_empty() {
@@ -474,6 +492,7 @@ impl App {
                 text(&self.helper_status),
                 btn(if self.installing_helper { "Installing…" } else if self.helper_ready { "Set up directories" } else { "Install gocryptfs and set up directories" },
                     (!self.installing_helper).then_some(Msg::InstallGocryptfs), k.selected, k.text),
+                btn("Face unlock settings", (!self.busy).then_some(Msg::FaceSettings), k.selected, k.text),
                 btn("Change directory password", (self.helper_ready && self.c.encrypt_dirs.iter().any(|d| vault::managed(&self.p, d)) && !self.installing_helper).then_some(Msg::ChangePassword), k.selected, k.text),
                 text("Uses your configured APT repositories. Mounting requires workstation FUSE access.").size(13).style(k.muted)
             ].spacing(8)),
@@ -546,6 +565,36 @@ impl App {
                 body = body.push(h("Remote login session", 24)).push(text(detail))
                     .push(row![space(), btn("Dismiss", Some(Msg::Close), k.text, k.bg)]);
             }
+            Modal::RemoveEncryption(path) => {
+                let input = text_input("Current directory password", &self.pass).secure(true).padding(9);
+                body = body.push(h("Remove encryption?", 24))
+                    .push(mono(path.display()))
+                    .push(text("Close apps using this folder. ScreenGuard will check free space, restore your latest files here as ordinary unencrypted files, verify the copy, then delete this folder’s encrypted storage."))
+                    .push(text("Any original backup from setup stays in its own folder."))
+                    .push(if self.busy { input } else { input.on_input(Msg::Pass).on_submit(Msg::Confirm) })
+                    .push(text(&self.error).style(k.error))
+                    .push(row![btn("Cancel", (!self.busy).then_some(Msg::Close), k.selected, k.text),
+                        btn(if self.busy { "Restoring…" } else { "Restore and remove encryption" }, (!self.busy).then_some(Msg::Confirm), k.text, k.bg)].spacing(8));
+            }
+            Modal::ForgetFace => {
+                body = body.push(h("Forget enrolled face?", 24))
+                    .push(text("This deletes your local face profile and clears the saved face-unlock password from your desktop keyring. Use your directory password to unlock your folders until you enroll and enable face unlock again."))
+                    .push(row![btn("Cancel", (!self.busy).then_some(Msg::FaceSettings), k.selected, k.text),
+                        btn("Forget face", (!self.busy).then_some(Msg::Confirm), rgb(0xc7162b), Color::WHITE)].spacing(8));
+            }
+            Modal::FaceSettings => {
+                let input = text_input("Current directory password", &self.pass).secure(true).padding(9);
+                body = body.push(h("Face unlock", 24))
+                    .push(text(if self.face_enrolled { "A face is enrolled on this computer." } else { "Enroll your face with the infrared camera first." }))
+                    .push(row![btn("Enroll face", (!self.busy && !self.face_enrolled).then_some(Msg::FaceEnroll), k.selected, k.text),
+                        btn("Forget face", (!self.busy && self.face_enrolled).then_some(Msg::ForgetFacePrompt), k.selected, k.text)].spacing(8))
+                    .push(text("Save your directory password in the desktop keyring to unlock folders with your infrared camera. Other apps with access to your unlocked keyring may also read the saved password."))
+                    .push(if self.busy { input } else { input.on_input(Msg::Pass).on_submit(Msg::Confirm) })
+                    .push(text(&self.error).style(k.error))
+                    .push(row![btn("Close", (!self.busy).then_some(Msg::Close), k.selected, k.text),
+                        btn("Forget saved password", (!self.busy).then_some(Msg::FaceForget), k.selected, k.text),
+                        btn("Enable face unlock", (!self.busy && self.face_enrolled).then_some(Msg::Confirm), k.text, k.bg)].spacing(8));
+            }
             Modal::ChangePassword => {
                 let password = |label, value, msg: fn(String) -> Msg| {
                     let input = text_input(label, value).secure(true).padding(9);
@@ -572,6 +621,12 @@ impl App {
                 body = body
                     .push(h(title, 24))
                     .push(text(explanation).size(15).style(k.muted));
+                if mode.decrypting() {
+                    body = body.push(row![
+                        btn("Unlock with face", (!self.busy).then_some(Msg::FaceUnlock), k.selected, k.text),
+                        btn("Set up face unlock", (!self.busy).then_some(Msg::FaceSettings), k.selected, k.text)
+                    ].spacing(8));
+                }
                 if *mode == Mode::Encrypt && (self.c.encrypt_dirs.is_empty() || self.needs_passphrase(*mode)) {
                     for dir in &self.c.encrypt_dirs { body = body.push(mono(dir.display())); }
                     if !self.busy {
@@ -665,7 +720,10 @@ impl Application for App {
     type Message = Msg;
     type Theme = Theme;
     type Flags = (AppPaths, Config, Tab, bool);
-    fn new((p, c, tab, logout): Self::Flags) -> (Self, Command<Msg>) {
+    fn new((p, mut c, tab, logout): Self::Flags) -> (Self, Command<Msg>) {
+        for path in vault::removal_paths(&p).unwrap_or_default() {
+            if !c.encrypt_dirs.contains(&path) { c.encrypt_dirs.push(path); }
+        }
         let count = vault::count(&p);
         let modal = if logout {
             Some(Modal::Pass(Mode::Logout))
@@ -685,6 +743,7 @@ impl Application for App {
             helper_status,
             helper_ready,
             setup_pending: false,
+            face_enrolled: false,
             current_password: Zeroizing::default(),
             installing_helper: false,
             p,
@@ -931,9 +990,40 @@ impl Application for App {
                 Err(e) => self.dir_error = e,
             },
             Msg::Remove(i) => {
-                if self.count == Ok(0) && i < self.c.encrypt_dirs.len() && !vault::managed(&self.p,&self.c.encrypt_dirs[i]) {
-                    self.c.encrypt_dirs.remove(i);
-                    self.save()
+                if let Some(path) = self.c.encrypt_dirs.get(i) {
+                    if vault::managed(&self.p, path) {
+                        self.open(Modal::RemoveEncryption(path.clone()));
+                    } else if self.count == Ok(0) {
+                        self.c.encrypt_dirs.remove(i);
+                        self.save();
+                    }
+                }
+            }
+            Msg::ReviewBackup(dir) => {
+                if let Some(path) = vault::retained_backup(&self.p, &dir) {
+                    return Command::perform(async move {
+                        tokio::task::spawn_blocking(move || {
+                            let status = std::process::Command::new("/usr/bin/xdg-open").arg(&path)
+                                .status().map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+                            if status.success() { Ok(()) } else { Err(format!("Open {} in your file manager.", path.display())) }
+                        }).await.map_err(|e| e.to_string())?
+                    }, Msg::BackupOpened);
+                }
+                self.notice = "The original backup is no longer at the recorded path.".into();
+            }
+            Msg::BackupOpened(result) => {
+                if let Err(error) = result { self.notice = error; }
+            }
+            Msg::EncryptionRemoved(path, result) => {
+                self.busy = false;
+                self.count = vault::count(&self.p);
+                match result {
+                    Ok(message) => {
+                        self.c.encrypt_dirs.retain(|dir| dir != &path);
+                        self.notice = message;
+                        self.next();
+                    }
+                    Err(error) => { self.error = error; }
                 }
             }
             Msg::Sessions(generation, result) => {
@@ -1017,6 +1107,62 @@ impl Application for App {
             Msg::Open(m) => self.open(Modal::Pass(m)),
             Msg::Pass(s) => *self.pass = s,
             Msg::Again(s) => *self.again = s,
+            Msg::FaceSettings => {
+                if !self.busy { self.open(Modal::FaceSettings); }
+            }
+            Msg::FaceUnlock => {
+                if self.busy || self.update_busy || !matches!(self.modal, Some(Modal::Pass(mode)) if mode.decrypting()) {
+                    return Command::none();
+                }
+                self.busy = true;
+                self.pass.zeroize();
+                self.error = "Look at your infrared camera.".into();
+                let paths = self.p.clone();
+                let audit = self.audit.clone();
+                return Command::perform(async move {
+                    tokio::task::spawn_blocking(move || vault::face::unlock(&paths, Some(&audit)))
+                        .await.map_err(|e| e.to_string())?
+                }, Msg::Done);
+            }
+            Msg::FaceEnroll => {
+                if self.busy || !matches!(self.modal, Some(Modal::FaceSettings)) { return Command::none(); }
+                self.busy = true;
+                self.pass.zeroize();
+                self.error = "Look straight at your infrared camera.".into();
+                let paths = self.p.clone();
+                return Command::perform(async move {
+                    tokio::task::spawn_blocking(move || vault::face::enroll(&paths))
+                        .await.map_err(|e| e.to_string())?
+                }, Msg::FaceProfileChanged);
+            }
+            Msg::ForgetFacePrompt => {
+                if !self.busy && matches!(self.modal, Some(Modal::FaceSettings)) {
+                    self.open(Modal::ForgetFace);
+                }
+            }
+            Msg::FaceProfileChanged(result) => {
+                self.busy = false;
+                self.open(Modal::FaceSettings);
+                if let Err(error) = result { self.error = error; }
+            }
+            Msg::FaceForget => {
+                if self.busy || !matches!(self.modal, Some(Modal::FaceSettings)) { return Command::none(); }
+                self.busy = true;
+                self.pass.zeroize();
+                self.error.clear();
+                let paths = self.p.clone();
+                return Command::perform(async move {
+                    tokio::task::spawn_blocking(move || vault::face::forget(&paths))
+                        .await.map_err(|e| e.to_string())?.map(|_| "Saved face-unlock password cleared.".into())
+                }, Msg::FaceConfigured);
+            }
+            Msg::FaceConfigured(result) => {
+                self.busy = false;
+                match result {
+                    Ok(message) => { self.notice = message; self.next(); }
+                    Err(error) => self.error = error,
+                }
+            }
             Msg::ChangePassword => self.open(Modal::ChangePassword),
             Msg::CurrentPassword(value) => *self.current_password = value,
             Msg::PasswordChanged(result) => {
@@ -1028,6 +1174,51 @@ impl Application for App {
             }
             Msg::Confirm => {
                 if self.update_busy { return Command::none(); }
+                if matches!(self.modal, Some(Modal::ForgetFace)) && !self.busy {
+                    self.busy = true;
+                    let paths = self.p.clone();
+                    return Command::perform(async move {
+                        tokio::task::spawn_blocking(move || vault::face::forget_face(&paths))
+                            .await.map_err(|e| e.to_string())?
+                    }, Msg::FaceProfileChanged);
+                }
+                if matches!(self.modal, Some(Modal::FaceSettings)) {
+                    if !self.face_enrolled {
+                        self.error = "Choose Enroll face first.".into();
+                        return Command::none();
+                    }
+                    if self.busy { return Command::none(); }
+                    if self.pass.is_empty() {
+                        self.error = "Enter your current directory password.".into();
+                        return Command::none();
+                    }
+                    let paths = self.p.clone();
+                    let pass = std::mem::take(&mut self.pass);
+                    self.busy = true;
+                    self.error = "Look at your infrared camera.".into();
+                    return Command::perform(async move {
+                        tokio::task::spawn_blocking(move || vault::face::enable(&paths, &pass))
+                            .await.map_err(|e| e.to_string())?.map(|_| "Face unlock enabled.".into())
+                    }, Msg::FaceConfigured);
+                }
+                if let Some(Modal::RemoveEncryption(path)) = &self.modal {
+                    if self.busy { return Command::none(); }
+                    if self.pass.is_empty() {
+                        self.error = "Enter your current directory password.".into();
+                        return Command::none();
+                    }
+                    let path = path.clone();
+                    let paths = self.p.clone();
+                    let pass = std::mem::take(&mut self.pass);
+                    self.busy = true;
+                    self.error.clear();
+                    return Command::perform(async move {
+                        let selected = path.clone();
+                        let result = tokio::task::spawn_blocking(move || vault::remove_encryption(&paths, &selected, &pass))
+                            .await.map_err(|e| e.to_string()).and_then(|r| r);
+                        (path, result)
+                    }, |(path, result)| Msg::EncryptionRemoved(path, result));
+                }
                 if matches!(self.modal, Some(Modal::ChangePassword)) && !self.busy {
                     if self.current_password.is_empty() || self.pass.is_empty() || self.pass != self.again {
                         self.error = "Enter the current password and confirm the new password.".into();
@@ -1083,6 +1274,7 @@ impl Application for App {
                 self.count = vault::count(&self.p);
                 match result {
                     Ok(outcome) => {
+                        if outcome.encrypted && !outcome.warnings.is_empty() { self.tab = Tab::Vault; }
                         self.notice = if outcome.warnings.is_empty() {
                             "Directory operation completed.".into()
                         } else {

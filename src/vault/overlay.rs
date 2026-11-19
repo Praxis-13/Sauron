@@ -5,15 +5,16 @@ use super::*;
 fn id(path: &Path) -> String {
     format!("sg-{:x}", Sha256::digest(path.as_os_str().as_bytes()))
 }
-fn store(p: &AppPaths, path: &Path) -> PathBuf { p.vault_dir.join(id(path)) }
+pub(super) fn store(p: &AppPaths, path: &Path) -> PathBuf { p.vault_dir.join(id(path)) }
 pub fn managed(p: &AppPaths, path: &Path) -> bool { store(p,path).exists() }
 fn backup(path: &Path) -> PathBuf {
     path.parent().unwrap().join(format!(".screenguard-original-{}", id(path)))
 }
 pub fn retained_backup(p: &AppPaths, path: &Path) -> Option<PathBuf> {
-    if !managed(p, path) { return None; }
+    let root = store(p, path);
+    let source_id = fs::read_to_string(root.join("source-id")).ok()?;
     let saved = backup(path).join("original");
-    saved.exists().then_some(saved)
+    (identity(&saved).ok()? == source_id).then_some(saved)
 }
 fn mkdir(path: &Path) -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(path).map_err(err)
@@ -27,7 +28,7 @@ fn identity(path: &Path) -> Result<String> {
     if !m.is_dir() {return Err(format!("Expected directory: {}", path.display()))}
     Ok(format!("{}:{}",m.dev(),m.ino()))
 }
-fn registered(p: &AppPaths) -> Result<Vec<PathBuf>> {
+pub(super) fn registered(p: &AppPaths) -> Result<Vec<PathBuf>> {
     let mut out=Vec::new();
     for entry in fs::read_dir(&p.vault_dir).map_err(err)? {
         let e=entry.map_err(err)?;
@@ -96,6 +97,7 @@ fn exchange(a:&Path,b:&Path)->Result<()> {
 }
 fn enroll(p:&AppPaths,path:&Path,pass:&str)->Result<()> {
     removable_tree(path)?;
+    space::check_copy(std::iter::once(path), &p.vault_dir)?;
     gocryptfs_path(p)?;
     OpenOptions::new().read(true).write(true).open("/dev/fuse")
         .map_err(|e| format!("FUSE access is required: {e}"))?;
@@ -112,12 +114,13 @@ fn enroll(p:&AppPaths,path:&Path,pass:&str)->Result<()> {
     mkdir(&view)?;
     crypt(p,&cipher,None,&tag,pass)?;
     crypt(p,&cipher,Some(&view),&tag,pass)?;
-    let copied = sync_contents(path,&view,false).and_then(|_| {
-        let f=File::open(&view).map_err(err)?;
-        if unsafe { libc::syncfs(f.as_raw_fd()) } == 0 { Ok(()) } else { Err(err(io::Error::last_os_error())) }
-    });
+    let copied = sync_contents(path,&view,false).and_then(|_| flush_filesystem(&view));
     unmount(&view,&tag)?;
-    copied?;
+    if let Err(error) = copied {
+        removable_tree(&stage)?;
+        remove_staged_tree(&stage).map_err(err)?;
+        return Err(error);
+    }
     crypt(p,&cipher,Some(&view),&tag,pass)?;
     let verified=sync_contents(path,&view,true);
     unmount(&view,&tag)?;
@@ -153,6 +156,9 @@ fn enroll(p:&AppPaths,path:&Path,pass:&str)->Result<()> {
 fn finish_import(p:&AppPaths,path:&Path,pass:&str)->Result<()> {
     let root=store(p,path);
     let tag=id(path);
+    if root.join("restore-record").try_exists().map_err(err)? {
+        return Err(format!("Finish removing encryption from {} in Encrypted Directories.", path.display()));
+    }
     let expected=fs::read_to_string(root.join("mount-id")).map_err(err)?;
     if mounted(path,&tag)? || identity(path)?==expected{return Ok(())}
     let backup_dir=backup(path);
@@ -213,7 +219,12 @@ pub(super) fn lock(p:&AppPaths,dirs:&[PathBuf],pass:&str,logout:bool)->Result<Ve
         }
     }
     let mut all=registered(p)?;
-    if dirs.iter().any(|dir| !all.contains(dir)) {
+    let new_dirs: Vec<_> = dirs.iter().filter(|dir| !all.contains(dir)).collect();
+    if !new_dirs.is_empty() {
+        for path in &new_dirs {
+            removable_tree(path)?;
+        }
+        space::check_copy(new_dirs.iter().map(|p| p.as_path()), &p.vault_dir)?;
         // A single unlock prompt covers every folder. Authenticate the existing
         // volumes before accepting a passphrase for an additional one.
         for path in &all {
@@ -248,6 +259,118 @@ pub(super) fn lock(p:&AppPaths,dirs:&[PathBuf],pass:&str,logout:bool)->Result<Ve
     Ok(warnings)
 }
 
+// Include interrupted removals in the manager even if settings were saved just
+// before a crash. The registry remains authoritative until retirement.
+pub fn removal_paths(p: &AppPaths) -> Result<Vec<PathBuf>> {
+    if !p.vault_dir.try_exists().map_err(err)? { return Ok(Vec::new()); }
+    Ok(registered(p)?.into_iter()
+        .filter(|path| store(p, path).join("restore-record").is_file()).collect())
+}
+
+fn flush_filesystem(path: &Path) -> Result<()> {
+    let file = File::open(path).map_err(err)?;
+    if unsafe { libc::syncfs(file.as_raw_fd()) } != 0 {
+        return Err(err(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+pub fn remove_encryption(p: &AppPaths, selected: &Path, pass: &str) -> Result<String> {
+    if pass.is_empty() || pass.len() > 1023 || pass.bytes().any(|b| matches!(b, 0 | 10 | 13)) {
+        return Err("Enter your current directory password.".into());
+    }
+    let _lock = operation_lock(p)?;
+    let path = validate(p, selected, true)?;
+    let root = store(p, &path);
+    if fs::read(root.join("path")).map_err(err)? != path.as_os_str().as_bytes() {
+        return Err("Vault registration does not match the selected folder.".into());
+    }
+    let tag = id(&path);
+    let parent = path.parent().unwrap();
+    let view = root.join("view");
+    let record = root.join("restore-record");
+    let mount_id = fs::read_to_string(root.join("mount-id")).map_err(err)?;
+    let resuming = record.try_exists().map_err(err)?;
+    if !resuming { finish_import(p, &path, pass)?; }
+
+    // Require a real password check even if the normal view was already open.
+    unmount(&path, &tag)?;
+    unmount(&view, &tag)?;
+    crypt(p, &root.join("cipher"), Some(&view), &tag, pass)?;
+    let stage = parent.join(format!(".screenguard-restore-{tag}"));
+    let files = stage.join("files");
+    let prepared = (|| {
+        let current = identity(&path)?;
+        if resuming {
+            let restored = fs::read_to_string(&record).map_err(err)?;
+            if current == restored { return Ok(restored); }
+            if current != mount_id || identity(&files)? != restored {
+                return Err("Restore directory identity changed. The encrypted data has been kept.".into());
+            }
+            sync_contents(&view, &files, true)?;
+            return Ok(restored);
+        }
+        if current != mount_id || fs::read_dir(&path).map_err(err)?.next().is_some() {
+            return Err(format!("The original mount point must be empty and unchanged: {}", path.display()));
+        }
+        space::check_copy(std::iter::once(view.as_path()), parent)?;
+        mkdir(&stage).map_err(|e| format!("Cannot create private restore folder {}: {e}. If it is left over from an interrupted copy, move it somewhere private and retry", stage.display()))?;
+        let copy = (|| {
+            mkdir(&files)?;
+            sync_contents(&view, &files, false)?;
+            sync_contents(&view, &files, true)?;
+            flush_filesystem(&files)?;
+            let restored = identity(&files)?;
+            let temporary = root.join(format!(".restore-record-{}", unique()));
+            put(&temporary, restored.as_bytes())?;
+            move_new(&temporary, &record)?;
+            sync_dir(&root)?;
+            Ok(restored)
+        })();
+        if copy.is_err() && !record.try_exists().map_err(err)? {
+            removable_tree(&stage)?;
+            remove_staged_tree(&stage).map_err(err)?;
+        }
+        copy
+    })();
+    unmount(&view, &tag)?;
+    let restored = prepared?;
+    if identity(&path)? != restored {
+        if identity(&path)? != mount_id || identity(&files)? != restored ||
+            fs::read_dir(&path).map_err(err)?.next().is_some() {
+            return Err("The mount point changed during restoration. Both copies have been kept.".into());
+        }
+        exchange(&path, &files)?;
+    }
+    sync_dir(parent)?;
+    if stage.try_exists().map_err(err)? {
+        sync_dir(&stage)?;
+        if files.try_exists().map_err(err)? {
+            if identity(&files)? != mount_id { return Err("Unexpected restore placeholder.".into()); }
+            fs::remove_dir(&files).map_err(err)?;
+        }
+        fs::remove_dir(&stage).map_err(err)?;
+        sync_dir(parent)?;
+    }
+    // Settings must reach disk before detaching the registry. A restart between
+    // these operations exposes the pending record through removal_paths().
+    let mut config = crate::config::Config::load(p).map_err(err)?;
+    config.encrypt_dirs.retain(|dir| dir != &path);
+    config.save_atomic(p).map_err(err)?;
+    let backup = retained_backup(p, &path);
+    removable_tree(&root)?;
+    let retired = p.vault_dir.join(format!(".removed-{tag}-{}", unique()));
+    move_new(&root, &retired)?;
+    let mut message = format!("Encryption removed. Your current files are in {}.", path.display());
+    if let Err(error) = sync_dir(&p.vault_dir).and_then(|_| remove_staged_tree(&retired).map_err(err)) {
+        message.push_str(&format!(" Encrypted storage cleanup at {} needs attention: {error}.", retired.display()));
+    }
+    if let Some(backup) = backup {
+        message.push_str(&format!(" The separate, unencrypted setup backup is still at {}.", backup.display()));
+    }
+    Ok(message)
+}
+
 // Once the staged set is published, finish it before any further vault operation.
 pub(super) fn finish_password_change(p: &AppPaths) -> Result<()> {
     let pending = p.vault_dir.join(".password-change");
@@ -269,6 +392,23 @@ pub(super) fn finish_password_change(p: &AppPaths) -> Result<()> {
     sync_dir(&p.vault_dir)
 }
 
+pub(super) fn rewrap_copy(p: &AppPaths, path: &Path, program: &Path, work: &Path,
+    old: &str, new: &str) -> Result<PathBuf> {
+    let config = work.join("gocryptfs.conf");
+    fs::copy(store(p, path).join("cipher/gocryptfs.conf"), &config).map_err(err)?;
+    let mut child = Command::new(program).args(["-q", "-passwd"]).arg(work)
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(err)?;
+    let write = {
+        let mut pipe = child.stdin.take().unwrap();
+        writeln!(pipe, "{old}").and_then(|_| writeln!(pipe, "{new}"))
+    };
+    if !child.wait().map_err(err)?.success() {
+        return Err(format!("Could not verify the password for {}. Check the current password.", path.display()));
+    }
+    write.map_err(err)?;
+    Ok(config)
+}
+
 pub fn change_password(p: &AppPaths, old: &str, new: &str) -> Result<()> {
     for password in [old, new] {
         if password.is_empty() || password.len() > 1023 || password.bytes().any(|b| matches!(b, 0 | 10 | 13)) {
@@ -286,18 +426,7 @@ pub fn change_password(p: &AppPaths, old: &str, new: &str) -> Result<()> {
     mkdir(&prepared)?;
     for path in paths {
         let work = Temp::new(&stage.0)?;
-        let config = work.0.join("gocryptfs.conf");
-        fs::copy(store(p, &path).join("cipher/gocryptfs.conf"), &config).map_err(err)?;
-        let mut child = Command::new(&program).args(["-q", "-passwd"]).arg(&work.0)
-            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(err)?;
-        let write = {
-            let mut pipe = child.stdin.take().unwrap();
-            writeln!(pipe, "{old}").and_then(|_| writeln!(pipe, "{new}"))
-        };
-        if !child.wait().map_err(err)?.success() {
-            return Err(format!("Could not change the password for {}. Check the current password.", path.display()));
-        }
-        write.map_err(err)?;
+        let config = rewrap_copy(p, &path, &program, &work.0, old, new)?;
         File::open(&config).and_then(|f| f.sync_all()).map_err(err)?;
         fs::rename(config, prepared.join(id(&path))).map_err(err)?;
     }

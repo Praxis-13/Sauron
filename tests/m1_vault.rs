@@ -240,6 +240,30 @@ fn failed_import_keeps_source_and_does_not_create_archives() {
 }
 
 #[test]
+fn insufficient_space_stops_the_entire_import_before_registration() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = TestDir::new("low-space");
+    let p = AppPaths::from_home(tmp.path.clone());
+    let first = p.home_dir.join("Small");
+    let second = p.home_dir.join("Large");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let source = second.join("sparse");
+    let name = CString::new(p.home_dir.as_os_str().as_bytes()).unwrap();
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    assert_eq!(unsafe { libc::statvfs(name.as_ptr(), stat.as_mut_ptr()) }, 0);
+    let stat = unsafe { stat.assume_init() };
+    let size = stat.f_bavail * stat.f_frsize + (1 << 20);
+    fs::File::create(&source).unwrap().set_len(size).unwrap();
+    let error = vault::execute(&p, Mode::Encrypt, &[first.clone(), second.clone()], true,
+        Zeroizing::new("test".into()), None).unwrap_err();
+    assert!(error.contains("Insufficient storage"), "{error}");
+    assert!(!vault::managed(&p, &first) && !vault::managed(&p, &second));
+    assert_eq!(fs::metadata(source).unwrap().len(), size);
+}
+
+#[test]
 fn recover_old_archive_then_offer_import() {
     use sha2::{Digest,Sha256};
     let tmp=TestDir::new("legacy");
@@ -314,5 +338,94 @@ fn roundtrip(install: bool) {
     assert_eq!(fs::read(dir.join("note")).unwrap(), b"second");
     assert_eq!(fs::read(second.join("note")).unwrap(), b"another directory");
     run(Mode::Encrypt,"").unwrap();
+    let config = screenguard::config::Config {
+        encrypt_dirs: vec![dir.clone(), second.clone()],
+        ..Default::default()
+    };
+    config.save_atomic(&p).unwrap();
+    let backup = vault::retained_backup(&p, &dir).unwrap();
+    assert!(vault::remove_encryption(&p, &dir, "wrong").is_err());
+    fs::write(dir.join("written-while-locked"), b"keep").unwrap();
+    assert!(vault::remove_encryption(&p, &dir, "updated").is_err());
+    assert_eq!(fs::read(dir.join("written-while-locked")).unwrap(), b"keep");
+    fs::remove_file(dir.join("written-while-locked")).unwrap();
+    run(Mode::Decrypt,"updated").unwrap();
+    let held = fs::File::open(dir.join("note")).unwrap();
+    assert!(vault::remove_encryption(&p, &dir, "updated").is_err());
+    drop(held);
+    // Simulate a settings failure after the verified plaintext is in place.
+    fs::rename(&p.settings_file, p.config_dir.join("saved")).unwrap();
+    fs::create_dir(&p.settings_file).unwrap();
+    assert!(vault::remove_encryption(&p, &dir, "updated").is_err());
+    assert!(vault::managed(&p, &dir));
+    assert_eq!(fs::read(dir.join("note")).unwrap(), b"second");
+    assert_eq!(vault::removal_paths(&p).unwrap(), vec![dir.clone()]);
+    fs::remove_dir(&p.settings_file).unwrap();
+    fs::rename(p.config_dir.join("saved"), &p.settings_file).unwrap();
+    vault::remove_encryption(&p, &dir, "updated").unwrap();
+    assert_eq!(fs::read(dir.join("note")).unwrap(), b"second");
+    assert_eq!(fs::read(backup.join("note")).unwrap(), b"first");
+    assert!(!vault::managed(&p, &dir));
+    assert!(vault::managed(&p, &second));
+    assert_eq!(screenguard::config::Config::load(&p).unwrap().encrypt_dirs, vec![second.clone()]);
+    vault::remove_encryption(&p, &second, "updated").unwrap();
+    assert_eq!(vault::count(&p), Ok(0));
+    assert_eq!(fs::read(second.join("note")).unwrap(), b"another directory");
     drop(std::mem::ManuallyDrop::into_inner(tmp));
+}
+
+#[test]
+#[ignore = "requires gocryptfs, FUSE and a disposable Secret Service session"]
+fn face_unlock_keyring_roundtrip() {
+    // Refuse to create credentials in the developer's normal desktop session.
+    let test_home = std::env::var_os("SCREENGUARD_TEST_KEYRING_HOME").expect("use disposable session");
+    assert_eq!(std::env::var_os("HOME").as_ref(), Some(&test_home));
+    let p = AppPaths::from_home(test_home.into());
+    let face = p.home_dir.join(".local/share/screenguard-face");
+    let python = face.join("venv/bin/python");
+    fs::create_dir_all(python.parent().unwrap()).unwrap();
+    // Simulate only the camera. The keyring and gocryptfs are real.
+    let camera = r#"#!/bin/sh
+if [ "$4" = enroll ]; then printf 'test profile' > "$HOME/.local/share/screenguard-face/face.npy"; fi
+"#;
+    fs::write(&python, camera).unwrap();
+    fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
+    vault::face::enroll(&p).unwrap();
+    assert!(vault::face::enrolled(&p));
+    assert!(vault::face::enroll(&p).is_err());
+
+    vault::install_gocryptfs(&p).unwrap();
+    let dir = p.home_dir.join("face-roundtrip");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("document"), b"latest").unwrap();
+    let dirs = vec![dir.clone()];
+    let lock = |pw: &str| vault::execute(&p, Mode::Encrypt, &dirs, false, Zeroizing::new(pw.into()), None).unwrap();
+    lock("test password");
+
+    assert!(vault::face::enable(&p, "incorrect").is_err());
+    vault::face::enable(&p, "test password").unwrap();
+    fs::write(&python, "#!/bin/sh\nexit 1\n").unwrap();
+    assert!(vault::face::unlock(&p, None).is_err());
+    assert_eq!(vault::count(&p), Ok(1));
+    fs::write(&python, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(face.join("face.npy"), b"different profile").unwrap();
+    assert!(vault::face::unlock(&p, None).is_err());
+    fs::write(face.join("face.npy"), b"test profile").unwrap();
+    assert!(vault::face::unlock(&p, None).unwrap().decrypted);
+    assert_eq!(fs::read(dir.join("document")).unwrap(), b"latest");
+    lock("");
+    vault::face::forget(&p).unwrap();
+    assert!(vault::face::unlock(&p, None).is_err());
+    vault::face::enable(&p, "test password").unwrap();
+    vault::face::forget_face(&p).unwrap();
+    assert!(!vault::face::enrolled(&p));
+    assert!(vault::face::unlock(&p, None).is_err());
+    fs::write(&python, camera).unwrap();
+    vault::face::enroll(&p).unwrap();
+    // Even an identical new test profile needs fresh keyring authorization.
+    assert!(vault::face::unlock(&p, None).is_err());
+    vault::face::enable(&p, "test password").unwrap();
+    assert!(vault::face::unlock(&p, None).unwrap().decrypted);
+    lock("");
+    assert_eq!(vault::count(&p), Ok(1));
 }

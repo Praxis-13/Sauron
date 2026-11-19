@@ -29,3 +29,21 @@ On a FUSE-enabled workstation, run the disposable round-trip regression:
     cargo test --offline --test m1_vault real_mount_same_path_roundtrip -- --ignored --nocapture
 
 The test exercises import, wrong-password rejection, unlocking at the original path, a write through the mount, busy-unmount refusal and reopening after lock. It prints its temporary directory for recovery if interrupted.
+
+## Review the original backup and remove encryption
+
+After setup, open **Encrypted Directories → Open original backup** to inspect the original files in your file manager. This hidden sibling folder is an unencrypted snapshot from setup. After checking the current files in the unlocked directory, copy the snapshot to your backup destination or delete the snapshot in your file manager. A copy moved to the trash stays readable until you empty it.
+
+Choose **Remove encryption** next to an enrolled directory and enter its current password. Close applications using that directory first. ScreenGuard restores the current encrypted contents at the original path, checks the restored files, removes the selection from settings and deletes that directory’s cipher storage. Each directory can be removed independently. Any retained first-import backup stays at the path displayed by ScreenGuard.
+
+ScreenGuard estimates the space and file entries for all new selections on the cipher filesystem before starting an import. Removal checks the filesystem containing the original folder because the verified plaintext copy must fit alongside the encrypted data. Available space can change during a copy, and account quotas can be lower than the filesystem estimate.
+
+If a removal is interrupted, select **Remove encryption** again. If it reports an existing private restore folder from an interrupted copy, move that folder to a private location and retry. It can contain plaintext. Once the copy is verified and recorded, ScreenGuard can resume the exchange and cleanup.
+
+## Face unlock
+
+Open **Settings → Encrypted directories → Face unlock settings**. Choose **Enroll face** and look at the infrared camera. You can enroll before creating any encrypted directories. Once your directories are set up, enter your current directory password and select **Enable face unlock**. You can also reach setup from the unlock dialog. ScreenGuard uses the face script bundled in the executable and the existing OpenCV environment and models under `~/.local/share/screenguard-face`. If a face is already enrolled, you can go straight to enabling face unlock.
+
+At startup or under **Encrypted Directories → Unlock directories**, choose **Unlock with face**. A successful camera check lets ScreenGuard retrieve your saved password from the desktop Secret Service keyring. The system Python needs the `secretstorage` module (Debian/Ubuntu package `python3-secretstorage`). A locked keyring may ask for its own password. Other applications with access to your unlocked keyring may also read the saved credential. This option is for convenience within your signed-in account.
+
+Use your ordinary directory password whenever the camera or keyring is unavailable. Run face setup again after changing the face profile, directory password, or protected directory set. To replace your face profile, choose **Forget face** and confirm. ScreenGuard deletes the local profile and clears its saved keyring password. You can then enroll again. **Forget saved password** removes the ScreenGuard credential from the default keyring and keeps your independently enrolled camera profile.

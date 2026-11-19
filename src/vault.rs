@@ -20,8 +20,10 @@ use zeroize::Zeroizing;
 
 mod installer;
 pub use installer::{executable as gocryptfs_path, install_gocryptfs};
+pub mod face;
+mod space;
 mod overlay;
-pub use overlay::{change_password, managed, retained_backup};
+pub use overlay::{change_password, managed, remove_encryption, retained_backup, removal_paths};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -56,8 +58,9 @@ fn validate(p: &AppPaths, path: &Path, exists: bool) -> Result<PathBuf> {
     }
     let mut base = p.home_dir.clone();
     for part in rel.components() {
-        if part.as_os_str().as_bytes().starts_with(b".screenguard-original-") {
-            return Err("ScreenGuard plaintext backup directories are reserved.".into());
+        if [b".screenguard-original-".as_slice(), b".screenguard-restore-"].iter()
+            .any(|prefix| part.as_os_str().as_bytes().starts_with(prefix)) {
+            return Err("ScreenGuard backup and restore directories are reserved.".into());
         }
         base.push(part);
         match fs::symlink_metadata(&base) {
@@ -386,6 +389,7 @@ fn move_new(from: &Path, to: &Path) -> Result<()> {
 }
 
 fn removable_tree(root: &Path) -> Result<()> {
+    let mount_root = root.canonicalize().map_err(err)?;
     let mounts = fs::read_to_string("/proc/self/mountinfo").map_err(err)?;
     for mount in mounts
         .lines()
@@ -396,7 +400,7 @@ fn removable_tree(root: &Path) -> Result<()> {
             .replace("\\011", "\t")
             .replace("\\012", "\n")
             .replace("\\134", "\\");
-        if Path::new(&mount).starts_with(root) {
+        if Path::new(&mount).starts_with(&mount_root) {
             return Err("A selected directory contains a mount point.".into());
         }
     }
