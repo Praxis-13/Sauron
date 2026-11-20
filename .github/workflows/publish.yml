@@ -76,9 +76,16 @@ jobs:
         run: BEAUCOLD_UPDATE_KEY="$UPDATE_PUBLIC_KEY_HEX" cargo build --release --locked
       - name: Package
         run: |
-          mkdir -p dist
-          tar -czf dist/screenguard-linux-x86_64.tar.gz -C target/release screenguard
+          set -euo pipefail
+          mkdir -p dist legacy
+          tar -czf dist/beaucold-linux-x86_64.tar.gz -C target/release beaucold
+          # Copies installed before the rename update from the old file name and
+          # expect a program called `screenguard` inside: same program, old name.
+          cp target/release/beaucold legacy/screenguard
+          tar -czf dist/screenguard-linux-x86_64.tar.gz -C legacy screenguard
           cd dist
+          sha256sum beaucold-linux-x86_64.tar.gz > beaucold-linux-x86_64.tar.gz.sha256
+          # Older updaters accept exactly one line here, for the old file name.
           sha256sum screenguard-linux-x86_64.tar.gz > SHA256SUMS
       - name: Sign release
         env:
@@ -86,11 +93,18 @@ jobs:
         run: |
           set -euo pipefail
           version=$(cargo metadata --locked --offline --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "beaucold").version')
-          hash=$(sha256sum dist/screenguard-linux-x86_64.tar.gz | cut -d' ' -f1)
-          printf 'beaucold-release 1\nbuild %s\ncommit %s\nversion %s\nsha256 %s screenguard-linux-x86_64.tar.gz\n' \
-            "$GITHUB_RUN_NUMBER" "$GITHUB_SHA" "$version" "$hash" > dist/RELEASE
+          # RELEASE.v2 describes the beaucold download (current updaters);
+          # RELEASE keeps format 1 for the screenguard download (older updaters).
+          record() {
+            local format="$1" archive="$2" out="$3" hash
+            hash=$(sha256sum "dist/$archive" | cut -d' ' -f1)
+            printf 'beaucold-release %s\nbuild %s\ncommit %s\nversion %s\nsha256 %s %s\n' \
+              "$format" "$GITHUB_RUN_NUMBER" "$GITHUB_SHA" "$version" "$hash" "$archive" > "dist/$out"
+          }
+          record 2 beaucold-linux-x86_64.tar.gz RELEASE.v2
+          record 1 screenguard-linux-x86_64.tar.gz RELEASE
           key="$RUNNER_TEMP/update-signing.pem"
-          trap 'rm -f "$key" "$RUNNER_TEMP/RELEASE.sig.bin"' EXIT
+          trap 'rm -f "$key" "$RUNNER_TEMP/sig.bin"' EXIT
           (umask 077; printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key")
           # The secret must belong to the public key baked into this build.
           derived=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
@@ -98,9 +112,11 @@ jobs:
             echo "::error::BEAUCOLD_UPDATE_SIGNING_KEY does not match BEAUCOLD_UPDATE_PUBLIC_KEY."
             exit 1
           fi
-          openssl pkeyutl -sign -inkey "$key" -rawin -in dist/RELEASE -out "$RUNNER_TEMP/RELEASE.sig.bin"
-          od -An -v -tx1 "$RUNNER_TEMP/RELEASE.sig.bin" | tr -d ' \n' > dist/RELEASE.sig
-          test "$(wc -c < dist/RELEASE.sig)" -eq 128
+          for name in RELEASE.v2 RELEASE; do
+            openssl pkeyutl -sign -inkey "$key" -rawin -in "dist/$name" -out "$RUNNER_TEMP/sig.bin"
+            od -An -v -tx1 "$RUNNER_TEMP/sig.bin" | tr -d ' \n' > "dist/$name.sig"
+            test "$(wc -c < "dist/$name.sig")" -eq 128
+          done
       - name: Upload release
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -114,6 +130,32 @@ jobs:
           version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "beaucold"))')
           printf '%s %s %s\n' "${{ github.run_number }}" "$GITHUB_SHA" "$version" > latest.txt
           aws s3 cp latest.txt "s3://${R2_BUCKET}/latest.txt" --cache-control "no-store" --content-type "text/plain" --endpoint-url "$R2_ENDPOINT"
+      - name: Mirror face models
+        # Face unlock downloads these from R2 first and OpenCV's model zoo second.
+        # Each is uploaded once, to a path named by its SHA-256, after its
+        # checksum is verified here; later runs find it and skip it.
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: 'true'
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          grep -v '^#' assets/face-models.tsv | while IFS=$'\t' read -r file sha size origin; do
+            [ -n "$file" ] || continue
+            key="models/$sha/$file"
+            if aws s3api head-object --bucket "$R2_BUCKET" --key "$key" --endpoint-url "$R2_ENDPOINT" >/dev/null 2>&1; then
+              echo "Already mirrored: $key"
+              continue
+            fi
+            curl -fsSL --proto =https --proto-redir =https -o "$RUNNER_TEMP/$file" "$origin"
+            test "$(stat -c %s "$RUNNER_TEMP/$file")" = "$size"
+            echo "$sha  $RUNNER_TEMP/$file" | sha256sum -c -
+            aws s3 cp "$RUNNER_TEMP/$file" "s3://$R2_BUCKET/$key" --content-type application/octet-stream --cache-control "public, max-age=31536000, immutable" --endpoint-url "$R2_ENDPOINT"
+            echo "Mirrored: $key"
+          done
 
 
   github-release:
@@ -138,19 +180,34 @@ jobs:
           title="BeauCold $version (build $GITHUB_RUN_NUMBER)"
           downloads="$R2_PUBLIC_URL/builds/$GITHUB_SHA"
           previous=$(git tag --merged "$GITHUB_SHA" --list 'build-[0-9]*' --sort=-version:refname | awk -F- -v build="$GITHUB_RUN_NUMBER" '$2 ~ /^[0-9]+$/ && $2+0 < build+0 {print; exit}')
-          range="$GITHUB_SHA"
-          if [[ -n "$previous" ]]; then range="$previous..$GITHUB_SHA"; fi
+          # Commits since the previous release; without an earlier release tag,
+          # the most recent ones instead of the whole history.
+          if [[ -n "$previous" ]]; then
+            range=("$previous..$GITHUB_SHA"); since="since $previous"
+          else
+            range=(--max-count=20 "$GITHUB_SHA"); since="(latest commits)"
+          fi
           notes="$RUNNER_TEMP/release-notes.md"
           {
-            echo '## Changes'
+            echo "## Changes $since"
             echo
             if [[ -n "$previous" && $(git rev-parse "$previous^{commit}") == "$GITHUB_SHA" ]]; then
               echo 'Rebuilt the same source as the previous release.'
+              echo
             else
-              git log --no-merges --format='- %s (%h)' "$range"
+              # Each commit's full message: subject as a heading, then its body
+              # without trailers such as Co-Authored-By.
+              git log --no-merges --format='%H' "${range[@]}" | while read -r sha; do
+                echo "### $(git log -1 --format='%s' "$sha")"
+                echo "[\`${sha:0:7}\`](https://github.com/$GITHUB_REPOSITORY/commit/$sha)"
+                echo
+                body=$(git log -1 --format='%b' "$sha" | grep -viE '^(co-authored-by|signed-off-by):' || true)
+                if [[ -n "${body//[[:space:]]/}" ]]; then
+                  printf '%s\n\n' "$body"
+                fi
+              done
             fi
-            echo
-            echo "[Download BeauCold for Linux x86_64]($downloads/screenguard-linux-x86_64.tar.gz) · [SHA-256 checksum]($downloads/SHA256SUMS) · [Signed release record]($downloads/RELEASE) · [Signature]($downloads/RELEASE.sig)"
+            echo "[Download BeauCold for Linux x86_64]($downloads/beaucold-linux-x86_64.tar.gz) · [SHA-256 checksum]($downloads/beaucold-linux-x86_64.tar.gz.sha256) · [Signed release record]($downloads/RELEASE.v2) · [Signature]($downloads/RELEASE.v2.sig)"
           } > "$notes"
           # Versions like 0.2.0-alpha are published as pre-releases.
           prerelease=false

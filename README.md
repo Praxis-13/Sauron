@@ -95,7 +95,7 @@ BeauCold has no "trusted" list on purpose. Every new sign of being watched gets 
 
 ## 📦 Install
 
-> **Heads-up:** the executable is still called **`screenguard`**, so copies that are already installed keep updating themselves. Everything else is BeauCold. If you used BeauCold back when it was ScreenGuard, your settings, encrypted storage and face profile move to their new folders automatically the next time it starts with your folders locked.
+> **Coming from ScreenGuard?** Copies installed before the rename keep updating themselves; each release still publishes the old `screenguard-linux-x86_64.tar.gz` for them. Your settings, encrypted storage and face profile move to their new folders automatically the next time BeauCold starts with your folders locked. Running `install-user.py` again moves the app itself to `~/.local/share/beaucold-app/`.
 
 ### Requirements
 
@@ -107,18 +107,18 @@ BeauCold has no "trusted" list on purpose. Every new sign of being watched gets 
 - For face unlock: an infrared camera and a desktop keyring (Secret Service). Nothing else to install; the recognition models (about 38 MB) are downloaded once and checked against checksums built into BeauCold
 
 ### Option 1: download a release
-Grab the latest `screenguard-linux-x86_64.tar.gz` and its `SHA256SUMS` from the [Releases page](https://github.com/SolarianDuck/NoTrustDefender/releases), then:
+Grab the latest `beaucold-linux-x86_64.tar.gz` and its `beaucold-linux-x86_64.tar.gz.sha256` from the [Releases page](https://github.com/SolarianDuck/NoTrustDefender/releases), then:
 
 ```bash
-sha256sum -c SHA256SUMS
+sha256sum -c beaucold-linux-x86_64.tar.gz.sha256
 ```
 
 ```bash
-tar -xzf screenguard-linux-x86_64.tar.gz
+tar -xzf beaucold-linux-x86_64.tar.gz
 ```
 
 ```bash
-./screenguard
+./beaucold
 ```
 
 ### Option 2: build from source
@@ -136,14 +136,14 @@ cargo build --release
 python3 install-user.py
 ```
 
-`install-user.py` copies the build to `~/.local/share/screenguard-app/bin/` and adds an autostart entry so BeauCold starts (minimized) every time you sign in. Still no admin rights needed.
+`install-user.py` copies the build to `~/.local/share/beaucold-app/bin/` and adds an autostart entry so BeauCold starts (minimized) every time you sign in. Still no admin rights needed.
 
 ---
 
 ## 🚀 Usage
 
 ```
-screenguard [OPTIONS]
+beaucold [OPTIONS]
 
   --gui          Open on the Monitor tab (default)
   --settings     Open on the Settings tab
@@ -173,7 +173,7 @@ The window follows macOS conventions: a sidebar, grouped settings, and its own t
 | Audit log | `~/.local/share/beaucold/audit.log` |
 | Encrypted storage | `~/.local/share/beaucold/vault/` |
 | Face profile | `~/.local/share/beaucold-face/` |
-| Installed app | `~/.local/share/screenguard-app/bin/screenguard` |
+| Installed app | `~/.local/share/beaucold-app/bin/beaucold` |
 
 **Back up the whole `vault/` folder** (including every `cipher/gocryptfs.conf`). Without it, your encrypted files can't be recovered.
 
@@ -245,7 +245,7 @@ The publish job refuses to run without both, and checks that they belong togethe
 
 ## 📄 License
 
-BeauCold is released under the [MIT License](LICENSE). Its interface icons come from [Tabler Icons](https://tabler.io/icons), also MIT licensed ([license](assets/icons/LICENSE)). Face unlock downloads its models from [OpenCV's model zoo](https://github.com/opencv/opencv_zoo): YuNet (MIT) and SFace (Apache 2.0).
+BeauCold is released under the [MIT License](LICENSE). Its interface icons come from [Tabler Icons](https://tabler.io/icons), also MIT licensed ([license](assets/icons/LICENSE)). Face unlock downloads its models from BeauCold's mirror of [OpenCV's model zoo](https://github.com/opencv/opencv_zoo), falling back to the zoo itself: YuNet (MIT) and SFace (Apache 2.0).
 
 You're free to use, modify, and share the code, in any project, as long as you **keep the copyright notice crediting SolarianDuck and the BeauCold contributors**. That's all we ask. 🙌
 

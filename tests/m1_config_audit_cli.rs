@@ -648,7 +648,7 @@ fn cli_parser_and_binary_execution() {
     assert!(parse_cli_args(["--logout".to_string()]).is_err());
 
     let tmp = TestDir::new("cli_bin");
-    let bin = env!("CARGO_BIN_EXE_screenguard");
+    let bin = env!("CARGO_BIN_EXE_beaucold");
 
     // --version without DISPLAY, isolated HOME, must create no files
     let out_v = Command::new(bin)
@@ -656,11 +656,11 @@ fn cli_parser_and_binary_execution() {
         .env("HOME", tmp.path())
         .env_remove("DISPLAY")
         .output()
-        .expect("run screenguard --version");
+        .expect("run beaucold --version");
     assert!(out_v.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out_v.stdout).trim(),
-        format!("screenguard {}", env!("CARGO_PKG_VERSION"))
+        format!("beaucold {}", env!("CARGO_PKG_VERSION"))
     );
     assert!(!tmp.path().join(".config").exists());
     assert!(!tmp.path().join(".local").exists());
@@ -671,11 +671,11 @@ fn cli_parser_and_binary_execution() {
         .env("HOME", tmp.path())
         .env_remove("DISPLAY")
         .output()
-        .expect("run screenguard -V");
+        .expect("run beaucold -V");
     assert!(out_short.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out_short.stdout).trim(),
-        format!("screenguard {}", env!("CARGO_PKG_VERSION"))
+        format!("beaucold {}", env!("CARGO_PKG_VERSION"))
     );
 
     // Unknown flag exits 2 with stderr message
@@ -684,7 +684,7 @@ fn cli_parser_and_binary_execution() {
         .env("HOME", tmp.path())
         .env_remove("DISPLAY")
         .output()
-        .expect("run screenguard --bad-flag");
+        .expect("run beaucold --bad-flag");
     assert_eq!(out_bad.status.code(), Some(2));
     let mut stderr_str = String::new();
     stderr_str.push_str(&String::from_utf8_lossy(&out_bad.stderr));

@@ -36,8 +36,9 @@ def exec_argument(path):
 
 
 def main():
-    release = Path(__file__).resolve().parent / "target/release/screenguard"
-    binary = xdg_dir("XDG_DATA_HOME", ".local/share") / "screenguard-app/bin/screenguard"
+    release = Path(__file__).resolve().parent / "target/release/beaucold"
+    binary = xdg_dir("XDG_DATA_HOME", ".local/share") / "beaucold-app/bin/beaucold"
+    legacy = xdg_dir("XDG_DATA_HOME", ".local/share") / "screenguard-app/bin/screenguard"
     autostart = xdg_dir("XDG_CONFIG_HOME", ".config") / "autostart"
     data = xdg_dir("XDG_DATA_HOME", ".local/share")
     icon = data / "icons/hicolor/512x512/apps/beaucold.png"
@@ -55,8 +56,16 @@ def main():
         atomic_install(icon, 0o644, lambda out: shutil.copyfileobj(source, out))
     atomic_install(entry, 0o644, lambda out: out.write(desktop.encode()))
     atomic_install(launcher, 0o644, lambda out: out.write(menu.encode()))
-    # Remove the entry from before the rename so BeauCold does not start twice.
+    # Remove the entry and program from before the rename so BeauCold does not
+    # start twice. A copy that is running now keeps running until sign-out.
     (autostart / "screenguard-rust.desktop").unlink(missing_ok=True)
+    if legacy.is_file() and not legacy.is_symlink():
+        legacy.unlink()
+        for folder in (legacy.parent, legacy.parent.parent):
+            try:
+                folder.rmdir()
+            except OSError:
+                break
     print(f"Installed {binary}\nSign-in entry {entry}\nLauncher {launcher}\nIcon {icon}")
 
 

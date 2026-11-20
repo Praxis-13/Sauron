@@ -57,7 +57,6 @@ pub struct Colors {
     /// Content area behind grouped lists.
     pub window: Color,
     pub sidebar: Color,
-    pub titlebar: Color,
     /// Rounded grouped-list background.
     pub group: Color,
     pub separator: Color,
@@ -86,7 +85,6 @@ impl Colors {
             dark,
             window: c(0x1e1e1e, 0xf5f5f7),
             sidebar: c(0x2a2a2c, 0xe8e8ea),
-            titlebar: c(0x262628, 0xededef),
             group: c(0x2c2c2e, 0xffffff),
             separator: c(0x3a3a3c, 0xe2e2e5),
             text: c(0xf5f5f7, 0x1d1d1f),

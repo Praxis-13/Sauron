@@ -1,14 +1,12 @@
 [package]
 name = "beaucold"
-version = "0.3.0-alpha"
+version = "0.3.1-alpha"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"
 
-# The executable keeps its original name: installed copies update themselves by
-# downloading an archive with a `screenguard` member and checking its --version.
 [[bin]]
-name = "screenguard"
+name = "beaucold"
 path = "src/main.rs"
 
 [dependencies]

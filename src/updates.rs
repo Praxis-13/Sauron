@@ -6,8 +6,14 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-const BASE: &str = "https://pub-1f3576770af447e9a331ae414103bab0.r2.dev";
-const ARCHIVE: &str = "screenguard-linux-x86_64.tar.gz";
+/// BeauCold's public download host (Cloudflare R2): releases, and mirrored face models.
+pub const HOST: &str = "https://pub-1f3576770af447e9a331ae414103bab0.r2.dev";
+const BASE: &str = HOST;
+/// The release download and the program inside it. CI still publishes the
+/// pre-rename files (`screenguard-linux-x86_64.tar.gz`, `SHA256SUMS`, `RELEASE`
+/// format 1) so copies installed before the rename keep updating.
+const ARCHIVE: &str = "beaucold-linux-x86_64.tar.gz";
+const MEMBER: &str = "beaucold";
 type Result<T> = std::result::Result<T, String>;
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -107,8 +113,8 @@ fn released_build() -> Result<u64> {
 /// Hex Ed25519 public key that release signatures must verify against. CI bakes
 /// it into every release build; local builds have none and never self-update.
 const UPDATE_KEY: Option<&str> = option_env!("BEAUCOLD_UPDATE_KEY");
-const RECORD: &str = "RELEASE";
-const SIGNATURE: &str = "RELEASE.sig";
+const RECORD: &str = "RELEASE.v2";
+const SIGNATURE: &str = "RELEASE.v2.sig";
 
 /// The signed description of one build. Signing the build number as well as the
 /// archive hash stops an attacker from offering an older signed build as new.
@@ -170,7 +176,7 @@ fn parse_signed(text: &str) -> Result<Signed> {
     else {
         return Err(invalid());
     };
-    if format != "beaucold-release 1" || name != ARCHIVE || unhex::<32>(sha256).is_none() {
+    if format != "beaucold-release 2" || name != ARCHIVE || unhex::<32>(sha256).is_none() {
         return Err(invalid());
     }
     Ok(Signed {
@@ -271,7 +277,7 @@ fn unpack(archive: &Path, destination: &Path) -> Result<()> {
         .env_remove("TAR_OPTIONS")
         .arg("-xzOf")
         .arg(archive)
-        .args(["--", "screenguard"])
+        .args(["--", MEMBER])
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -314,7 +320,10 @@ fn replace_and_start(target: &Path, staged: &Path, running: &fs::Metadata) -> Re
     }
     let probe = while_busy(|| Command::new(staged).arg("--version").output())
         .map_err(|e| format!("Update cannot run: {e}"))?;
-    if !probe.status.success() || !probe.stdout.starts_with(b"screenguard ") {
+    // The test copy is named `next`, so a current build answers "screenguard"
+    // (see `cli::program_name`); either name is accepted.
+    let named = |prefix: &[u8]| probe.stdout.starts_with(prefix);
+    if !probe.status.success() || !(named(b"beaucold ") || named(b"screenguard ")) {
         return Err("The downloaded BeauCold executable failed its startup check.".into());
     }
     let backup = staged.with_file_name("previous");
@@ -401,6 +410,39 @@ mod tests {
         assert_ne!(fs::metadata(&target).unwrap().ino(), original.ino());
     }
 
+    /// Checks real publish-workflow output with the updater's own code:
+    /// BEAUCOLD_DIST=<dist folder> BEAUCOLD_TEST_KEY=<public key hex>.
+    #[test]
+    #[ignore = "needs output from the publish workflow's Package and Sign steps"]
+    fn accepts_publish_workflow_output() {
+        let dist = PathBuf::from(std::env::var_os("BEAUCOLD_DIST").expect("BEAUCOLD_DIST"));
+        let key = std::env::var("BEAUCOLD_TEST_KEY").expect("BEAUCOLD_TEST_KEY");
+        let message = fs::read(dist.join(RECORD)).unwrap();
+        verify_signature(
+            &key,
+            &message,
+            &fs::read_to_string(dist.join(SIGNATURE)).unwrap(),
+        )
+        .unwrap();
+        let signed = parse_signed(std::str::from_utf8(&message).unwrap()).unwrap();
+        assert_eq!(sha256_file(&dist.join(ARCHIVE)).unwrap(), signed.sha256);
+        let temp = work(&std::env::temp_dir()).unwrap();
+        let staged = temp.0.join("next");
+        unpack(&dist.join(ARCHIVE), &staged).unwrap();
+        let probe = Command::new(&staged).arg("--version").output().unwrap();
+        let out = String::from_utf8_lossy(&probe.stdout);
+        assert!(
+            out.starts_with("screenguard ") || out.starts_with("beaucold "),
+            "{out}"
+        );
+        println!(
+            "new updater accepts build {} ({}): {}",
+            signed.build,
+            signed.version,
+            out.trim()
+        );
+    }
+
     #[test]
     fn rejects_bad_metadata_and_hashes_files() {
         assert!(parse("1 ../../bad 0.1").is_err());
@@ -415,7 +457,7 @@ mod tests {
 
     fn record(build: u64) -> String {
         format!(
-            "beaucold-release 1\nbuild {build}\ncommit {}\nversion 0.1.0\nsha256 {} {ARCHIVE}\n",
+            "beaucold-release 2\nbuild {build}\ncommit {}\nversion 0.1.0\nsha256 {} {ARCHIVE}\n",
             "a".repeat(40),
             "b".repeat(64)
         )
@@ -519,7 +561,7 @@ mod tests {
         )
         .is_err());
         assert!(
-            parse_signed(&record(5).replace("beaucold-release 1", "beaucold-release 2")).is_err()
+            parse_signed(&record(5).replace("beaucold-release 2", "beaucold-release 1")).is_err()
         );
         assert!(parse_signed(&record(5).replace(ARCHIVE, "other.tar.gz")).is_err());
         assert!(parse_signed(&format!("{}extra\n", record(5))).is_err());

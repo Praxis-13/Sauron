@@ -1,43 +1,72 @@
-//! The YuNet and SFace models: downloaded once from OpenCV's model zoo at a
-//! fixed commit, and accepted only if they match the SHA-256 built into
-//! BeauCold. The hashes are part of the signed release, so a changed or
-//! tampered download is refused just like a tampered update.
+//! The YuNet and SFace models, downloaded once and accepted only if they match
+//! the SHA-256 built into BeauCold. The hashes are part of the signed release,
+//! so a changed or tampered download is refused just like a tampered update.
+//!
+//! Sources, in order: BeauCold's own mirror on R2, then OpenCV's model zoo at a
+//! pinned commit. Both are listed in `assets/face-models.tsv`, which the
+//! publish workflow also reads to keep the mirror filled.
 use super::session::Models;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
     process::{Command, Stdio},
 };
 
-const ZOO: &str = "https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models";
+const LIST: &str = include_str!("../../assets/face-models.tsv");
+pub const DETECTOR: &str = "face_detection_yunet_2023mar.onnx";
+pub const RECOGNIZER: &str = "face_recognition_sface_2021dec.onnx";
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct Spec {
     pub file: &'static str,
-    url_path: &'static str,
     sha256: &'static str,
     pub size: u64,
+    origin: &'static str,
 }
 
-pub const DETECTOR: Spec = Spec {
-    file: "face_detection_yunet_2023mar.onnx",
-    url_path: "face_detection_yunet/face_detection_yunet_2023mar.onnx",
-    sha256: "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
-    size: 232_589,
-};
+impl Spec {
+    /// Where to look, most preferred first.
+    fn sources(&self) -> [String; 2] {
+        [
+            format!(
+                "{}/models/{}/{}",
+                crate::updates::HOST,
+                self.sha256,
+                self.file
+            ),
+            self.origin.to_string(),
+        ]
+    }
+}
 
-pub const RECOGNIZER: Spec = Spec {
-    file: "face_recognition_sface_2021dec.onnx",
-    url_path: "face_recognition_sface/face_recognition_sface_2021dec.onnx",
-    sha256: "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
-    size: 38_696_353,
-};
+fn parse(list: &'static str) -> Vec<Spec> {
+    list.lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let spec = Spec {
+                file: f.next()?,
+                sha256: f.next()?,
+                size: f.next()?.parse().ok()?,
+                origin: f.next()?,
+            };
+            f.next().is_none().then_some(spec)
+        })
+        .collect()
+}
+
+fn spec(file: &str) -> Result<Spec, String> {
+    parse(LIST)
+        .into_iter()
+        .find(|s| s.file == file)
+        .ok_or_else(|| format!("No checksum is known for {file}."))
+}
 
 /// Megabytes still to download (0 when both models are in place).
 pub fn missing_mb(dir: &Path) -> u64 {
-    [DETECTOR, RECOGNIZER]
+    parse(LIST)
         .iter()
         .filter(|s| fs::metadata(dir.join(s.file)).map_or(true, |m| m.len() != s.size))
         .map(|s| s.size.div_ceil(1 << 20))
@@ -48,26 +77,13 @@ fn verified(spec: &Spec, bytes: &[u8]) -> bool {
     bytes.len() as u64 == spec.size && format!("{:x}", Sha256::digest(bytes)) == spec.sha256
 }
 
-/// Read a model, downloading it if it is missing or does not match.
-fn obtain(dir: &Path, spec: &Spec) -> Result<Vec<u8>, String> {
-    let path = dir.join(spec.file);
-    if let Ok(bytes) = fs::read(&path) {
-        if verified(spec, &bytes) {
-            return Ok(bytes);
-        }
-    }
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-    let temporary = dir.join(format!(".download-{}-{}", spec.file, std::process::id()));
-    let _ = fs::remove_file(&temporary);
+/// Download `url` into a new private file at `out` with curl (HTTPS only).
+fn curl(url: &str, out: &Path, limit: u64) -> Result<(), String> {
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&temporary)
+        .open(out)
         .map_err(|e| e.to_string())?;
     let result = Command::new(crate::tools::path("curl"))
         .args([
@@ -86,83 +102,192 @@ fn obtain(dir: &Path, spec: &Spec) -> Result<Vec<u8>, String> {
             "600",
             "--max-filesize",
         ])
-        .arg(spec.size.to_string())
-        .arg(format!("{ZOO}/{}", spec.url_path))
+        .arg(limit.to_string())
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(file)
-        .output();
-    let fail = |message: String| {
-        let _ = fs::remove_file(&temporary);
-        Err(message)
-    };
-    match result {
-        Err(e) => return fail(format!("Downloading the face models needs curl: {e}")),
-        Ok(out) if !out.status.success() => {
-            return fail(format!(
-                "Could not download the face models: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
+        .output()
+        .map_err(|e| format!("Downloading the face models needs curl: {e}"))?;
+    if !result.status.success() {
+        return Err(String::from_utf8_lossy(&result.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
+/// Read a model, or fetch it from the first source that serves the right bytes.
+fn obtain_with(
+    dir: &Path,
+    spec: &Spec,
+    fetch: impl Fn(&str, &Path, u64) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
+    let path = dir.join(spec.file);
+    if let Ok(bytes) = fs::read(&path) {
+        if verified(spec, &bytes) {
+            return Ok(bytes);
         }
-        Ok(_) => (),
     }
-    let bytes = fs::read(&temporary).map_err(|e| e.to_string())?;
-    if !verified(spec, &bytes) {
-        return fail(
-            "The downloaded face model did not match its checksum and was discarded.".into(),
-        );
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    let temporary = dir.join(format!(".download-{}-{}", spec.file, std::process::id()));
+    let mut problem = String::new();
+    for url in spec.sources() {
+        let _ = fs::remove_file(&temporary);
+        let fetched = fetch(&url, &temporary, spec.size)
+            .and_then(|_| fs::read(&temporary).map_err(|e| e.to_string()));
+        match fetched {
+            Ok(bytes) if verified(spec, &bytes) => {
+                let synced = fs::File::open(&temporary).and_then(|f| f.sync_all());
+                let placed = synced.and_then(|_| fs::rename(&temporary, &path));
+                if let Err(e) = placed {
+                    let _ = fs::remove_file(&temporary);
+                    return Err(e.to_string());
+                }
+                return Ok(bytes);
+            }
+            Ok(_) => {
+                problem =
+                    "A downloaded face model did not match its checksum and was discarded.".into()
+            }
+            Err(e) if problem.is_empty() => {
+                problem = format!("Could not download the face models: {e}")
+            }
+            Err(_) => (),
+        }
     }
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&temporary)
-        .and_then(|mut f| f.flush().and_then(|_| f.sync_all()))
-        .map_err(|e| e.to_string())?;
-    fs::rename(&temporary, &path).map_err(|e| e.to_string())?;
-    Ok(bytes)
+    let _ = fs::remove_file(&temporary);
+    Err(problem)
 }
 
 /// Both models, verified, from `dir` (usually `<face folder>/models`).
 pub fn load(dir: &Path) -> Result<Models, String> {
     Ok(Models {
-        detector: obtain(dir, &DETECTOR)?,
-        recognizer: obtain(dir, &RECOGNIZER)?,
+        detector: obtain_with(dir, &spec(DETECTOR)?, curl)?,
+        recognizer: obtain_with(dir, &spec(RECOGNIZER)?, curl)?,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    const HELLO_SHA: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+    fn hello() -> Spec {
+        Spec {
+            file: "m.onnx",
+            sha256: HELLO_SHA,
+            size: 5,
+            origin: "https://example.invalid/origin/m.onnx",
+        }
+    }
+
+    fn temp(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("bc-models-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn the_shared_list_names_both_models_with_mirror_first() {
+        let specs = parse(LIST);
+        assert_eq!(specs.len(), 2);
+        let d = spec(DETECTOR).unwrap();
+        assert_eq!((d.size, d.sha256.len()), (232_589, 64));
+        let r = spec(RECOGNIZER).unwrap();
+        assert_eq!(r.size, 38_696_353);
+        let [mirror, origin] = r.sources();
+        assert_eq!(
+            mirror,
+            format!(
+                "{}/models/{}/{}",
+                crate::updates::HOST,
+                r.sha256,
+                RECOGNIZER
+            )
+        );
+        assert!(origin
+            .starts_with("https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa5"));
+    }
 
     #[test]
     fn a_model_must_match_both_size_and_hash() {
-        let spec = Spec {
-            file: "x",
-            url_path: "x",
-            sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
-            size: 5,
-        };
-        assert!(verified(&spec, b"hello"));
-        assert!(!verified(&spec, b"hellO"));
-        assert!(!verified(&spec, b"hello!"));
+        assert!(verified(&hello(), b"hello"));
+        assert!(!verified(&hello(), b"hellO"));
+        assert!(!verified(&hello(), b"hello!"));
     }
 
     #[test]
     fn a_correct_local_copy_is_used_without_downloading() {
-        let dir = std::env::temp_dir().join(format!("bc-models-{}", std::process::id()));
+        let dir = temp("local");
         fs::create_dir_all(&dir).unwrap();
-        let spec = Spec {
-            file: "m.onnx",
-            url_path: "unreachable",
-            sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
-            size: 5,
-        };
         fs::write(dir.join("m.onnx"), b"hello").unwrap();
-        assert_eq!(obtain(&dir, &spec).unwrap(), b"hello");
+        let never = |_: &str, _: &Path, _: u64| -> Result<(), String> { panic!("downloaded") };
+        assert_eq!(obtain_with(&dir, &hello(), never).unwrap(), b"hello");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn falls_back_when_the_mirror_is_missing_or_wrong() {
+        for mirror_serves in [None, Some(&b"tampered"[..])] {
+            let dir = temp("fallback");
+            let tried = RefCell::new(Vec::new());
+            let fetch = |url: &str, out: &Path, _: u64| {
+                tried.borrow_mut().push(url.to_string());
+                if url.contains("/models/") {
+                    match mirror_serves {
+                        None => Err("404".to_string()),
+                        Some(bytes) => fs::write(out, bytes).map_err(|e| e.to_string()),
+                    }
+                } else {
+                    fs::write(out, b"hello").map_err(|e| e.to_string())
+                }
+            };
+            assert_eq!(obtain_with(&dir, &hello(), fetch).unwrap(), b"hello");
+            assert_eq!(tried.borrow().len(), 2, "mirror first, then origin");
+            assert_eq!(fs::read(dir.join("m.onnx")).unwrap(), b"hello");
+            assert_eq!(
+                fs::read_dir(&dir).unwrap().count(),
+                1,
+                "no temporary files left"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_mirror_is_enough_when_it_is_right() {
+        let dir = temp("mirror");
+        let tried = RefCell::new(0);
+        let fetch = |_: &str, out: &Path, _: u64| {
+            *tried.borrow_mut() += 1;
+            fs::write(out, b"hello").map_err(|e| e.to_string())
+        };
+        obtain_with(&dir, &hello(), fetch).unwrap();
+        assert_eq!(*tried.borrow(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_kept_when_every_source_fails() {
+        let dir = temp("fail");
+        let wrong =
+            |_: &str, out: &Path, _: u64| fs::write(out, b"nope!").map_err(|e| e.to_string());
+        let e = obtain_with(&dir, &hello(), wrong).unwrap_err();
+        assert!(e.contains("checksum"), "{e}");
+        let offline = |_: &str, _: &Path, _: u64| Err("Could not resolve host".to_string());
+        let e = obtain_with(&dir, &hello(), offline).unwrap_err();
+        assert!(e.contains("Could not resolve host"), "{e}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn reports_what_is_left_to_download() {
-        let dir = std::env::temp_dir().join(format!("bc-models-mb-{}", std::process::id()));
+        let dir = temp("mb");
         fs::create_dir_all(&dir).unwrap();
         assert_eq!(missing_mb(&dir), 1 + 37);
         fs::remove_dir_all(&dir).unwrap();

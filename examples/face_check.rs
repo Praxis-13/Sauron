@@ -6,6 +6,7 @@
 //!   cargo run --example face_check -- embed <yunet.onnx> <sface.onnx> <aligned-dir> <frame.pgm>...
 //!   cargo run --example face_check -- keyring store|read|forget <vault>   (secret on stdin/stdout)
 //!   cargo run --example face_check -- enroll|verify <face-dir>   (live camera, models in <face-dir>/models)
+//!   cargo run --example face_check -- models <dir>   (download and verify the models only)
 use beaucold::face::{camera, clahe, keyring, normalize, sface, yunet, Gray};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -79,6 +80,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "{{\"frame\": \"{name}\", \"faces\": 1, \"via\": \"{via}\", \"face\": {row:?}, \"vector\": {vector:?}}}"
                 );
             }
+        }
+        ["models", dir] => {
+            let models = beaucold::face::models::load(Path::new(dir))?;
+            println!(
+                "verified: detector {} bytes, recognizer {} bytes",
+                models.detector.len(),
+                models.recognizer.len()
+            );
         }
         ["enroll", dir] => {
             let dir = Path::new(dir);
