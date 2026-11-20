@@ -14,6 +14,9 @@ pub struct Release {
     pub build: u64,
     pub commit: String,
     pub version: String,
+    /// What changed in this release, one entry per line. Empty until the
+    /// release channel publishes notes.
+    pub notes: Vec<String>,
 }
 /// The version people see. The build number stays internal: it only orders releases.
 pub fn installed() -> &'static str {
@@ -35,6 +38,7 @@ fn parse(text: &str) -> Result<Release> {
         build: fields[0].parse().map_err(|_| "Invalid build number")?,
         commit: fields[1].into(),
         version: fields[2].into(),
+        notes: Vec::new(),
     })
 }
 fn fetch(url: &str, output: File, limit: u64) -> Result<()> {
@@ -290,8 +294,15 @@ fn replace_and_start(target: &Path, staged: &Path, running: &fs::Metadata) -> Re
     use std::os::unix::io::AsRawFd;
     let parent = target.parent().ok_or("Missing installation directory")?;
     let lock = File::open(parent).map_err(|e| e.to_string())?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("Another update is installing. Try again shortly.".into());
+    // A child process forked by another thread briefly shares this lock until
+    // it starts its program, so retry for a moment before declaring it busy.
+    let mut tries = 0;
+    while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        tries += 1;
+        if tries == 40 {
+            return Err("Another update is installing. Try again shortly.".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let existing = fs::symlink_metadata(target).map_err(|e| e.to_string())?;
     if !existing.is_file()
@@ -301,9 +312,7 @@ fn replace_and_start(target: &Path, staged: &Path, running: &fs::Metadata) -> Re
     {
         return Err("The installation has changed or belongs to another user.".into());
     }
-    let probe = Command::new(staged)
-        .arg("--version")
-        .output()
+    let probe = while_busy(|| Command::new(staged).arg("--version").output())
         .map_err(|e| format!("Update cannot run: {e}"))?;
     if !probe.status.success() || !probe.stdout.starts_with(b"screenguard ") {
         return Err("The downloaded BeauCold executable failed its startup check.".into());
@@ -311,11 +320,12 @@ fn replace_and_start(target: &Path, staged: &Path, running: &fs::Metadata) -> Re
     let backup = staged.with_file_name("previous");
     fs::hard_link(target, &backup).map_err(|e| e.to_string())?;
     fs::rename(staged, target).map_err(|e| e.to_string())?;
-    if let Err(error) = Command::new(target)
-        .arg("--settings")
-        .env_remove("SCREENGUARD_LOGIN")
-        .spawn()
-    {
+    if let Err(error) = while_busy(|| {
+        Command::new(target)
+            .arg("--settings")
+            .env_remove("SCREENGUARD_LOGIN")
+            .spawn()
+    }) {
         fs::rename(&backup, target)
             .map_err(|e| format!("Restart failed ({error}); restore failed ({e})"))?;
         return Err(format!(
@@ -323,6 +333,21 @@ fn replace_and_start(target: &Path, staged: &Path, running: &fs::Metadata) -> Re
         ));
     }
     Ok(())
+}
+
+/// Retry "Text file busy": a child forked by another thread can briefly hold a
+/// freshly written executable open until it starts its own program.
+fn while_busy<T>(mut run: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match run() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 40 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
 }
 
 pub fn install_and_restart(release: &Release) -> Result<()> {
@@ -481,6 +506,7 @@ mod tests {
             build: 5,
             commit: "a".repeat(40),
             version: "0.1.0".into(),
+            notes: Vec::new(),
         };
         matches_channel(&signed, &channel).unwrap();
         // An old signed build cannot be passed off under a newer build number.

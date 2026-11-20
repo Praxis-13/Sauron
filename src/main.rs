@@ -55,6 +55,15 @@ fn main() -> ExitCode {
                 .fonts
                 .push(std::borrow::Cow::Borrowed(icons::FONT_BYTES));
             settings.window.position = iced::window::Position::Centered;
+            // 128×128 RGBA, generated from assets/beaucold.png.
+            settings.window.icon = iced::window::icon::from_rgba(
+                include_bytes!("../assets/beaucold-128.rgba").to_vec(),
+                128,
+                128,
+            )
+            .ok();
+            // Lets the desktop match this window to beaucold.desktop and its icon.
+            settings.window.platform_specific.application_id = "beaucold".into();
             settings.window.exit_on_close_request = false;
             settings.default_font = iced::Font::with_name(theme::choose_fonts());
             settings.default_text_size = iced::Pixels(13.);

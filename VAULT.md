@@ -12,11 +12,15 @@ Unlock the vault and inspect the mounted files before deciding whether to delete
 
 If the process is interrupted, leave both the cipher directory and the original folder in place. Retry the operation. Registered imports verify the recorded directory identities before completing the exchange. A pre-registration interruption can leave a private .import-* working directory in vault storage; review it separately. An unsuccessful import leaves the original data available. Never recursively delete a staging directory with a mounted view.
 
+## Deleted folders
+
+A locked folder looks like an empty directory, so it is easy to delete by accident. Its encrypted files live in vault storage, not in the folder, so they are not lost. BeauCold notices within a couple of seconds (and at every start) and recreates the folder, along with any parent folders deleted with it, then notes it in the activity feed. Unlock as usual to open the files again. To stop protecting a folder, use Remove encryption instead of deleting it.
+
 ## Directory password
 
 Settings skips the download when BeauCold finds its user-installed or system gocryptfs. The setup prompt applies the password when you enroll the first directories. Settings → Encrypted directories → Change directory password uses the current password to rewrap the keys for all enrolled directories. Refresh your encrypted backups after a change. Older backups still use their original passwords.
 
-BeauCold offers no forgotten-password reset. Upstream gocryptfs supports recovery with a previously saved master key for the corresponding cipher directory.
+A forgotten password cannot be recovered by BeauCold. Upstream gocryptfs supports recovery with a previously saved master key for the corresponding cipher directory. To start over without the password, use **Erase vault** (see below), which deletes the encrypted files.
 
 ## Earlier BeauCold archives
 
@@ -40,10 +44,19 @@ BeauCold estimates the space and file entries for all new selections on the ciph
 
 If a removal is interrupted, select **Remove encryption** again. If it reports an existing private restore folder from an interrupted copy, move that folder to a private location and retry. It can contain plaintext. Once the copy is verified and recorded, BeauCold can resume the exchange and cleanup.
 
+## Reset the vault
+
+Settings → Encryption has two ways to start over:
+
+- **Remove all encryption** needs your current password. It runs Remove encryption for every enrolled folder in turn, so each folder is restored at its original path and checked before its encrypted storage is deleted. It then clears the folder list and the saved face-unlock password. The password is checked on the first folder before anything changes. If it stops part-way, the message says how many folders were already restored; fix the problem and run it again to finish the rest. Leave enough free space for a full copy.
+- **Erase vault** is for a forgotten password. After you type ERASE, it moves the whole vault storage aside and deletes it, clears the folder list and the saved face-unlock password. The encrypted files are gone for good. Each protected folder stays at its path but is empty. Original backups from setup are not touched. BeauCold refuses to erase while any folder is unlocked, because its files are readable at that moment: copy them elsewhere, or use Remove all encryption. You can also reach Erase vault from **Forgot your password?** in the unlock dialog.
+
 ## Face unlock
 
-Open **Settings → Encrypted directories → Face unlock settings**. Choose **Enroll face** and look at the infrared camera. You can enroll before creating any encrypted directories. Once your directories are set up, enter your current directory password and select **Enable face unlock**. You can also reach setup from the unlock dialog. BeauCold uses the face script bundled in the executable and the existing OpenCV environment and models under `~/.local/share/beaucold-face`. If a face is already enrolled, you can go straight to enabling face unlock.
+Open **Settings → Encrypted directories → Face unlock settings**. Choose **Enroll face** and look at the infrared camera. You can enroll before creating any encrypted directories. Once your directories are set up, enter your current directory password and select **Enable face unlock**. You can also reach setup from the unlock dialog. If a face is already enrolled, you can go straight to enabling face unlock.
 
-At startup or under **Encrypted Directories → Unlock directories**, choose **Unlock with face**. A successful camera check lets BeauCold retrieve your saved password from the desktop Secret Service keyring. The system Python needs the `secretstorage` module (Debian/Ubuntu package `python3-secretstorage`). A locked keyring may ask for its own password. Other applications with access to your unlocked keyring may also read the saved credential. This option is for convenience within your signed-in account.
+Face unlock runs entirely inside BeauCold: no Python, OpenCV or other packages are needed. It uses two recognition models from OpenCV's model zoo (YuNet to find the face, SFace to recognise it). The first time you enroll or unlock with your face, BeauCold downloads them once (about 38 MB) into `~/.local/share/beaucold-face/models`. Each file must match the SHA-256 built into BeauCold, which is part of the signed release; anything else is discarded. Models already in that folder are reused when they match. Face profiles enrolled with earlier versions keep working.
+
+At startup or under **Encrypted Directories → Unlock directories**, choose **Unlock with face**. A successful camera check lets BeauCold retrieve your saved password from the desktop Secret Service keyring (GNOME Keyring, KWallet and other Secret Service providers). A locked keyring may ask for its own password; if the keyring does not answer within two minutes, BeauCold stops waiting and asks for your directory password instead. Other applications with access to your unlocked keyring may also read the saved credential. This option is for convenience within your signed-in account.
 
 Use your ordinary directory password whenever the camera or keyring is unavailable. Run face setup again after changing the face profile, directory password, or protected directory set. To replace your face profile, choose **Forget face** and confirm. BeauCold deletes the local profile and clears its saved keyring password. You can then enroll again. **Forget saved password** removes the BeauCold credential from the default keyring and keeps your independently enrolled camera profile.

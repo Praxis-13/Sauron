@@ -1,0 +1,110 @@
+//! Developer tool for checking the native face pipeline on real hardware.
+//!
+//!   cargo run --example face_check -- discover
+//!   cargo run --example face_check -- capture <device> <frames> <out-dir>
+//!   cargo run --example face_check -- clahe <in.pgm> <out.pgm>
+//!   cargo run --example face_check -- embed <yunet.onnx> <sface.onnx> <aligned-dir> <frame.pgm>...
+//!   cargo run --example face_check -- keyring store|read|forget <vault>   (secret on stdin/stdout)
+//!   cargo run --example face_check -- enroll|verify <face-dir>   (live camera, models in <face-dir>/models)
+use beaucold::face::{camera, clahe, keyring, normalize, sface, yunet, Gray};
+use std::io::{Read, Write};
+use std::path::Path;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["discover"] => {
+            for device in camera::discover() {
+                let names: Vec<String> = camera::formats(&device)?
+                    .into_iter()
+                    .map(camera::fourcc_name)
+                    .collect();
+                println!("{} ({})", device.display(), names.join(", "));
+            }
+        }
+        ["capture", device, frames, out] => {
+            let mut cam = camera::Camera::open(Path::new(device))?;
+            println!(
+                "{} {}x{}",
+                camera::fourcc_name(cam.format),
+                cam.width,
+                cam.height
+            );
+            for i in 0..frames.parse::<usize>()? {
+                let frame = cam.frame(3000)?;
+                frame.write_pgm(&Path::new(out).join(format!("frame-{i:02}.pgm")))?;
+                println!("frame {i:02} lit={}", frame.is_lit());
+            }
+        }
+        ["clahe", input, output] => {
+            let image = Gray::read_pgm(Path::new(input))?;
+            clahe::apply(&image, 2.0, 8, 8).write_pgm(Path::new(output))?;
+        }
+        ["embed", det, rec, out, frames @ ..] => {
+            // Same steps as face unlock; one JSON line per frame.
+            let (det, rec) = (std::fs::read(det)?, std::fs::read(rec)?);
+            let recognizer = sface::Recognizer::load(&rec)?;
+            let mut detectors = std::collections::HashMap::new();
+            for path in frames {
+                let frame = Gray::read_pgm(Path::new(path))?;
+                let size = (frame.width, frame.height);
+                if !detectors.contains_key(&size) {
+                    detectors.insert(size, yunet::Detector::load(&det, size.0, size.1)?);
+                }
+                let detector = &detectors[&size];
+                let mut via = "original";
+                let mut faces = detector.detect(&frame)?;
+                if faces.is_empty() {
+                    via = "clahe";
+                    faces = detector.detect(&clahe::apply(&frame, 2.0, 8, 8))?;
+                }
+                let name = Path::new(path).file_name().unwrap().to_string_lossy();
+                if faces.len() != 1 {
+                    println!("{{\"frame\": \"{name}\", \"faces\": {}}}", faces.len());
+                    continue;
+                }
+                let face = &faces[0];
+                let aligned = sface::align(&frame, face);
+                aligned.write_pgm(&Path::new(out).join(&*name))?;
+                let vector = normalize(&recognizer.embed(&aligned)?).ok_or("zero fingerprint")?;
+                let mut row: Vec<f32> = face.bbox.to_vec();
+                row.extend(face.landmarks.iter().flatten());
+                row.push(face.score);
+                println!(
+                    "{{\"frame\": \"{name}\", \"faces\": 1, \"via\": \"{via}\", \"face\": {row:?}, \"vector\": {vector:?}}}"
+                );
+            }
+        }
+        ["enroll", dir] => {
+            let dir = Path::new(dir);
+            let models = beaucold::face::models::load(&dir.join("models"))?;
+            let profile = beaucold::face::session::enroll(&models)?;
+            std::fs::write(
+                dir.join("face.npy"),
+                beaucold::face::npy::encode_vector(&profile),
+            )?;
+            println!("enrolled");
+        }
+        ["verify", dir] => {
+            let dir = Path::new(dir);
+            let models = beaucold::face::models::load(&dir.join("models"))?;
+            let profile = beaucold::face::npy::read_profile(&dir.join("face.npy"))?;
+            beaucold::face::session::verify(&models, &profile)?;
+            println!("matched");
+        }
+        ["keyring", "store", vault] => {
+            let mut secret = zeroize::Zeroizing::new(Vec::new());
+            std::io::stdin().read_to_end(&mut secret)?;
+            keyring::store(vault, &secret)?;
+        }
+        ["keyring", "read", vault] => std::io::stdout().write_all(&keyring::read(vault)?)?,
+        ["keyring", "forget", vault] => keyring::forget(vault)?,
+        _ => return Err("usage: discover | capture | clahe | embed (see source)".into()),
+    }
+    Ok(())
+}

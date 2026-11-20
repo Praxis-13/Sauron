@@ -46,10 +46,11 @@ pub(super) fn registered(p: &AppPaths) -> Result<Vec<PathBuf>> {
         if !e.file_type().map_err(err)?.is_dir() {
             return Err("Invalid vault registry".into());
         }
+        // The folder itself may have been deleted; its encrypted data is still here.
         let path = validate(
             p,
             Path::new(&fs::read_to_string(e.path().join("path")).map_err(err)?),
-            true,
+            false,
         )?;
         if store(p, &path) != e.path() {
             return Err("Vault path mismatch".into());
@@ -58,9 +59,70 @@ pub(super) fn registered(p: &AppPaths) -> Result<Vec<PathBuf>> {
     }
     Ok(out)
 }
+/// Recreate an enrolled folder that was deleted, so its encrypted data can be
+/// opened or restored there again. The folder is only ever an empty mount
+/// point, so a fresh empty directory replaces it; its identity record follows.
+fn ensure_mount_point(p: &AppPaths, path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(err(e)),
+    }
+    let root = store(p, path);
+    if root.join("restore-record").try_exists().map_err(err)? {
+        return Err(format!(
+            "{} was deleted while its encryption was being removed. Look for its restored files in the hidden .screenguard-restore- folder next to it.",
+            path.display()
+        ));
+    }
+    let parent = path.parent().ok_or("Invalid folder")?;
+    // Parents such as ~/Documents may have been deleted along with it.
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(parent)
+        .map_err(err)?;
+    mkdir(path)?;
+    let temporary = root.join(format!(".mount-id-{}", unique()));
+    put(&temporary, identity(path)?.as_bytes())?;
+    fs::rename(&temporary, root.join("mount-id")).map_err(err)?;
+    sync_dir(&root)?;
+    sync_dir(parent)
+}
+
+/// Put back every enrolled folder that was deleted while locked, so its
+/// encrypted files keep a place to open. Returns the folders it recreated.
+pub fn heal_missing(p: &AppPaths) -> Result<Vec<PathBuf>> {
+    if !p.vault_dir.try_exists().map_err(err)? {
+        return Ok(Vec::new());
+    }
+    let gone = |path: &PathBuf| {
+        matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            && !store(p, path).join("restore-record").exists()
+    };
+    let missing: Vec<PathBuf> = registered(p)?.into_iter().filter(gone).collect();
+    if missing.is_empty() {
+        return Ok(missing);
+    }
+    // Only take the vault lock when there is something to repair.
+    let _lock = operation_lock(p)?;
+    let mut healed = Vec::new();
+    for path in missing {
+        if gone(&path) {
+            ensure_mount_point(p, &path)?;
+            healed.push(path);
+        }
+    }
+    Ok(healed)
+}
+
 fn mounted(path: &Path, tag: &str) -> Result<bool> {
     let table = fs::read_to_string("/proc/self/mountinfo").map_err(err)?;
-    let actual = path.canonicalize().map_err(err)?;
+    let actual = match path.canonicalize() {
+        // A deleted folder cannot be mounted.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other.map_err(err)?,
+    };
     let encoded = actual
         .to_str()
         .ok_or("Invalid path")?
@@ -118,7 +180,7 @@ fn crypt(p: &AppPaths, cipher: &Path, target: Option<&Path>, tag: &str, pass: &s
     }
     Ok(())
 }
-fn unmount(path: &Path, tag: &str) -> Result<()> {
+pub(super) fn unmount(path: &Path, tag: &str) -> Result<()> {
     if mounted(path, tag)? {
         run(
             Command::new(crate::tools::first(&["fusermount3", "fusermount"]))
@@ -311,13 +373,15 @@ pub(super) fn unlock(p: &AppPaths, pass: &str) -> Result<()> {
     let mut opened = Vec::<PathBuf>::new();
     for path in registered(p)? {
         let tag = id(&path);
-        let result = finish_import(p, &path, pass).and_then(|_| {
-            if !mounted(&path, &tag)? {
-                crypt(p, &store(p, &path).join("cipher"), Some(&path), &tag, pass)?;
-                opened.push(path.clone());
-            }
-            Ok(())
-        });
+        let result = ensure_mount_point(p, &path)
+            .and_then(|_| finish_import(p, &path, pass))
+            .and_then(|_| {
+                if !mounted(&path, &tag)? {
+                    crypt(p, &store(p, &path).join("cipher"), Some(&path), &tag, pass)?;
+                    opened.push(path.clone());
+                }
+                Ok(())
+            });
         if let Err(mut reason) = result {
             for mounted_path in opened.iter().rev() {
                 if let Err(e) = unmount(mounted_path, &id(mounted_path)) {
@@ -375,6 +439,7 @@ pub(super) fn lock(p: &AppPaths, dirs: &[PathBuf], pass: &str) -> Result<Vec<Str
     }
     let mut warnings = Vec::new();
     for path in &all {
+        ensure_mount_point(p, path)?;
         finish_import(p, path, pass)?;
         unmount(&store(p, path).join("view"), &id(path))?;
         unmount(path, &id(path))?;
@@ -417,7 +482,7 @@ pub fn remove_encryption(p: &AppPaths, selected: &Path, pass: &str) -> Result<St
         return Err("Enter your current directory password.".into());
     }
     let _lock = operation_lock(p)?;
-    let path = validate(p, selected, true)?;
+    let path = validate(p, selected, false)?;
     let root = store(p, &path);
     if fs::read(root.join("path")).map_err(err)? != path.as_os_str().as_bytes() {
         return Err("Vault registration does not match the selected folder.".into());
@@ -426,8 +491,11 @@ pub fn remove_encryption(p: &AppPaths, selected: &Path, pass: &str) -> Result<St
     let parent = path.parent().unwrap();
     let view = root.join("view");
     let record = root.join("restore-record");
-    let mount_id = fs::read_to_string(root.join("mount-id")).map_err(err)?;
     let resuming = record.try_exists().map_err(err)?;
+    if !resuming {
+        ensure_mount_point(p, &path)?;
+    }
+    let mount_id = fs::read_to_string(root.join("mount-id")).map_err(err)?;
     if !resuming {
         finish_import(p, &path, pass)?;
     }
@@ -627,6 +695,77 @@ pub fn change_password(p: &AppPaths, old: &str, new: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn enrolled_but_deleted(label: &str) -> (AppPaths, PathBuf) {
+        let home = std::env::temp_dir().join(format!("bc-missing-{label}-{}", unique()));
+        fs::create_dir_all(&home).unwrap();
+        let p = AppPaths::from_home(home.clone());
+        private_tree(&p).unwrap();
+        let folder = home.join("Documents").join("very_secret_files_pls");
+        fs::create_dir_all(folder.parent().unwrap()).unwrap();
+        let root = store(&p, &folder);
+        fs::create_dir_all(root.join("cipher")).unwrap();
+        fs::write(root.join("path"), folder.as_os_str().as_bytes()).unwrap();
+        fs::write(root.join("mount-id"), b"1:1").unwrap();
+        (p, folder)
+    }
+
+    #[test]
+    fn a_deleted_folder_stays_registered_and_is_recreated_for_its_data() {
+        let (p, folder) = enrolled_but_deleted("recreate");
+        assert_eq!(registered(&p).unwrap(), vec![folder.clone()]);
+        assert!(!mounted(&folder, &id(&folder)).unwrap());
+        assert_eq!(locked_count(&p).unwrap(), 1);
+
+        ensure_mount_point(&p, &folder).unwrap();
+        assert!(folder.is_dir());
+        assert_eq!(fs::metadata(&folder).unwrap().mode() & 0o777, 0o700);
+        let recorded = fs::read_to_string(store(&p, &folder).join("mount-id")).unwrap();
+        assert_eq!(recorded, identity(&folder).unwrap());
+        // An existing folder is left exactly as it is.
+        ensure_mount_point(&p, &folder).unwrap();
+        assert_eq!(
+            fs::read_to_string(store(&p, &folder).join("mount-id")).unwrap(),
+            recorded
+        );
+        fs::remove_dir_all(&p.home_dir).unwrap();
+    }
+
+    #[test]
+    fn heal_restores_a_folder_and_its_deleted_parents_once() {
+        let (p, folder) = enrolled_but_deleted("heal");
+        fs::remove_dir(folder.parent().unwrap()).unwrap();
+        assert_eq!(heal_missing(&p).unwrap(), vec![folder.clone()]);
+        assert!(folder.is_dir());
+        assert_eq!(locked_count(&p).unwrap(), 1, "it stays locked");
+        assert!(
+            heal_missing(&p).unwrap().is_empty(),
+            "nothing left to repair"
+        );
+        fs::remove_dir_all(&p.home_dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_deleted_mid_removal_is_not_recreated() {
+        let (p, folder) = enrolled_but_deleted("midway");
+        fs::write(store(&p, &folder).join("restore-record"), b"2:2").unwrap();
+        let e = ensure_mount_point(&p, &folder).unwrap_err();
+        assert!(e.contains(".screenguard-restore-"), "{e}");
+        assert!(!folder.exists());
+        fs::remove_dir_all(&p.home_dir).unwrap();
+    }
+
+    #[test]
+    fn path_errors_name_the_real_problem() {
+        let (p, folder) = enrolled_but_deleted("messages");
+        let e = validate(&p, &folder, true).unwrap_err();
+        assert!(e.contains("doesn't exist"), "{e}");
+        let link = p.home_dir.join("Link");
+        std::os::unix::fs::symlink(folder.parent().unwrap(), &link).unwrap();
+        let e = validate(&p, &link.join("x"), false).unwrap_err();
+        assert!(e.contains("symbolic links"), "{e}");
+        fs::remove_dir_all(&p.home_dir).unwrap();
+    }
     #[test]
     fn import_verifier_reads_file_contents_and_extra_entries() {
         let work = Temp::new(&std::env::temp_dir()).unwrap();

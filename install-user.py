@@ -39,16 +39,25 @@ def main():
     release = Path(__file__).resolve().parent / "target/release/screenguard"
     binary = xdg_dir("XDG_DATA_HOME", ".local/share") / "screenguard-app/bin/screenguard"
     autostart = xdg_dir("XDG_CONFIG_HOME", ".config") / "autostart"
+    data = xdg_dir("XDG_DATA_HOME", ".local/share")
+    icon = data / "icons/hicolor/512x512/apps/beaucold.png"
+    launcher = data / "applications/beaucold.desktop"
     entry = autostart / "beaucold.desktop"
-    desktop = ("[Desktop Entry]\nType=Application\nName=BeauCold\n"
-               f"Exec=/usr/bin/env SCREENGUARD_LOGIN=1 {exec_argument(binary)} --gui\n"
-               "Terminal=false\n")
+    common = ("[Desktop Entry]\nType=Application\nName=BeauCold\n"
+              "Icon=beaucold\nStartupWMClass=beaucold\nTerminal=false\n")
+    desktop = common + f"Exec=/usr/bin/env SCREENGUARD_LOGIN=1 {exec_argument(binary)} --gui\n"
+    menu = (common + "Comment=Remote-access alerts and encrypted folders\n"
+            "Categories=Utility;Security;\n"
+            f"Exec={exec_argument(binary)} --gui\n")
     with release.open("rb") as source:
         atomic_install(binary, 0o755, lambda out: shutil.copyfileobj(source, out))
+    with (Path(__file__).resolve().parent / "assets/beaucold.png").open("rb") as source:
+        atomic_install(icon, 0o644, lambda out: shutil.copyfileobj(source, out))
     atomic_install(entry, 0o644, lambda out: out.write(desktop.encode()))
+    atomic_install(launcher, 0o644, lambda out: out.write(menu.encode()))
     # Remove the entry from before the rename so BeauCold does not start twice.
     (autostart / "screenguard-rust.desktop").unlink(missing_ok=True)
-    print(f"Installed {binary}\nSign-in entry {entry}")
+    print(f"Installed {binary}\nSign-in entry {entry}\nLauncher {launcher}\nIcon {icon}")
 
 
 if __name__ == "__main__":

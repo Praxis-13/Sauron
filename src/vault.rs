@@ -22,9 +22,11 @@ mod installer;
 pub use installer::{executable as gocryptfs_path, install_gocryptfs};
 pub mod face;
 mod overlay;
+mod reset;
 mod space;
 pub use overlay::{
-    change_password, managed, removal_paths, remove_encryption, retained_backup, unlocked_dirs,
+    change_password, heal_missing, managed, removal_paths, remove_encryption, retained_backup,
+    unlocked_dirs,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -42,6 +44,8 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// With `exists` false, trailing folders may be missing (a deleted protected folder,
+/// or its deleted parents); every folder that does exist must be a real directory.
 fn validate(p: &AppPaths, path: &Path, exists: bool) -> Result<PathBuf> {
     let rel = path
         .strip_prefix(&p.home_dir)
@@ -72,13 +76,17 @@ fn validate(p: &AppPaths, path: &Path, exists: bool) -> Result<PathBuf> {
         base.push(part);
         match fs::symlink_metadata(&base) {
             Ok(m) if m.is_dir() => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !exists && base == path => (),
-            _ => {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !exists => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(format!("This folder doesn't exist: {}", base.display()))
+            }
+            Ok(m) if m.file_type().is_symlink() => {
                 return Err(format!(
-                    "Choose an existing directory without symbolic links: {}",
+                    "Choose a folder without symbolic links: {}",
                     base.display()
                 ))
             }
+            _ => return Err(format!("Not a folder: {}", base.display())),
         }
     }
     for reserved in [&p.config_dir, &p.data_dir] {
@@ -520,12 +528,45 @@ fn audit_best_effort(
     }
 }
 
+/// Restore every encrypted folder as ordinary files and reset the vault.
+pub fn remove_all(p: &AppPaths, pass: &str) -> Result<String> {
+    let message = reset::remove_all(p, pass)?;
+    Ok(clear_face_password(p, message))
+}
+
+/// Permanently delete all encrypted storage, for a forgotten password.
+pub fn erase(p: &AppPaths) -> Result<String> {
+    let message = reset::erase(p)?;
+    Ok(clear_face_password(p, message))
+}
+
+/// A saved face-unlock password is useless once the vault is gone.
+fn clear_face_password(p: &AppPaths, message: String) -> String {
+    match face::forget(p) {
+        Err(e) if face::enrolled(p) => {
+            format!("{message} The saved face-unlock password could not be cleared: {e}")
+        }
+        _ => message,
+    }
+}
+
+/// Take the vault lock. A child process forked by another thread briefly
+/// shares an open lock until it starts its own program, so a lock that is busy
+/// only for that moment is retried for up to two seconds.
+fn exclusive(lock: &File) -> Result<()> {
+    for _ in 0..40 {
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err("Another vault operation is running.".into())
+}
+
 fn operation_lock(p: &AppPaths) -> Result<File> {
     private_tree(p)?;
     let lock = File::open(&p.vault_dir).map_err(err)?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("Another vault operation is running.".into());
-    }
+    exclusive(&lock)?;
     overlay::finish_password_change(p)?;
     Ok(lock)
 }

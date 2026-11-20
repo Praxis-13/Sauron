@@ -1,6 +1,6 @@
 [package]
 name = "beaucold"
-version = "0.2.1-alpha"
+version = "0.3.0-alpha"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"
@@ -22,3 +22,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 zeroize = ">=1.7, <1.9"
 # Verifies release signatures before an update is installed.
 ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["std"] }
+# Runs the YuNet face detector and SFace recognizer (pure Rust, no native libraries).
+tract-onnx = { version = "=0.21.19", default-features = false }
+# Stores the face-unlock password in the desktop keyring (Secret Service over D-Bus).
+secret-service = { version = "=4.0.0", default-features = false, features = ["rt-tokio-crypto-rust"] }

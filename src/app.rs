@@ -64,7 +64,13 @@ pub enum Msg {
     RuleLabel(String),
     SaveRule,
     CheckUpdates,
-    UpdatesChecked(Result<Option<beaucold::updates::Release>, String>),
+    /// Background check: on startup and every few hours. Stays quiet unless
+    /// a new release is found.
+    AutoCheckUpdates,
+    /// Result of a check; `true` when it ran in the background.
+    UpdatesChecked(bool, Result<Option<beaucold::updates::Release>, String>),
+    /// Close the update popup without installing.
+    UpdateLater,
     DownloadUpdate,
     UpdateDownloaded(Result<(), String>),
     InstallGocryptfs,
@@ -97,6 +103,12 @@ pub enum Msg {
     ShowActivity,
     /// Open the unlock sheet and start the face check straight away.
     QuickFace,
+    /// Ask to restore every folder and reset the vault.
+    RemoveAllPrompt,
+    /// Ask to erase all encrypted storage (forgotten password).
+    ErasePrompt,
+    EraseText(String),
+    Reset(Result<String, String>),
 }
 impl std::fmt::Debug for Msg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -112,6 +124,10 @@ enum Modal {
     Session(String),
     Program(String),
     Pass(Mode),
+    RemoveAll,
+    EraseVault,
+    /// A new release is available (details in `App::update_release`).
+    Update,
 }
 pub struct App {
     p: AppPaths,
@@ -141,6 +157,10 @@ pub struct App {
     update_status: String,
     update_busy: bool,
     update_release: Option<beaucold::updates::Release>,
+    /// Show the update popup once nothing else is on screen.
+    update_prompt: bool,
+    /// Build the person chose "Later" for; background checks don't ask again.
+    update_skipped: Option<u64>,
     helper_ready: bool,
     setup_pending: bool,
     face_enrolled: bool,
@@ -168,6 +188,8 @@ pub struct App {
     traffic_hover: bool,
     resizing: bool,
     window_size: Size,
+    /// What the person typed to confirm erasing the vault.
+    erase_confirm: String,
 }
 
 /// One line of the activity feed.
@@ -256,9 +278,35 @@ impl App {
         self.last_alert = Some(detail);
         self.flash = Some((detector, Instant::now()));
     }
+    /// What to show while the camera runs; the first time, the face models
+    /// download before the camera starts.
+    fn camera_prompt(&self, look: &str) -> String {
+        match vault::face::download_mb(&self.p) {
+            0 => look.to_string(),
+            mb => format!("Downloading the face models ({mb} MB, once), then: {look}"),
+        }
+    }
     fn refresh_vault(&mut self) {
+        if !self.busy {
+            self.heal();
+        }
         self.count = vault::count(&self.p);
         self.open_dirs = vault::unlocked_dirs(&self.p).unwrap_or_default();
+    }
+    /// Recreate protected folders that were deleted while locked, and say so.
+    fn heal(&mut self) {
+        let Ok(healed) = vault::heal_missing(&self.p) else {
+            return;
+        };
+        for path in healed {
+            let detail = format!(
+                "{} was deleted while locked, so BeauCold put it back. Your encrypted files are safe; unlock to open them.",
+                path.display()
+            );
+            self.entry(detail.clone());
+            self.log("folder_restored", &detail);
+            self.notice = detail;
+        }
     }
     fn is_alert(m: Option<&Modal>) -> bool {
         matches!(
@@ -315,6 +363,12 @@ impl App {
             if let Some(warning) = self.pending.pop_front() {
                 self.open(warning);
             }
+        }
+        if self.modal.is_none()
+            && std::mem::take(&mut self.update_prompt)
+            && self.update_release.is_some()
+        {
+            self.open(Modal::Update);
         }
     }
     fn directory_setup(&mut self) {
@@ -394,6 +448,8 @@ impl Application for App {
             update_status: String::new(),
             update_busy: false,
             update_release: None,
+            update_prompt: false,
+            update_skipped: None,
             helper_status,
             helper_ready,
             setup_pending: false,
@@ -441,7 +497,10 @@ impl Application for App {
             traffic_hover: false,
             resizing: false,
             window_size: Size::new(980., 640.),
+            erase_confirm: String::new(),
         };
+        // Repair deleted folders before anything shows the vault state.
+        app.refresh_vault();
         if let Err(e) = &app.count {
             app.error = e.clone();
             app.notice = e.clone();
@@ -455,7 +514,8 @@ impl Application for App {
         } else {
             Command::none()
         };
-        (app, startup)
+        let check = Command::perform(async {}, |_| Msg::AutoCheckUpdates);
+        (app, Command::batch([startup, check]))
     }
     fn title(&self) -> String {
         "BeauCold".into()
@@ -517,6 +577,7 @@ impl Application for App {
                 Subscription::none()
             },
             iced::time::every(Duration::from_millis(500)).map(|_| Msg::Tick),
+            iced::time::every(Duration::from_secs(6 * 60 * 60)).map(|_| Msg::AutoCheckUpdates),
             iced::event::listen_with(|e, _| match e {
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
@@ -574,26 +635,45 @@ impl Application for App {
                 self.update_busy = true;
                 self.update_release = None;
                 self.update_status = "Checking for updates…".into();
-                return Command::perform(
-                    async {
-                        tokio::task::spawn_blocking(beaucold::updates::check)
-                            .await
-                            .map_err(|e| e.to_string())?
-                    },
-                    Msg::UpdatesChecked,
-                );
+                return check_updates(false);
             }
-            Msg::UpdatesChecked(result) => {
+            Msg::AutoCheckUpdates => {
+                // Never interrupt a manual check or an install in progress.
+                if self.update_busy {
+                    return Command::none();
+                }
+                self.update_busy = true;
+                return check_updates(true);
+            }
+            Msg::UpdatesChecked(auto, result) => {
                 self.update_busy = false;
-                self.update_status = match result {
+                match result {
                     Ok(Some(release)) => {
-                        let message = format!("Version {} is available", release.version);
+                        self.update_status = format!("Version {} is available", release.version);
+                        let ask = !auto || self.update_skipped != Some(release.build);
                         self.update_release = Some(release);
-                        message
+                        if ask {
+                            if self.modal.is_none() {
+                                self.open(Modal::Update);
+                            } else if !matches!(self.modal, Some(Modal::Update)) {
+                                self.update_prompt = true;
+                            }
+                        }
                     }
-                    Ok(None) => "Up to date".into(),
-                    Err(error) => error,
-                };
+                    Ok(None) => {
+                        self.update_release = None;
+                        self.update_status = "Up to date".into();
+                    }
+                    // Background checks fail quietly (offline, local build…).
+                    Err(error) if !auto => self.update_status = error,
+                    Err(_) => {}
+                }
+            }
+            Msg::UpdateLater => {
+                if !self.update_busy {
+                    self.update_skipped = self.update_release.as_ref().map(|r| r.build);
+                    return self.update(Msg::Close);
+                }
             }
             Msg::DownloadUpdate => {
                 if self.busy || self.installing_helper || self.update_busy {
@@ -1074,7 +1154,7 @@ impl Application for App {
                 }
                 self.busy = true;
                 self.pass.zeroize();
-                self.error = "Look at your infrared camera.".into();
+                self.error = self.camera_prompt("Look at your infrared camera.");
                 let paths = self.p.clone();
                 let audit = self.audit.clone();
                 return Command::perform(
@@ -1094,7 +1174,7 @@ impl Application for App {
                 }
                 self.busy = true;
                 self.pass.zeroize();
-                self.error = "Look straight at your infrared camera.".into();
+                self.error = self.camera_prompt("Look straight at your infrared camera.");
                 let paths = self.p.clone();
                 return Command::perform(
                     async move {
@@ -1157,9 +1237,76 @@ impl Application for App {
                     Err(e) => self.error = e,
                 }
             }
+            Msg::RemoveAllPrompt => {
+                if !self.busy {
+                    self.open(Modal::RemoveAll);
+                }
+            }
+            Msg::ErasePrompt => {
+                if !self.busy {
+                    self.erase_confirm.clear();
+                    self.open(Modal::EraseVault);
+                }
+            }
+            Msg::EraseText(v) => self.erase_confirm = v,
+            Msg::Reset(result) => {
+                self.busy = false;
+                self.refresh_vault();
+                // Both operations rewrite the folder list on disk, even when they stop part-way.
+                if let Ok(saved) = Config::load(&self.p) {
+                    self.c.encrypt_dirs = saved.encrypt_dirs;
+                }
+                match result {
+                    Ok(message) => {
+                        self.log("vault_reset", &message);
+                        self.notice = message;
+                        self.erase_confirm.clear();
+                        self.next();
+                    }
+                    Err(error) => {
+                        self.log("vault_error", &error);
+                        self.error = error;
+                    }
+                }
+            }
             Msg::Confirm => {
                 if self.update_busy {
                     return Command::none();
+                }
+                if matches!(self.modal, Some(Modal::RemoveAll)) && !self.busy {
+                    if self.pass.is_empty() {
+                        self.error = "Enter your folder password.".into();
+                        return Command::none();
+                    }
+                    self.busy = true;
+                    self.error.clear();
+                    let paths = self.p.clone();
+                    let pass = std::mem::take(&mut self.pass);
+                    return Command::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || vault::remove_all(&paths, &pass))
+                                .await
+                                .map_err(|e| e.to_string())?
+                        },
+                        Msg::Reset,
+                    );
+                }
+                if matches!(self.modal, Some(Modal::EraseVault)) && !self.busy {
+                    if self.erase_confirm.trim() != "ERASE" {
+                        self.error = "Type ERASE in capitals to confirm.".into();
+                        return Command::none();
+                    }
+                    self.busy = true;
+                    self.error.clear();
+                    let paths = self.p.clone();
+                    return Command::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || vault::erase(&paths))
+                                .await
+                                .map_err(|e| e.to_string())?
+                        },
+                        Msg::Reset,
+                    );
                 }
                 if matches!(self.modal, Some(Modal::ForgetFace)) && !self.busy {
                     self.busy = true;
@@ -1188,7 +1335,7 @@ impl Application for App {
                     let paths = self.p.clone();
                     let pass = std::mem::take(&mut self.pass);
                     self.busy = true;
-                    self.error = "Look at your infrared camera.".into();
+                    self.error = self.camera_prompt("Look at your infrared camera.");
                     return Command::perform(
                         async move {
                             tokio::task::spawn_blocking(move || vault::face::enable(&paths, &pass))
@@ -1362,6 +1509,62 @@ mod tests {
     }
 
     #[test]
+    fn erase_waits_for_typed_confirmation_and_remove_all_needs_a_password() {
+        let home = std::env::temp_dir().join(format!(
+            "sg-reset-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir(&home).unwrap();
+        let paths = AppPaths::from_home(home.clone());
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Settings));
+        let _ = app.update(Msg::ErasePrompt);
+        assert!(matches!(app.modal, Some(Modal::EraseVault)));
+        let _ = app.update(Msg::EraseText("erase".into()));
+        let _ = app.update(Msg::Confirm);
+        assert!(!app.busy && app.error.contains("ERASE"));
+        let _ = app.update(Msg::EraseText("ERASE".into()));
+        let _ = app.update(Msg::Confirm);
+        assert!(app.busy, "typing ERASE starts the erase");
+        let _ = app.update(Msg::Reset(Ok("Vault erased.".into())));
+        assert!(!app.busy && app.modal.is_none() && app.erase_confirm.is_empty());
+
+        let _ = app.update(Msg::RemoveAllPrompt);
+        assert!(matches!(app.modal, Some(Modal::RemoveAll)));
+        let _ = app.update(Msg::Confirm);
+        assert!(!app.busy && !app.error.is_empty(), "a password is required");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn startup_puts_back_a_deleted_protected_folder() {
+        let home = std::env::temp_dir().join(format!(
+            "sg-heal-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let paths = AppPaths::from_home(home.clone());
+        let folder = home.join("Documents/very_secret_files_pls");
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(folder.as_os_str().as_encoded_bytes());
+        let store = paths.vault_dir.join(format!("sg-{digest:x}"));
+        std::fs::create_dir_all(store.join("cipher")).unwrap();
+        std::fs::set_permissions(
+            &paths.vault_dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::write(store.join("path"), folder.as_os_str().as_encoded_bytes()).unwrap();
+        std::fs::write(store.join("mount-id"), "1:1").unwrap();
+
+        let (app, _) = App::new((paths, Config::default(), Tab::Monitor));
+        assert!(folder.is_dir(), "the deleted folder is back");
+        assert!(app.feed.iter().any(|f| f.text.contains("put it back")));
+        assert_eq!(app.count, Ok(1));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn master_switch_keeps_selected_detectors_and_vault_preferences() {
         let home = std::env::temp_dir().join(format!(
             "sg-switch-{}-{}",
@@ -1381,4 +1584,16 @@ mod tests {
         assert!(Config::load(&app.p).unwrap().monitoring);
         std::fs::remove_dir_all(home).unwrap();
     }
+}
+
+/// Run an update check off the UI thread.
+fn check_updates(auto: bool) -> Command<Msg> {
+    Command::perform(
+        async {
+            tokio::task::spawn_blocking(beaucold::updates::check)
+                .await
+                .map_err(|e| e.to_string())?
+        },
+        move |result| Msg::UpdatesChecked(auto, result),
+    )
 }

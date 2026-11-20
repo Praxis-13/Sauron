@@ -1,0 +1,203 @@
+//! Reset the vault: restore every folder with the password, or erase all
+//! encrypted storage when the password is lost.
+use super::*;
+
+/// Every gocryptfs view BeauCold mounted (source tagged `sg-…`): (mount point, tag).
+fn our_mounts() -> Result<Vec<(PathBuf, String)>> {
+    let table = fs::read_to_string("/proc/self/mountinfo").map_err(err)?;
+    Ok(parse_mounts(&table))
+}
+
+fn parse_mounts(table: &str) -> Vec<(PathBuf, String)> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let point = line.split_whitespace().nth(4)?;
+            let mut tail = line.split_once(" - ")?.1.split_whitespace();
+            let (kind, source) = (tail.next()?, tail.next()?);
+            (kind == "fuse.gocryptfs" && source.starts_with("sg-")).then(|| {
+                let point = point
+                    .replace("\\040", " ")
+                    .replace("\\011", "\t")
+                    .replace("\\012", "\n")
+                    .replace("\\134", "\\");
+                (PathBuf::from(point), source.to_owned())
+            })
+        })
+        .collect()
+}
+
+fn forget_folders(p: &AppPaths) -> Result<()> {
+    let mut config = crate::config::Config::load(p).map_err(err)?;
+    config.encrypt_dirs.clear();
+    config.save_atomic(p).map_err(err)
+}
+
+/// Restore every encrypted folder as ordinary files, then forget the folder list.
+/// The password is checked on the first folder before anything changes.
+pub fn remove_all(p: &AppPaths, pass: &str) -> Result<String> {
+    if legacy_count(p)? > 0 {
+        return Err(
+            "Unlock your folders once to recover the older vault format, then try again.".into(),
+        );
+    }
+    let folders = if p.vault_dir.try_exists().map_err(err)? {
+        overlay::registered(p)?
+    } else {
+        Vec::new()
+    };
+    let total = folders.len();
+    for (done, path) in folders.iter().enumerate() {
+        overlay::remove_encryption(p, path, pass).map_err(|e| {
+            if done == 0 {
+                e
+            } else {
+                format!("{e} {done} of {total} folders were already restored.")
+            }
+        })?;
+    }
+    forget_folders(p)?;
+    Ok(match total {
+        0 => "No encrypted folders were set up. Your folder list is cleared.".into(),
+        1 => "Encryption removed. Your folder is back as normal files.".into(),
+        n => format!("Encryption removed from {n} folders. Your files are back as normal files."),
+    })
+}
+
+/// Permanently delete all encrypted storage, for when the password is lost.
+///
+/// Refuses while any folder is unlocked: its files are readable right now and
+/// erasing would destroy them. Original backups from setup are left alone.
+pub fn erase(p: &AppPaths) -> Result<String> {
+    erase_with(p, &our_mounts()?)?;
+    Ok("Vault erased. Folders that were encrypted are now empty; any original backups from setup are still in place.".into())
+}
+
+fn erase_with(p: &AppPaths, mounts: &[(PathBuf, String)]) -> Result<()> {
+    let vault = &p.vault_dir;
+    let m = match fs::symlink_metadata(vault) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return forget_folders(p),
+        Err(e) => return Err(err(e)),
+    };
+    // Never recursively delete through a link or someone else's directory.
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } {
+        return Err(format!("Unsafe vault storage at {}.", vault.display()));
+    }
+    let real = vault.canonicalize().map_err(err)?;
+    let (internal, open): (Vec<_>, Vec<_>) = mounts
+        .iter()
+        .partition(|(point, _)| point.starts_with(&real));
+    if !open.is_empty() {
+        let names: Vec<String> = open.iter().map(|(p, _)| p.display().to_string()).collect();
+        return Err(format!(
+            "Lock your folders first: {} {} unlocked. Erasing would delete files you can open right now, so copy them elsewhere or use Remove all encryption.",
+            names.join(", "),
+            if names.len() == 1 { "is" } else { "are" }
+        ));
+    }
+    let lock = File::open(vault).map_err(err)?;
+    exclusive(&lock)?;
+    for (point, tag) in internal {
+        overlay::unmount(point, tag)?;
+    }
+    removable_tree(vault)?;
+    // Move the whole store aside first, so an interruption never leaves a half-deleted vault.
+    let doomed = p.data_dir.join(format!(".vault-erased-{}", unique()));
+    fs::rename(vault, &doomed).map_err(err)?;
+    sync_dir(&p.data_dir)?;
+    drop(lock);
+    forget_folders(p)?;
+    remove_staged_tree(&doomed).map_err(|e| {
+        format!(
+            "Vault erased, but {} could not be fully deleted: {e}",
+            doomed.display()
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn home(label: &str) -> AppPaths {
+        let home = std::env::temp_dir().join(format!("bc-reset-{label}-{}", unique()));
+        fs::create_dir_all(&home).unwrap();
+        AppPaths::from_home(home)
+    }
+
+    #[test]
+    fn finds_only_beaucold_gocryptfs_mounts() {
+        let table = "\
+36 25 0:31 / /home/u/Private rw - fuse.gocryptfs sg-ab12 rw
+37 25 0:32 / /home/u/My\\040Files rw - fuse.gocryptfs sg-cd34 rw
+38 25 0:33 / /home/u/Other rw - fuse.gocryptfs someone-else rw
+39 25 0:34 / /mnt rw - ext4 /dev/sda1 rw";
+        assert_eq!(
+            parse_mounts(table),
+            vec![
+                (PathBuf::from("/home/u/Private"), "sg-ab12".into()),
+                (PathBuf::from("/home/u/My Files"), "sg-cd34".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn erase_deletes_storage_and_folder_list_but_keeps_folders() {
+        let p = home("erase");
+        let folder = p.home_dir.join("Private");
+        fs::create_dir(&folder).unwrap();
+        private_tree(&p).unwrap();
+        let store = p.vault_dir.join("sg-1234");
+        fs::create_dir_all(store.join("cipher")).unwrap();
+        fs::write(store.join("cipher/gocryptfs.conf"), b"conf").unwrap();
+        fs::create_dir_all(p.vault_dir.join(".import-1")).unwrap();
+        let mut config = crate::config::Config::default();
+        config.encrypt_dirs = vec![folder.clone()];
+        config.save_atomic(&p).unwrap();
+
+        erase_with(&p, &[]).unwrap();
+
+        assert!(!p.vault_dir.exists());
+        assert!(folder.is_dir(), "the folder itself stays");
+        assert!(crate::config::Config::load(&p)
+            .unwrap()
+            .encrypt_dirs
+            .is_empty());
+        let leftovers: Vec<_> = fs::read_dir(&p.data_dir).unwrap().collect();
+        assert!(leftovers.iter().all(|e| !e
+            .as_ref()
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".vault-erased")));
+        // Erasing again, with nothing left, only clears the folder list.
+        erase_with(&p, &[]).unwrap();
+        fs::remove_dir_all(&p.home_dir).unwrap();
+    }
+
+    #[test]
+    fn erase_refuses_while_a_folder_is_unlocked() {
+        let p = home("open");
+        private_tree(&p).unwrap();
+        fs::write(p.vault_dir.join("keep"), b"x").unwrap();
+        let open = [(p.home_dir.join("Private"), "sg-1".to_string())];
+        let e = erase_with(&p, &open).unwrap_err();
+        assert!(e.contains("Lock your folders first"), "{e}");
+        assert!(p.vault_dir.join("keep").exists());
+        fs::remove_dir_all(&p.home_dir).unwrap();
+    }
+
+    #[test]
+    fn erase_refuses_a_linked_vault() {
+        let p = home("link");
+        let elsewhere = p.home_dir.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("precious"), b"x").unwrap();
+        fs::create_dir_all(&p.data_dir).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &p.vault_dir).unwrap();
+        assert!(erase_with(&p, &[]).is_err());
+        assert!(elsewhere.join("precious").exists());
+        fs::remove_dir_all(&p.home_dir).unwrap();
+    }
+}

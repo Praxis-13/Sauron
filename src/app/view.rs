@@ -840,6 +840,7 @@ impl App {
         for (i, dir) in self.c.encrypt_dirs.iter().enumerate() {
             let is_managed = managed[i];
             let open = self.open_dirs.contains(dir);
+            let missing = is_managed && !open && !dir.exists();
             let (glyph, glyph_color, status, status_color, bg) = if !is_managed {
                 (
                     Icon::Folder,
@@ -847,6 +848,14 @@ impl App {
                     "Not protected yet",
                     k.warning,
                     Color::TRANSPARENT,
+                )
+            } else if missing {
+                (
+                    Icon::AlertCircle,
+                    k.warning,
+                    "Folder missing",
+                    k.warning,
+                    k.tint(k.warning),
                 )
             } else if open {
                 (
@@ -872,6 +881,13 @@ impl App {
             };
             let middle: El = if op.is_some() {
                 self.working_bar(k)
+            } else if missing {
+                label(
+                    "The folder was deleted, but its encrypted files are safe. Unlocking or removing encryption brings it back.",
+                    11,
+                    k.secondary,
+                )
+                .into()
             } else {
                 fill_w().into()
             };
@@ -1184,6 +1200,37 @@ impl App {
                     )
                     .into(),
                 ),
+                setting(
+                    k,
+                    "Remove all encryption",
+                    Some(
+                        "Turns every encrypted folder back into normal files. Needs your password."
+                            .into(),
+                    ),
+                    btn(
+                        k,
+                        Btn::Push,
+                        Some(Icon::LockOpen),
+                        "Remove all…",
+                        (any_managed && self.helper_ready && !self.busy)
+                            .then_some(Msg::RemoveAllPrompt),
+                    )
+                    .into(),
+                ),
+                setting(
+                    k,
+                    "Erase vault",
+                    Some("Forgot your password? Deletes all encrypted files for good.".into()),
+                    btn(
+                        k,
+                        Btn::Destructive,
+                        Some(Icon::Trash),
+                        "Erase…",
+                        ((any_managed || self.count != Ok(0)) && !self.busy)
+                            .then_some(Msg::ErasePrompt),
+                    )
+                    .into(),
+                ),
             ],
         );
 
@@ -1486,6 +1533,18 @@ impl App {
                         (!self.busy).then_some(Msg::FaceUnlock),
                     ));
                 }
+                if mode.decrypting() {
+                    body = body.push(
+                        btn(
+                            k,
+                            Btn::Plain,
+                            None,
+                            "Forgot your password?",
+                            (!self.busy).then_some(Msg::ErasePrompt),
+                        )
+                        .padding([0, 0]),
+                    );
+                }
                 if *mode == Mode::Encrypt
                     && (self.c.encrypt_dirs.is_empty() || self.needs_passphrase(*mode))
                 {
@@ -1561,6 +1620,163 @@ impl App {
                         ),
                         (confirm, Btn::Primary, Msg::Confirm),
                     ))
+                    .into();
+            }
+            Modal::RemoveAll => {
+                let folders = self
+                    .c
+                    .encrypt_dirs
+                    .iter()
+                    .filter(|d| vault::managed(&self.p, d))
+                    .count();
+                body = body
+                    .push(row![icon(Icon::LockOpen, 22).style(k.accent), title("Remove all encryption?")]
+                        .spacing(8)
+                        .align_items(Alignment::Center))
+                    .push(para(&format!(
+                        "BeauCold restores {} as normal, unencrypted files at {} usual place, checks every copy, then deletes the encrypted storage and clears your folder list and saved face-unlock password.",
+                        if folders == 1 { "your encrypted folder".to_string() } else { format!("all {folders} encrypted folders") },
+                        if folders == 1 { "its" } else { "their" },
+                    )))
+                    .push(para("Close apps using these folders first. There has to be enough free space for a full copy. Original backups from setup stay where they are."))
+                    .push(self.secret(k, "Folder password", &self.pass, Msg::Pass));
+                if self.busy {
+                    body = body.push(
+                        row![
+                            container(self.working_bar(k)).width(Length::Fill),
+                            label("Restoring your files…", 12, k.secondary),
+                        ]
+                        .spacing(10)
+                        .align_items(Alignment::Center),
+                    );
+                }
+                if !self.error.is_empty() {
+                    body = body.push(label(&self.error, 12, k.danger));
+                }
+                return body
+                    .push(self.buttons(
+                        k,
+                        ("Cancel", Msg::Close),
+                        ("Remove all encryption", Btn::Destructive, Msg::Confirm),
+                    ))
+                    .into();
+            }
+            Modal::EraseVault => {
+                let mut confirm = field(k, "Type ERASE to confirm", &self.erase_confirm);
+                if !self.busy {
+                    confirm = confirm.on_input(Msg::EraseText).on_submit(Msg::Confirm);
+                }
+                body = body
+                    .push(row![icon(Icon::AlertTriangle, 22).style(k.danger), title("Erase the vault?")]
+                        .spacing(8)
+                        .align_items(Alignment::Center))
+                    .push(label("This permanently deletes every encrypted file. Nobody can get them back, not even with the password.", 13, k.danger))
+                    .push(para("Use this only if you forgot your password. Your folders stay in place but become empty, and your folder list and saved face-unlock password are cleared. Original backups from setup are kept."))
+                    .push(para("If a folder is unlocked right now, copy its files somewhere else first. BeauCold won't erase while a folder is open."))
+                    .push(confirm);
+                if !self.error.is_empty() {
+                    body = body.push(label(&self.error, 12, k.danger));
+                }
+                let ready = self.erase_confirm.trim() == "ERASE" && !self.busy;
+                return body
+                    .push(
+                        row![
+                            fill_w(),
+                            btn(
+                                k,
+                                Btn::Push,
+                                None,
+                                "Cancel",
+                                (!self.busy).then_some(Msg::Close)
+                            ),
+                            btn(
+                                k,
+                                Btn::Destructive,
+                                Some(Icon::Trash),
+                                if self.busy {
+                                    "Erasing…"
+                                } else {
+                                    "Erase vault"
+                                },
+                                ready.then_some(Msg::Confirm)
+                            ),
+                        ]
+                        .spacing(8),
+                    )
+                    .into();
+            }
+            Modal::Update => {
+                let (version, notes) = self
+                    .update_release
+                    .as_ref()
+                    .map(|r| (r.version.as_str(), r.notes.as_slice()))
+                    .unwrap_or_default();
+                body = body
+                    .push(row![icon(Icon::Download, 22).style(k.accent), title("Update available")]
+                        .spacing(8)
+                        .align_items(Alignment::Center))
+                    .push(para(&format!(
+                        "BeauCold {version} is ready to install. You have {}. The download is checked against the release signature before anything changes.",
+                        beaucold::updates::installed()
+                    )))
+                    .push(hline(k))
+                    .push(strong("What's new", 13, k.text));
+                let mut changes = Column::new().spacing(6);
+                if notes.is_empty() {
+                    changes = changes.push(para("No release notes for this version yet."));
+                }
+                for note in notes {
+                    changes = changes.push(
+                        row![label("•", 12, k.secondary), label(note, 12, k.text)].spacing(6),
+                    );
+                }
+                body = body.push(
+                    container(changes)
+                        .width(Length::Fill)
+                        .padding([10, 12])
+                        .style(boxed(k.window, k.separator, 0.5, 8.)),
+                );
+                if self.update_busy {
+                    body = body.push(
+                        row![
+                            container(self.working_bar(k)).width(Length::Fill),
+                            label(&self.update_status, 12, k.secondary),
+                        ]
+                        .spacing(10)
+                        .align_items(Alignment::Center),
+                    );
+                } else if self.update_release.is_some()
+                    && !self.update_status.starts_with("Version ")
+                {
+                    // The last install attempt failed; say why.
+                    body = body.push(label(&self.update_status, 12, k.danger));
+                }
+                let idle = !self.busy && !self.installing_helper && !self.update_busy;
+                return body
+                    .push(
+                        row![
+                            fill_w(),
+                            btn(
+                                k,
+                                Btn::Push,
+                                None,
+                                "Later",
+                                idle.then_some(Msg::UpdateLater)
+                            ),
+                            btn(
+                                k,
+                                Btn::Primary,
+                                Some(Icon::Download),
+                                if self.update_busy {
+                                    "Installing…"
+                                } else {
+                                    "Install and restart"
+                                },
+                                idle.then_some(Msg::DownloadUpdate)
+                            ),
+                        ]
+                        .spacing(8),
+                    )
                     .into();
             }
             Modal::Threat(..) | Modal::Session(_) | Modal::Program(_) => {}

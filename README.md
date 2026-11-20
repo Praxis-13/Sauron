@@ -71,12 +71,14 @@ BeauCold has no "trusted" list on purpose. Every new sign of being watched gets 
 - Powered by [gocryptfs](https://github.com/rfjakob/gocryptfs). Your folder stays at its usual path (e.g. `~/Private`). Unlock to mount it, lock to unmount it.
 - The first import is **verified with checksums** before your original folder is swapped out.
 - Change the password for all folders at once, remove encryption from any single folder, and safely resume after an interruption.
+- **Start over:** *Remove all encryption* turns every folder back into normal files with your password; *Erase vault* deletes everything if you forgot it (after you type ERASE, and never while a folder is unlocked).
 - Checks for free space before starting.
 - Can install gocryptfs for you into your home folder (Ubuntu/Debian). On other distributions, install it with your package manager.
 - A failed first import cleans up after itself, so no hidden encrypted copy is left eating disk space.
 
 ### 🙂 Face unlock (optional)
 - Enroll your face with an **infrared camera**. On a match, BeauCold fetches your folder password from your desktop keyring.
+- Runs entirely inside BeauCold (YuNet and SFace models, no Python or OpenCV). The models download once on first use and must match checksums built into the signed release.
 - Purely a convenience. Your normal password always works.
 
 ### 🔄 Signed updates
@@ -102,7 +104,7 @@ BeauCold has no "trusted" list on purpose. Every new sign of being watched gets 
 - Linux **x86_64** with a graphical desktop
 - For encrypted folders: `gocryptfs` (BeauCold can install it for you), `rsync`, and FUSE (`/dev/fuse` plus `fusermount3` or `fusermount`)
 - For updates: `curl`
-- For face unlock: an infrared camera, `python3-secretstorage`, and an OpenCV environment with the YuNet and SFace models under `~/.local/share/beaucold-face`
+- For face unlock: an infrared camera and a desktop keyring (Secret Service). Nothing else to install; the recognition models (about 38 MB) are downloaded once and checked against checksums built into BeauCold
 
 ### Option 1: download a release
 Grab the latest `screenguard-linux-x86_64.tar.gz` and its `SHA256SUMS` from the [Releases page](https://github.com/SolarianDuck/NoTrustDefender/releases), then:
@@ -175,18 +177,6 @@ The window follows macOS conventions: a sidebar, grouped settings, and its own t
 
 **Back up the whole `vault/` folder** (including every `cipher/gocryptfs.conf`). Without it, your encrypted files can't be recovered.
 
----
-
-## ⚠️ Honest security notes
-
-- **BeauCold detects, it doesn't block.** It tells you someone is connected; ending that connection is up to you.
-- **Coverage depends on what your account can read.** If the system hides `/proc/net/tcp`, the x11vnc log, or other users' programs (`/proc` mounted with `hidepid`), the app shows a "limited coverage" warning instead of pretending all is well.
-- **Program detection goes by name.** A renamed or custom-built tool, or a screen capture with no network connection, can slip past it.
-- **The first import keeps a plaintext backup** of your original folder until you delete it yourself. Check your encrypted folder, then remove the backup (and empty the trash).
-- **There is no forgotten-password reset.** Lose the password, lose the files.
-- **Face unlock is convenience, not extra security.** Anything that can read your unlocked keyring can read the saved password.
-- **A root user can still see everything.** No user-level tool can stop an administrator with full control of the machine. BeauCold's job is to make sure you *know*.
-
 For the full details on encrypted folders, see [VAULT.md](VAULT.md).
 
 ---
@@ -255,7 +245,7 @@ The publish job refuses to run without both, and checks that they belong togethe
 
 ## 📄 License
 
-BeauCold is released under the [MIT License](LICENSE). Its interface icons come from [Tabler Icons](https://tabler.io/icons), also MIT licensed ([license](assets/icons/LICENSE)).
+BeauCold is released under the [MIT License](LICENSE). Its interface icons come from [Tabler Icons](https://tabler.io/icons), also MIT licensed ([license](assets/icons/LICENSE)). Face unlock downloads its models from [OpenCV's model zoo](https://github.com/opencv/opencv_zoo): YuNet (MIT) and SFace (Apache 2.0).
 
 You're free to use, modify, and share the code, in any project, as long as you **keep the copyright notice crediting SolarianDuck and the BeauCold contributors**. That's all we ask. 🙌
 

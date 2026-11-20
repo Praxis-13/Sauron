@@ -446,17 +446,33 @@ fn face_unlock_keyring_roundtrip() {
     assert_eq!(std::env::var_os("HOME").as_ref(), Some(&test_home));
     let p = AppPaths::from_home(test_home.into());
     let face = p.face_dir.clone();
-    let python = face.join("venv/bin/python");
-    fs::create_dir_all(python.parent().unwrap()).unwrap();
     // Simulate only the camera. The keyring and gocryptfs are real.
-    let camera = r#"#!/bin/sh
-if [ "$4" = enroll ]; then printf 'test profile' > "$BEAUCOLD_FACE_DIR/face.npy"; fi
-"#;
-    fs::write(&python, camera).unwrap();
-    fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
-    vault::face::enroll(&p).unwrap();
+    fn profile() -> Vec<f32> {
+        let mut v = vec![0f32; 128];
+        v[0] = 1.;
+        v
+    }
+    fn enroll(_: &AppPaths) -> Result<Vec<f32>, String> {
+        Ok(profile())
+    }
+    fn matches(_: &AppPaths, _: &[f32]) -> Result<(), String> {
+        Ok(())
+    }
+    fn refuses(_: &AppPaths, _: &[f32]) -> Result<(), String> {
+        Err("Face did not match across three usable exposures.".into())
+    }
+    let seen = vault::face::Eyes {
+        enroll,
+        verify: matches,
+    };
+    let stranger = vault::face::Eyes {
+        enroll,
+        verify: refuses,
+    };
+    vault::face::enroll_with(&p, &seen).unwrap();
     assert!(vault::face::enrolled(&p));
-    assert!(vault::face::enroll(&p).is_err());
+    assert!(vault::face::enroll_with(&p, &seen).is_err());
+    let enrolled = fs::read(face.join("face.npy")).unwrap();
 
     vault::install_gocryptfs(&p).unwrap();
     let dir = p.home_dir.join("face-roundtrip");
@@ -468,30 +484,34 @@ if [ "$4" = enroll ]; then printf 'test profile' > "$BEAUCOLD_FACE_DIR/face.npy"
     };
     lock("test password");
 
-    assert!(vault::face::enable(&p, "incorrect").is_err());
-    vault::face::enable(&p, "test password").unwrap();
-    fs::write(&python, "#!/bin/sh\nexit 1\n").unwrap();
-    assert!(vault::face::unlock(&p, None).is_err());
+    assert!(vault::face::enable_with(&p, "incorrect", &seen).is_err());
+    vault::face::enable_with(&p, "test password", &seen).unwrap();
+    assert!(vault::face::unlock_with(&p, None, &stranger).is_err());
     assert_eq!(vault::count(&p), Ok(1));
-    fs::write(&python, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::write(face.join("face.npy"), b"different profile").unwrap();
-    assert!(vault::face::unlock(&p, None).is_err());
-    fs::write(face.join("face.npy"), b"test profile").unwrap();
-    assert!(vault::face::unlock(&p, None).unwrap().decrypted);
+    // A different (valid) profile no longer matches the saved binding.
+    let mut other = profile();
+    other.swap(0, 1);
+    fs::write(
+        face.join("face.npy"),
+        beaucold::face::npy::encode_vector(&other),
+    )
+    .unwrap();
+    assert!(vault::face::unlock_with(&p, None, &seen).is_err());
+    fs::write(face.join("face.npy"), &enrolled).unwrap();
+    assert!(vault::face::unlock_with(&p, None, &seen).unwrap().decrypted);
     assert_eq!(fs::read(dir.join("document")).unwrap(), b"latest");
     lock("");
     vault::face::forget(&p).unwrap();
-    assert!(vault::face::unlock(&p, None).is_err());
-    vault::face::enable(&p, "test password").unwrap();
+    assert!(vault::face::unlock_with(&p, None, &seen).is_err());
+    vault::face::enable_with(&p, "test password", &seen).unwrap();
     vault::face::forget_face(&p).unwrap();
     assert!(!vault::face::enrolled(&p));
-    assert!(vault::face::unlock(&p, None).is_err());
-    fs::write(&python, camera).unwrap();
-    vault::face::enroll(&p).unwrap();
-    // Even an identical new test profile needs fresh keyring authorization.
-    assert!(vault::face::unlock(&p, None).is_err());
-    vault::face::enable(&p, "test password").unwrap();
-    assert!(vault::face::unlock(&p, None).unwrap().decrypted);
+    assert!(vault::face::unlock_with(&p, None, &seen).is_err());
+    vault::face::enroll_with(&p, &seen).unwrap();
+    // Even an identical new profile needs fresh keyring authorization.
+    assert!(vault::face::unlock_with(&p, None, &seen).is_err());
+    vault::face::enable_with(&p, "test password", &seen).unwrap();
+    assert!(vault::face::unlock_with(&p, None, &seen).unwrap().decrypted);
     lock("");
     assert_eq!(vault::count(&p), Ok(1));
 }
