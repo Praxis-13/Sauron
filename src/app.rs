@@ -53,6 +53,9 @@ pub enum Msg {
     Done(Result<VaultOutcome, String>),
     Path(String),
     Add,
+    /// Open the desktop's folder chooser to pick a folder to protect.
+    ChooseFolder,
+    FolderChosen(Result<Option<String>, String>),
     Remove(usize),
     ReviewBackup(PathBuf),
     BackupOpened(Result<(), String>),
@@ -101,6 +104,9 @@ pub enum Msg {
     Ack,
     /// Close an alert and show the activity feed.
     ShowActivity,
+    /// The alert window closed: whether to show the activity feed, or why it
+    /// could not open.
+    AlertClosed(Result<bool, String>),
     /// Open the unlock sheet and start the face check straight away.
     QuickFace,
     /// Ask to restore every folder and reset the vault.
@@ -147,7 +153,12 @@ pub struct App {
     rule_port: String,
     rule_label: String,
     feed: VecDeque<FeedItem>,
+    /// Alerts waiting for the alert window (or the in-app sheet).
     pending: VecDeque<Modal>,
+    /// The alert shown in its own window right now.
+    alert: Option<Modal>,
+    /// The alert window can't open here, so alerts use the in-app sheet.
+    alert_window_failed: bool,
     modal: Option<Modal>,
     opened: Instant,
     pass: Zeroizing<String>,
@@ -164,6 +175,13 @@ pub struct App {
     helper_ready: bool,
     setup_pending: bool,
     face_enrolled: bool,
+    /// The infrared camera is connected and switched on. Checked while a
+    /// face sheet is open.
+    camera_on: bool,
+    /// A running face check is waiting for the camera to be shown.
+    camera_hidden: bool,
+    /// The folder chooser is open.
+    choosing_folder: bool,
     current_password: Zeroizing<String>,
     busy: bool,
     dir: String,
@@ -308,10 +326,92 @@ impl App {
             self.notice = detail;
         }
     }
+    /// Sheets that offer the face check, where a switched-off camera matters.
+    fn uses_camera(m: Option<&Modal>) -> bool {
+        matches!(m, Some(Modal::FaceSettings))
+            || matches!(m, Some(Modal::Pass(mode)) if mode.decrypting())
+    }
     fn is_alert(m: Option<&Modal>) -> bool {
         matches!(
             m,
             Some(Modal::Threat(..) | Modal::Session(_) | Modal::Program(_))
+        )
+    }
+    /// Title and details of an alert, for its window or the in-app sheet.
+    fn alert_text(&self, m: &Modal) -> Option<(String, String)> {
+        Some(match m {
+            Modal::Threat(peer, time) => {
+                let endpoint = if peer.remote == 0 {
+                    format!("{} (server log)", peer.ip)
+                } else {
+                    std::net::SocketAddr::new(peer.ip, peer.remote).to_string()
+                };
+                let title = if peer.remote == 0 {
+                    "A VNC viewer connected"
+                } else if peer.outbound {
+                    "Your screen may be sent to someone"
+                } else {
+                    "Someone connected to your computer"
+                };
+                let rule = if peer.remote != 0 {
+                    self.c.custom_ports.get(&peer.local).cloned()
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| peer.protocol.into());
+                let port = if peer.remote == 0 {
+                    String::new()
+                } else {
+                    format!(" · local port {}", peer.local)
+                };
+                (
+                    title.into(),
+                    format!("{rule} · {endpoint}{port}\nDetected {time}"),
+                )
+            }
+            Modal::Session(detail) => ("Someone signed in remotely".into(), detail.clone()),
+            Modal::Program(detail) => (
+                "Someone may be able to see your screen".into(),
+                detail.clone(),
+            ),
+            _ => return None,
+        })
+    }
+    /// Show an alert in front of everything, in its own window. One window at
+    /// a time; later alerts wait their turn.
+    fn raise(&mut self, m: Modal) -> Command<Msg> {
+        let busy = if self.alert_window_failed {
+            self.modal.is_some()
+        } else {
+            self.alert.is_some()
+        };
+        if busy {
+            let repeat = matches!(&m, Modal::Threat(peer, _)
+                if self.pending.iter().any(|q| matches!(q, Modal::Threat(p, _) if p == peer)));
+            if !repeat && self.pending.len() < 128 {
+                self.pending.push_back(m);
+            }
+            return Command::none();
+        }
+        if self.alert_window_failed {
+            self.open(m);
+            return Command::none();
+        }
+        let Some((title, detail)) = self.alert_text(&m) else {
+            return Command::none();
+        };
+        self.alert = Some(m);
+        let dark = Colors::new(self.appearance()).dark;
+        Command::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let program = std::env::current_exe().map_err(|e| e.to_string())?;
+                    crate::popup::show(&program, dark, &title, &detail)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            },
+            Msg::AlertClosed,
         )
     }
     /// Whether anything on screen is moving. Animations only run while the
@@ -340,6 +440,9 @@ impl App {
         if matches!(m, Modal::FaceSettings) {
             self.face_enrolled = vault::face::enrolled(&self.p);
         }
+        if Self::uses_camera(Some(&m)) {
+            self.camera_on = vault::face::camera_on();
+        }
         self.current_password.zeroize();
         self.pass.zeroize();
         self.again.zeroize();
@@ -359,7 +462,7 @@ impl App {
                 return;
             }
         }
-        if self.c.auto_alert_modal {
+        if self.c.auto_alert_modal && self.alert_window_failed {
             if let Some(warning) = self.pending.pop_front() {
                 self.open(warning);
             }
@@ -454,6 +557,9 @@ impl Application for App {
             helper_ready,
             setup_pending: false,
             face_enrolled,
+            camera_on: true,
+            choosing_folder: false,
+            camera_hidden: false,
             current_password: Zeroizing::default(),
             installing_helper: false,
             vnc_log,
@@ -477,6 +583,8 @@ impl Application for App {
             rule_label: String::new(),
             feed: VecDeque::new(),
             pending: VecDeque::new(),
+            alert: None,
+            alert_window_failed: false,
             opened: Instant::now(),
             pass: Zeroizing::default(),
             again: Zeroizing::default(),
@@ -846,6 +954,34 @@ impl Application for App {
                 self.dir_error.clear();
                 self.dir = s;
             }
+            Msg::ChooseFolder => {
+                if self.choosing_folder || self.busy {
+                    return Command::none();
+                }
+                self.choosing_folder = true;
+                self.dir_error.clear();
+                let home = self.p.home_dir.clone();
+                return Command::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || crate::picker::choose_folder(&home))
+                            .await
+                            .map_err(|e| e.to_string())?
+                    },
+                    Msg::FolderChosen,
+                );
+            }
+            Msg::FolderChosen(result) => {
+                self.choosing_folder = false;
+                match result {
+                    // Adding checks the folder exactly as a typed path is checked.
+                    Ok(Some(path)) => {
+                        self.dir = path;
+                        return self.update(Msg::Add);
+                    }
+                    Ok(None) => (),
+                    Err(e) => self.dir_error = e,
+                }
+            }
             Msg::Add => match vault::add_path(&self.p, &self.dir, &self.c.encrypt_dirs) {
                 Ok(p) => {
                     self.c.encrypt_dirs.push(p);
@@ -931,6 +1067,7 @@ impl Application for App {
                     let previous = std::mem::replace(&mut self.sessions, current);
                     let fresh: Vec<_> = self.sessions.difference(&previous).cloned().collect();
                     let mut notifications = Vec::new();
+                    let mut windows = Vec::new();
                     for id in fresh {
                         let detail = format!("logind reports an active remote session for your account (session {id}).");
                         self.alert(detail.clone(), Detector::Sessions);
@@ -939,14 +1076,11 @@ impl Application for App {
                             if !self.focused {
                                 notifications.push(detail.clone());
                             }
-                            if self.modal.is_none() {
-                                self.open(Modal::Session(detail));
-                            } else if self.pending.len() < 128 {
-                                self.pending.push_back(Modal::Session(detail));
-                            }
+                            windows.push(self.raise(Modal::Session(detail)));
                         }
                     }
-                    return notify(notifications);
+                    windows.push(notify(notifications));
+                    return Command::batch(windows);
                 }
             }
             Msg::Processes(generation, result) => {
@@ -990,6 +1124,7 @@ impl Application for App {
                 }
                 let fresh: Vec<_> = self.sharers.difference(&previous).cloned().collect();
                 let mut notifications = Vec::new();
+                let mut windows = Vec::new();
                 for sharer in fresh {
                     let detail = sharer.detail();
                     self.alert(detail.clone(), Detector::Programs);
@@ -998,19 +1133,25 @@ impl Application for App {
                         if !self.focused {
                             notifications.push(detail.clone());
                         }
-                        if self.modal.is_none() {
-                            self.open(Modal::Program(detail));
-                        } else if self.pending.len() < 128 {
-                            self.pending.push_back(Modal::Program(detail));
-                        }
+                        windows.push(self.raise(Modal::Program(detail)));
                     }
                 }
-                return notify(notifications);
+                windows.push(notify(notifications));
+                return Command::batch(windows);
             }
             Msg::Tick => {
                 self.ticks = self.ticks.wrapping_add(1);
+                // A face check in progress may be waiting for a hidden camera.
+                self.camera_hidden = self.busy
+                    && Self::uses_camera(self.modal.as_ref())
+                    && vault::face::camera_hidden();
                 if self.ticks % 4 == 0 {
                     self.refresh_vault();
+                    // Notice the camera being switched on or off while a face
+                    // sheet is open (never while the camera is in use).
+                    if !self.busy && Self::uses_camera(self.modal.as_ref()) {
+                        self.camera_on = vault::face::camera_on();
+                    }
                 }
                 if self
                     .flash
@@ -1037,6 +1178,7 @@ impl Application for App {
                     }
                 }
                 let mut notifications = Vec::new();
+                let mut windows = Vec::new();
                 for peer in peers {
                     let time = chrono::Local::now().format("%F  %T").to_string();
                     let mut detail = peer.detail();
@@ -1051,19 +1193,11 @@ impl Application for App {
                         notifications.push(detail);
                     }
                     if self.c.auto_alert_modal {
-                        if self.modal.is_none() {
-                            self.open(Modal::Threat(peer, time))
-                        } else if self.pending.len() < 128
-                            && !self
-                                .pending
-                                .iter()
-                                .any(|m| matches!(m, Modal::Threat(p, _) if p == &peer))
-                        {
-                            self.pending.push_back(Modal::Threat(peer, time))
-                        }
+                        windows.push(self.raise(Modal::Threat(peer, time)));
                     }
                 }
-                return notify(notifications);
+                windows.push(notify(notifications));
+                return Command::batch(windows);
             }
             Msg::Simulate => {
                 let peer = Peer {
@@ -1075,10 +1209,10 @@ impl Application for App {
                     outbound: false,
                 };
                 self.alert(format!("Test alert · {}", peer.detail()), Detector::Vnc);
-                self.open(Modal::Threat(
+                return self.raise(Modal::Threat(
                     peer,
                     chrono::Local::now().format("%F  %T").to_string(),
-                ))
+                ));
             }
             Msg::Clear => self.feed.clear(),
             Msg::Close => {
@@ -1096,10 +1230,46 @@ impl Application for App {
                 self.tab_changed = Instant::now();
                 return self.update(Msg::Close);
             }
+            Msg::AlertClosed(result) => {
+                let shown = self.alert.take();
+                let mut commands = Vec::new();
+                match result {
+                    Ok(show) => {
+                        if self.pending.is_empty() {
+                            self.unseen = 0;
+                        }
+                        if show {
+                            self.tab = Tab::Monitor;
+                            self.tab_changed = Instant::now();
+                            self.focused = true;
+                            commands.push(iced::window::minimize(iced::window::Id::MAIN, false));
+                            commands.push(iced::window::gain_focus(iced::window::Id::MAIN));
+                        }
+                    }
+                    Err(error) => {
+                        // No separate window here (for example no display
+                        // access): show this and later alerts inside BeauCold.
+                        self.alert_window_failed = true;
+                        self.log("alert_window_failed", &error);
+                        if let Some(m) = shown {
+                            self.pending.push_front(m);
+                        }
+                    }
+                }
+                if self.c.auto_alert_modal {
+                    if let Some(m) = self.pending.pop_front() {
+                        commands.push(self.raise(m));
+                    }
+                }
+                return Command::batch(commands);
+            }
             Msg::QuickFace => {
                 if !self.busy {
                     self.open(Modal::Pass(Mode::Decrypt));
-                    return self.update(Msg::FaceUnlock);
+                    // With the camera off, the sheet explains why instead.
+                    if self.camera_on {
+                        return self.update(Msg::FaceUnlock);
+                    }
                 }
             }
             Msg::TitlePress => {
@@ -1152,6 +1322,11 @@ impl Application for App {
                 {
                     return Command::none();
                 }
+                self.camera_on = vault::face::camera_on();
+                if !self.camera_on {
+                    self.error = vault::face::CAMERA_OFF.into();
+                    return Command::none();
+                }
                 self.busy = true;
                 self.pass.zeroize();
                 self.error = self.camera_prompt("Look at your infrared camera.");
@@ -1170,6 +1345,11 @@ impl Application for App {
             }
             Msg::FaceEnroll => {
                 if self.busy || !matches!(self.modal, Some(Modal::FaceSettings)) {
+                    return Command::none();
+                }
+                self.camera_on = vault::face::camera_on();
+                if !self.camera_on {
+                    self.error = vault::face::CAMERA_OFF.into();
                     return Command::none();
                 }
                 self.busy = true;
@@ -1485,6 +1665,53 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_folder_is_added_like_a_typed_one() {
+        let home = std::env::temp_dir().join(format!("sg-choose-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("Private")).unwrap();
+        let paths = AppPaths::from_home(home.clone());
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Vault));
+        let before = app.c.encrypt_dirs.len();
+        let _ = app.update(Msg::FolderChosen(Ok(None)));
+        assert_eq!(app.c.encrypt_dirs.len(), before);
+        let _ = app.update(Msg::FolderChosen(Err("No folder chooser".into())));
+        assert_eq!(app.dir_error, "No folder chooser");
+        let chosen = home.join("Private").display().to_string();
+        let _ = app.update(Msg::FolderChosen(Ok(Some(chosen))));
+        assert!(app.dir_error.is_empty(), "{}", app.dir_error);
+        assert_eq!(app.c.encrypt_dirs.last(), Some(&home.join("Private")));
+        // Folders outside the home folder are refused, as when typed.
+        let _ = app.update(Msg::FolderChosen(Ok(Some("/etc".into()))));
+        assert!(!app.dir_error.is_empty());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn alerts_open_one_window_at_a_time_and_fall_back_to_the_sheet() {
+        let home = std::env::temp_dir().join(format!("sg-alerts-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let paths = AppPaths::from_home(home.clone());
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Monitor));
+        let _ = app.update(Msg::Simulate);
+        let _ = app.update(Msg::Sessions(0, Ok(BTreeSet::from(["c1".into()]))));
+        // The first alert has the window; the second waits, and the app stays usable.
+        assert!(matches!(app.alert, Some(Modal::Threat(..))));
+        assert_eq!(app.pending.len(), 1);
+        assert!(app.modal.is_none());
+        let _ = app.update(Msg::AlertClosed(Ok(false)));
+        assert!(matches!(app.alert, Some(Modal::Session(_))));
+        assert!(app.pending.is_empty() && app.unseen > 0);
+        // Show activity switches to the Monitor tab and marks alerts seen.
+        app.tab = Tab::Settings;
+        let _ = app.update(Msg::AlertClosed(Ok(true)));
+        assert!(app.alert.is_none() && app.tab == Tab::Monitor && app.unseen == 0);
+        // If the window can't open, the alert appears inside BeauCold instead.
+        let _ = app.update(Msg::Simulate);
+        let _ = app.update(Msg::AlertClosed(Err("no display".into())));
+        assert!(app.alert_window_failed && matches!(app.modal, Some(Modal::Threat(..))));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn login_warning_survives_outage_without_repeating_or_acting_on_stale_results() {
         let home = std::env::temp_dir().join(format!("sg-sessions-{}", std::process::id()));
         std::fs::create_dir(&home).unwrap();
@@ -1492,19 +1719,19 @@ mod tests {
         let (mut app, _) = App::new((paths, Config::default(), Tab::Monitor));
         let sample = Msg::Sessions(0, Ok(BTreeSet::from(["c42".into()])));
         let _ = app.update(sample.clone());
-        assert!(matches!(app.modal, Some(Modal::Session(_))));
-        let _ = app.update(Msg::Close);
+        assert!(matches!(app.alert, Some(Modal::Session(_))));
+        let _ = app.update(Msg::AlertClosed(Ok(false)));
         let _ = app.update(Msg::Sessions(0, Err(())));
         assert!(app.limited_coverage());
         let _ = app.update(sample.clone());
         assert!(!app.limited_coverage());
-        assert!(app.modal.is_none());
+        assert!(app.alert.is_none() && app.modal.is_none());
         let _ = app.update(Msg::Toggle(Switch::Sessions, false));
         let _ = app.update(Msg::Save);
         assert!(!Config::load(&app.p).unwrap().watch_sessions);
         let _ = app.update(Msg::Toggle(Switch::Sessions, true));
         let _ = app.update(sample);
-        assert!(app.modal.is_none());
+        assert!(app.alert.is_none() && app.modal.is_none());
         std::fs::remove_dir_all(home).unwrap();
     }
 

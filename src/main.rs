@@ -1,6 +1,8 @@
 mod app;
 mod icons;
 mod layers;
+mod picker;
+mod popup;
 mod sessions;
 mod theme;
 use beaucold::audit::AuditLogger;
@@ -10,7 +12,14 @@ use iced::Application;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    match parse_cli_args(std::env::args().skip(1)) {
+    // Internal: the always-on-top alert window the running app opens.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, mode] = &args[..] {
+        if flag == "--alert" {
+            return popup::run(mode);
+        }
+    }
+    match parse_cli_args(args) {
         Ok(CliAction::PrintVersion) => {
             println!("{}", version_text());
             ExitCode::SUCCESS

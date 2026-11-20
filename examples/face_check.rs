@@ -36,10 +36,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cam.width,
                 cam.height
             );
+            let start = std::time::Instant::now();
             for i in 0..frames.parse::<usize>()? {
                 let frame = cam.frame(3000)?;
-                frame.write_pgm(&Path::new(out).join(format!("frame-{i:02}.pgm")))?;
-                println!("frame {i:02} lit={}", frame.is_lit());
+                frame.write_pgm(&Path::new(out).join(format!("frame-{i:03}.pgm")))?;
+                println!(
+                    "{:5.2}s frame {i:03} lit={} hazy={}",
+                    start.elapsed().as_secs_f32(),
+                    frame.is_lit(),
+                    frame.is_hazy()
+                );
             }
         }
         ["clahe", input, output] => {
@@ -91,6 +97,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         ["enroll", dir] => {
             let dir = Path::new(dir);
+            // Report when the face check decides the camera is hidden or shown.
+            std::thread::spawn(|| {
+                let start = std::time::Instant::now();
+                let mut hidden = false;
+                loop {
+                    let now = beaucold::face::session::camera_hidden();
+                    if now != hidden {
+                        hidden = now;
+                        let state = if now { "camera hidden" } else { "camera shown" };
+                        println!("{:5.1}s {state}", start.elapsed().as_secs_f32());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            });
             let models = beaucold::face::models::load(&dir.join("models"))?;
             let profile = beaucold::face::session::enroll(&models)?;
             std::fs::write(

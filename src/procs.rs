@@ -3,6 +3,12 @@
 //! Any account can normally list every process in /proc, including ones started
 //! by root or an administrator. When /proc is mounted with `hidepid`, other
 //! users' processes are invisible and the scan reports limited coverage.
+//!
+//! Programs that grab the screen themselves on X11 (Discord, Zoom, OBS, browsers,
+//! ffmpeg, x11vnc…) are found by what they do rather than their name: they hand
+//! the X server a shared-memory buffer exactly one screen or monitor in size and
+//! have it copy the screen into it. Those buffers are listed in
+//! /proc/sysvipc/shm, which every account can read, even with `hidepid`.
 use std::{fs, os::unix::fs::MetadataExt, path::Path};
 
 /// A running program known to share or watch the screen.
@@ -115,7 +121,114 @@ fn hides_pids(mountinfo: &str) -> bool {
 
 pub fn scan() -> Result<Scan, ()> {
     let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    scan_root(Path::new("/proc"), &mountinfo)
+    let mut scan = scan_root(Path::new("/proc"), &mountinfo)?;
+    let table = fs::read_to_string("/proc/sysvipc/shm").unwrap_or_default();
+    let frames = frame_sizes(&screen_sizes());
+    scan.found.extend(captures(&table, &frames, std::process::id(), |pid| {
+        fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()
+            .map(|c| c.trim_end().to_owned())
+    }));
+    scan.found.sort();
+    scan.found.dedup();
+    Ok(scan)
+}
+
+const CAPTURE: &str = "Screen capture";
+
+/// X servers that attach to a capturing program's buffer.
+const X_SERVERS: &[&str] = &["Xorg", "X", "Xwayland", "Xvfb", "Xtigervnc", "Xvnc"];
+
+/// Width and height of the whole X screen and of each monitor, when an X
+/// display is reachable. Empty otherwise (for example on a pure Wayland session).
+fn screen_sizes() -> Vec<(u32, u32)> {
+    use x11rb::{
+        connection::Connection, protocol::randr::ConnectionExt as _,
+        rust_connection::RustConnection,
+    };
+    let Ok((conn, screen)) = RustConnection::connect(None) else {
+        return Vec::new();
+    };
+    let Some(root) = conn.setup().roots.get(screen) else {
+        return Vec::new();
+    };
+    let mut sizes = vec![(
+        u32::from(root.width_in_pixels),
+        u32::from(root.height_in_pixels),
+    )];
+    if let Ok(Ok(reply)) = conn.randr_get_monitors(root.root, true).map(|c| c.reply()) {
+        sizes.extend(
+            reply
+                .monitors
+                .iter()
+                .map(|m| (u32::from(m.width), u32::from(m.height))),
+        );
+    }
+    sizes
+}
+
+/// Byte sizes of one 32-bit frame of each screen size.
+fn frame_sizes(screens: &[(u32, u32)]) -> Vec<u64> {
+    let mut sizes: Vec<u64> = screens
+        .iter()
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .map(|(w, h)| u64::from(*w) * u64::from(*h) * 4)
+        .collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+    sizes
+}
+
+/// Programs holding a screen-sized buffer that the X server is attached to.
+/// `comm` names a process, or returns `None` when it is hidden or gone.
+fn captures(
+    table: &str,
+    frames: &[u64],
+    own_pid: u32,
+    comm: impl Fn(u32) -> Option<String>,
+) -> Vec<Sharer> {
+    if frames.is_empty() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for line in table.lines().skip(1) {
+        // key shmid perms size cpid lpid nattch uid gid cuid ...
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let number = |i: usize| fields.get(i).and_then(|f| f.parse::<u64>().ok());
+        let (Some(size), Some(cpid), Some(lpid), Some(nattch), Some(cuid)) =
+            (number(3), number(4), number(5), number(6), number(9))
+        else {
+            continue;
+        };
+        let (Ok(cpid), Ok(lpid), Ok(cuid)) =
+            (u32::try_from(cpid), u32::try_from(lpid), u32::try_from(cuid))
+        else {
+            continue;
+        };
+        if !frames.contains(&size) || nattch < 2 || cpid == lpid || cpid == own_pid {
+            continue;
+        }
+        let creator = comm(cpid);
+        // The X server never captures into its own buffer.
+        if creator.as_deref().is_some_and(|c| X_SERVERS.contains(&c)) {
+            continue;
+        }
+        // The last process to attach must be the X server. If it is hidden
+        // from this account (hidepid), a second attachment is still telling.
+        match comm(lpid) {
+            Some(last) if !X_SERVERS.contains(&last.as_str()) => continue,
+            _ => (),
+        }
+        found.push(Sharer {
+            pid: cpid,
+            uid: cuid,
+            program: creator.unwrap_or_else(|| "a hidden program".into()),
+            tool: CAPTURE,
+        });
+    }
+    found.sort();
+    found.dedup();
+    found
 }
 
 pub fn scan_root(root: &Path, mountinfo: &str) -> Result<Scan, ()> {
@@ -194,6 +307,74 @@ mod tests {
             identify(b"/usr/bin/python3\0-m\0http.server\0", "python3\n"),
             None
         );
+    }
+
+    const SHM_HEADER: &str = "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n";
+
+    fn shm(size: u64, cpid: u32, lpid: u32, nattch: u32) -> String {
+        format!("0 7 1600 {size} {cpid} {lpid} {nattch} 1000 1000 1000 1000 0 0 0 4096 0\n")
+    }
+
+    fn names(pid: u32) -> Option<String> {
+        match pid {
+            10 => Some("Xorg".into()),
+            20 => Some("Discord".into()),
+            30 => Some("claude-desktop".into()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn finds_screen_sized_buffers_shared_with_the_x_server() {
+        let frames = frame_sizes(&[(1920, 1080), (1920, 1080), (1280, 1024)]);
+        assert_eq!(frames, vec![1280 * 1024 * 4, 8_294_400]);
+        // Discord sharing a 1920x1080 screen: what the live system showed.
+        let table = format!("{SHM_HEADER}{}", shm(8_294_400, 20, 10, 2));
+        let found = captures(&table, &frames, 99, names);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].detail(),
+            "Screen capture is running (Discord, pid 20, uid 1000)"
+        );
+        // A second monitor's size counts too.
+        assert_eq!(
+            captures(&format!("{SHM_HEADER}{}", shm(1280 * 1024 * 4, 20, 10, 2)), &frames, 99, names).len(),
+            1
+        );
+        // An admin's capture hidden by hidepid is still reported.
+        let hidden = captures(&format!("{SHM_HEADER}{}", shm(8_294_400, 77, 78, 2)), &frames, 99, names);
+        assert_eq!(hidden[0].program, "a hidden program");
+    }
+
+    #[test]
+    fn ignores_ordinary_shared_memory() {
+        let frames = frame_sizes(&[(1920, 1080)]);
+        for row in [
+            shm(524_288, 30, 10, 2),    // a window-sized drawing buffer
+            shm(33_554_432, 30, 10, 2), // not a frame of this screen
+            shm(8_294_400, 20, 20, 1),  // not shared with anyone yet
+            shm(8_294_400, 20, 30, 2),  // shared with another app, not X
+            shm(8_294_400, 10, 20, 2),  // created by the X server itself
+            shm(8_294_400, 99, 10, 2),  // BeauCold's own window
+        ] {
+            assert!(
+                captures(&format!("{SHM_HEADER}{row}"), &frames, 99, names).is_empty(),
+                "{row}"
+            );
+        }
+        // Without a reachable X display nothing is guessed.
+        assert!(captures(&format!("{SHM_HEADER}{}", shm(8_294_400, 20, 10, 2)), &[], 99, names).is_empty());
+    }
+
+    /// Run while sharing the screen to check detection on real hardware:
+    /// `cargo test live_capture_scan -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reads this machine's processes and X display"]
+    fn live_capture_scan() {
+        println!("screens: {:?}", screen_sizes());
+        for sharer in scan().unwrap().found {
+            println!("{}", sharer.detail());
+        }
     }
 
     #[test]

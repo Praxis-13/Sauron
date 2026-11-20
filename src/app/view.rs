@@ -946,6 +946,13 @@ impl App {
                 btn(
                     k,
                     Btn::Push,
+                    Some(Icon::Folder),
+                    "Choose…",
+                    (!locked && !self.choosing_folder).then_some(Msg::ChooseFolder)
+                ),
+                btn(
+                    k,
+                    Btn::Push,
                     Some(Icon::Plus),
                     "Add folder",
                     (!locked).then_some(Msg::Add)
@@ -1319,40 +1326,9 @@ impl App {
     fn sheet(&self, k: Colors, m: &Modal) -> El<'_> {
         let alert = Self::is_alert(Some(m));
         let body = match m {
-            Modal::Threat(peer, time) => {
-                let endpoint = if peer.remote == 0 {
-                    format!("{} (server log)", peer.ip)
-                } else {
-                    std::net::SocketAddr::new(peer.ip, peer.remote).to_string()
-                };
-                let title = if peer.remote == 0 {
-                    "A VNC viewer connected"
-                } else if peer.outbound {
-                    "Your screen may be sent to someone"
-                } else {
-                    "Someone connected to your computer"
-                };
-                let rule = if peer.remote != 0 {
-                    self.c.custom_ports.get(&peer.local).cloned()
-                } else {
-                    None
-                }
-                .unwrap_or_else(|| peer.protocol.into());
-                let details = format!(
-                    "{rule} · {endpoint}{}\nDetected {time}",
-                    if peer.remote == 0 {
-                        String::new()
-                    } else {
-                        format!(" · local port {}", peer.local)
-                    }
-                );
-                self.alert_body(k, title, details)
-            }
-            Modal::Session(detail) => {
-                self.alert_body(k, "Someone signed in remotely", detail.clone())
-            }
-            Modal::Program(detail) => {
-                self.alert_body(k, "Someone may be able to see your screen", detail.clone())
+            Modal::Threat(..) | Modal::Session(_) | Modal::Program(_) => {
+                let (title, detail) = self.alert_text(m).unwrap_or_default();
+                self.alert_body(k, &title, detail)
             }
             _ => self.form(k, m),
         };
@@ -1384,11 +1360,49 @@ impl App {
             .into()
     }
 
+    /// Shown in face sheets while the infrared camera is switched off.
+    fn camera_warning<'a>(&self, k: Colors) -> El<'a> {
+        let message = if self.camera_hidden {
+            vault::face::CAMERA_HIDDEN
+        } else {
+            "Your camera is turned off. Turn it on with your camera key or privacy switch to use face unlock."
+        };
+        container(
+            row![
+                icon(Icon::AlertTriangle, 16).style(k.warning),
+                label(message, 12, k.text).width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_items(Alignment::Center),
+        )
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(boxed(k.tint(k.warning), alpha(k.warning, 0.35), 0.5, 8.))
+        .into()
+    }
+
     fn alert_body<'a>(&self, k: Colors, title: &str, detail: String) -> El<'a> {
+        // Centred text needs the full width, or it is laid out past the left
+        // edge; iced only centres single lines, so the text is wrapped here.
+        let mut lines = Column::new().spacing(2);
+        for line in crate::popup::wrap(title, 34) {
+            lines = lines.push(
+                strong(line, 14, k.text)
+                    .width(Length::Fill)
+                    .horizontal_alignment(alignment::Horizontal::Center),
+            );
+        }
+        lines = lines.push(Space::with_height(4));
+        for line in crate::popup::wrap(&detail, 42) {
+            lines = lines.push(
+                label(line, 12, k.secondary)
+                    .width(Length::Fill)
+                    .horizontal_alignment(alignment::Horizontal::Center),
+            );
+        }
         column![
             icon(Icon::AlertTriangle, 34).style(k.danger),
-            strong(title, 14, k.text).horizontal_alignment(alignment::Horizontal::Center),
-            label(detail, 12, k.secondary).horizontal_alignment(alignment::Horizontal::Center),
+            lines,
             Space::with_height(4),
             btn(k, Btn::Primary, None, "OK", Some(Msg::Close)).width(Length::Fill),
             btn(
@@ -1466,9 +1480,13 @@ impl App {
             Modal::FaceSettings => {
                 body = body
                     .push(row![icon(Icon::FaceId, 22).style(k.accent), title("Face unlock")].spacing(8).align_items(Alignment::Center))
-                    .push(para(if self.face_enrolled { "A face is enrolled on this computer." } else { "Enroll your face with the infrared camera first." }))
+                    .push(para(if self.face_enrolled { "A face is enrolled on this computer." } else { "Enroll your face with the infrared camera first." }));
+                if !self.camera_on || self.camera_hidden {
+                    body = body.push(self.camera_warning(k));
+                }
+                body = body
                     .push(row![
-                        btn(k, Btn::Push, None, "Enroll face", (!self.busy && !self.face_enrolled).then_some(Msg::FaceEnroll)),
+                        btn(k, Btn::Push, None, "Enroll face", (!self.busy && !self.face_enrolled && self.camera_on).then_some(Msg::FaceEnroll)),
                         btn(k, Btn::Push, None, "Forget face", (!self.busy && self.face_enrolled).then_some(Msg::ForgetFacePrompt)),
                         btn(k, Btn::Push, None, "Forget saved password", (!self.busy).then_some(Msg::FaceForget)),
                     ].spacing(8))
@@ -1525,12 +1543,15 @@ impl App {
                     )
                     .push(para(explanation));
                 if mode.decrypting() && self.face_enrolled {
+                    if !self.camera_on || self.camera_hidden {
+                        body = body.push(self.camera_warning(k));
+                    }
                     body = body.push(btn(
                         k,
                         Btn::Push,
                         Some(Icon::FaceId),
                         "Unlock with face",
-                        (!self.busy).then_some(Msg::FaceUnlock),
+                        (!self.busy && self.camera_on).then_some(Msg::FaceUnlock),
                     ));
                 }
                 if mode.decrypting() {
@@ -1563,6 +1584,7 @@ impl App {
                                 field(k, "~/Private", &self.dir)
                                     .on_input(Msg::Path)
                                     .on_submit(Msg::Add),
+                                btn(k, Btn::Push, Some(Icon::Folder), "Choose…", (!self.choosing_folder).then_some(Msg::ChooseFolder)),
                                 btn(k, Btn::Push, Some(Icon::Plus), "Add folder", Some(Msg::Add)),
                             ]
                             .spacing(8),

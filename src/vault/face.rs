@@ -33,6 +33,22 @@ fn camera_verify(p: &AppPaths, reference: &[f32]) -> Result<()> {
     session::verify(&models::load(&models_dir(p))?, reference)
 }
 
+/// Whether the infrared camera is there and switched on.
+pub fn camera_on() -> bool {
+    session::camera_present()
+}
+
+/// What to tell someone whose camera is switched off.
+pub const CAMERA_OFF: &str = session::CAMERA_OFF;
+
+/// Whether the running face check is waiting for a hidden camera.
+pub fn camera_hidden() -> bool {
+    session::camera_hidden()
+}
+
+/// What to tell someone whose camera is hidden.
+pub const CAMERA_HIDDEN: &str = session::CAMERA_HIDDEN;
+
 /// Megabytes of face models still to download (0 when ready).
 pub fn download_mb(p: &AppPaths) -> u64 {
     models::missing_mb(&models_dir(p))

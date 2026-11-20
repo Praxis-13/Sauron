@@ -1,0 +1,348 @@
+//! The alert window: a small, always-on-top window centred on screen, so an
+//! alert reaches the person even when BeauCold is minimised or behind other
+//! windows.
+//!
+//! The main app runs it as a separate process (`beaucold --alert dark|light`)
+//! and writes the title on the first line of stdin and the details after it.
+//! The process exits with [`SHOW_ACTIVITY`] when the person asks to see the
+//! activity feed, and with 0 when they dismiss the alert.
+use crate::{
+    icons::{icon, Icon},
+    theme::{self, boxed, ui_font, Btn, ButtonPaint, Colors},
+};
+use beaucold::config::ThemeMode;
+use iced::{
+    alignment, executor,
+    font::Weight,
+    widget::{button, column, container, mouse_area, text, Column, Row, Space},
+    window, Alignment, Application, Command, Element, Length, Size, Subscription, Theme,
+};
+use std::{
+    io::{Read, Write},
+    path::Path,
+    process::{Command as Process, ExitCode, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+/// Exit status meaning "show the activity feed".
+pub const SHOW_ACTIVITY: i32 = 10;
+/// Upper bound on what the main app sends, so a stray pipe can't stall the window.
+const MAX_INPUT: u64 = 16 * 1024;
+
+static ACTIVITY: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    Dismiss,
+    Activity,
+    Drag,
+}
+
+struct Popup {
+    k: Colors,
+    title: String,
+    detail: String,
+}
+
+impl Application for Popup {
+    type Executor = executor::Default;
+    type Message = Msg;
+    type Theme = Theme;
+    type Flags = (ThemeMode, String, String);
+
+    fn new((mode, title, detail): Self::Flags) -> (Self, Command<Msg>) {
+        let popup = Self {
+            k: Colors::new(mode),
+            title,
+            detail,
+        };
+        // The level given at creation is lost on some window managers (GNOME
+        // on X11), so set it again on the open window. Focus may still be
+        // refused, but the window stays above the others either way.
+        let front = Command::batch([
+            window::change_level(window::Id::MAIN, window::Level::AlwaysOnTop),
+            window::gain_focus(window::Id::MAIN),
+        ]);
+        (popup, front)
+    }
+
+    fn title(&self) -> String {
+        "BeauCold alert".into()
+    }
+
+    fn theme(&self) -> Theme {
+        let k = self.k;
+        Theme::custom(
+            "BeauCold alert".into(),
+            iced::theme::Palette {
+                background: k.group,
+                text: k.text,
+                primary: k.accent,
+                success: k.success,
+                danger: k.danger,
+            },
+        )
+    }
+
+    fn update(&mut self, msg: Msg) -> Command<Msg> {
+        match msg {
+            Msg::Drag => window::drag(window::Id::MAIN),
+            Msg::Activity => {
+                ACTIVITY.store(true, Ordering::Relaxed);
+                window::close(window::Id::MAIN)
+            }
+            Msg::Dismiss => window::close(window::Id::MAIN),
+        }
+    }
+
+    fn subscription(&self) -> Subscription<Msg> {
+        iced::event::listen_with(|e, _| match e {
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key:
+                    iced::keyboard::Key::Named(
+                        iced::keyboard::key::Named::Escape | iced::keyboard::key::Named::Enter,
+                    ),
+                ..
+            }) => Some(Msg::Dismiss),
+            _ => None,
+        })
+    }
+
+    fn view(&self) -> Element<'_, Msg> {
+        let k = self.k;
+        let action = |kind: Btn, glyph: Option<Icon>, label: &str, msg: Msg| {
+            let fg = if matches!(kind, Btn::Primary) {
+                iced::Color::WHITE
+            } else {
+                k.text
+            };
+            let mut content = Row::new().spacing(5).align_items(Alignment::Center);
+            if let Some(g) = glyph {
+                content = content.push(icon(g, 13).style(fg));
+            }
+            let content = content.push(text(label.to_owned()).size(13));
+            button(container(content).width(Length::Fill).center_x())
+                .on_press(msg)
+                .padding([5, 12])
+                .width(Length::Fill)
+                .style(iced::theme::Button::Custom(Box::new(ButtonPaint(k, kind))))
+        };
+        // Centred text needs the full width, or it is laid out past the left
+        // edge; iced only centres single lines, so the text is wrapped here.
+        let centred = |line: String, size: u16, color: iced::Color, bold: bool| {
+            let t = text(line)
+                .size(size)
+                .style(color)
+                .width(Length::Fill)
+                .horizontal_alignment(alignment::Horizontal::Center);
+            if bold {
+                t.font(ui_font(Weight::Semibold))
+            } else {
+                t
+            }
+        };
+        let mut lines = Column::new().spacing(2).push(Space::with_height(2));
+        for line in wrap(&self.title, 38) {
+            lines = lines.push(centred(line, 15, k.text, true));
+        }
+        lines = lines.push(Space::with_height(4));
+        for line in wrap(&self.detail, 50) {
+            lines = lines.push(centred(line, 12, k.secondary, false));
+        }
+        let body = column![
+            icon(Icon::AlertTriangle, 34).style(k.danger),
+            lines,
+            Space::with_height(4),
+            action(Btn::Primary, None, "OK", Msg::Dismiss),
+            action(Btn::Push, Some(Icon::List), "Show activity", Msg::Activity),
+        ]
+        .spacing(8)
+        .align_items(Alignment::Center);
+        // Dragging anywhere outside the buttons moves the window.
+        mouse_area(
+            container(body)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_y()
+                .padding([18, 22])
+                .style(boxed(k.group, theme::alpha(k.danger, 0.7), 1.5, 0.)),
+        )
+        .on_press(Msg::Drag)
+        .into()
+    }
+}
+
+/// Break text into lines of at most `width` characters at spaces, keeping
+/// the line breaks it already has. A word longer than a line is cut.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let mut word = word;
+            while word.chars().count() > width {
+                if !line.is_empty() {
+                    out.push(std::mem::take(&mut line));
+                }
+                let cut = word.char_indices().nth(width).map_or(word.len(), |(i, _)| i);
+                out.push(word[..cut].to_owned());
+                word = &word[cut..];
+            }
+            let needed = line.chars().count() + usize::from(!line.is_empty()) + word.chars().count();
+            if !line.is_empty() && needed > width {
+                out.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    out
+}
+
+/// Window height for this much text.
+fn height(title: &str, detail: &str) -> f32 {
+    let text = wrap(title, 38).len() * 22 + wrap(detail, 50).len() * 17;
+    (190 + text).min(560) as f32
+}
+
+/// Entry point for `beaucold --alert <dark|light>`.
+pub fn run(mode: &str) -> ExitCode {
+    let mode = if mode == "dark" {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    let mut input = String::new();
+    if std::io::stdin()
+        .take(MAX_INPUT)
+        .read_to_string(&mut input)
+        .is_err()
+    {
+        return ExitCode::FAILURE;
+    }
+    let (title, detail) = input.split_once('\n').unwrap_or((&input, ""));
+    let (title, detail) = (title.trim().to_owned(), detail.trim().to_owned());
+    if title.is_empty() {
+        return ExitCode::FAILURE;
+    }
+    let mut settings = iced::Settings::with_flags((mode, title.clone(), detail.clone()));
+    settings.window.size = Size::new(380., height(&title, &detail));
+    settings.window.resizable = false;
+    settings.window.decorations = false;
+    settings.window.level = window::Level::AlwaysOnTop;
+    settings.window.position = window::Position::Centered;
+    settings.window.icon = window::icon::from_rgba(
+        include_bytes!("../assets/beaucold-128.rgba").to_vec(),
+        128,
+        128,
+    )
+    .ok();
+    settings.window.platform_specific.application_id = "beaucold".into();
+    settings
+        .fonts
+        .push(std::borrow::Cow::Borrowed(crate::icons::FONT_BYTES));
+    settings.default_font = iced::Font::with_name(theme::choose_fonts());
+    settings.default_text_size = iced::Pixels(13.);
+    match Popup::run(settings) {
+        Ok(()) if ACTIVITY.load(Ordering::Relaxed) => ExitCode::from(SHOW_ACTIVITY as u8),
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Show an alert window from the main app and wait for it to close.
+/// Returns whether the person asked to see the activity feed.
+pub fn show(program: &Path, dark: bool, title: &str, detail: &str) -> Result<bool, String> {
+    let mut child = Process::new(program)
+        .args(["--alert", if dark { "dark" } else { "light" }])
+        .env_remove("SCREENGUARD_LOGIN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not open the alert window: {e}"))?;
+    // Passed on stdin, not the command line, so other accounts can't read it in ps.
+    let message = format!("{title}\n{detail}");
+    let written = child
+        .stdin
+        .take()
+        .map(|mut stdin| stdin.write_all(message.as_bytes()));
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !matches!(written, Some(Ok(()))) {
+        return Err("Could not send the alert to its window.".into());
+    }
+    match status.code() {
+        Some(0) => Ok(false),
+        Some(SHOW_ACTIVITY) => Ok(true),
+        _ => Err(format!("The alert window failed ({status}).")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_at_spaces_and_keeps_line_breaks() {
+        assert_eq!(
+            wrap("Screen capture is running (chrome, pid 1309434, uid 101839)", 50),
+            ["Screen capture is running (chrome, pid 1309434,", "uid 101839)"]
+        );
+        assert_eq!(wrap("VNC · 1.2.3.4\nDetected now", 50), ["VNC · 1.2.3.4", "Detected now"]);
+        assert_eq!(wrap("abcdefgh ij", 4), ["abcd", "efgh", "ij"]);
+        assert!(wrap("", 10).is_empty());
+    }
+
+    #[test]
+    fn window_grows_with_the_text() {
+        let short = height("Someone signed in remotely", "Session c42.");
+        let long = height("Someone signed in remotely", &"word ".repeat(60));
+        assert!(short >= 200. && long > short && long <= 520.);
+    }
+
+    #[test]
+    fn alert_window_reports_the_choice() {
+        let dir = std::env::temp_dir().join(format!("bc-popup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A fresh file per run: rewriting a program that another test thread
+        // may still hold open while it forks fails with "Text file busy".
+        let fake = |code: i32| {
+            let path = dir.join(format!("beaucold-{code}"));
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\n[ \"$1\" = --alert ] || exit 3\nread title\n[ \"$title\" = Title ] || exit 4\nexit {code}\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .unwrap();
+            path
+        };
+        // Other test threads that fork can still hold the new file open for
+        // a moment ("Text file busy"); try again until they let go.
+        let run = |code: i32| {
+            let path = fake(code);
+            for _ in 0..100 {
+                match show(&path, true, "Title", "Details") {
+                    Err(e) if e.contains("Text file busy") => {
+                        std::thread::sleep(std::time::Duration::from_millis(10))
+                    }
+                    other => return other,
+                }
+            }
+            Err("still busy".into())
+        };
+        for (code, expected) in [(0, Ok(false)), (SHOW_ACTIVITY, Ok(true))] {
+            assert_eq!(run(code), expected);
+        }
+        assert!(run(1).is_err_and(|e| e.contains("failed")));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(show(&dir.join("missing"), true, "Title", "Details").is_err());
+    }
+}

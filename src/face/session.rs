@@ -1,7 +1,10 @@
 //! The enroll and verify loops, with the same timing, thresholds and messages
 //! as the earlier Python version.
 use super::{camera, clahe, normalize, sface, similarity, template, yunet, Gray, MIN_SIMILARITY};
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 
 /// The two ONNX models, already checked against their pinned SHA-256.
 pub struct Models {
@@ -86,11 +89,169 @@ impl<'a> Verification<'a> {
     }
 }
 
+/// No infrared camera at all: on most laptops the camera key or privacy
+/// switch removes the device until it is turned back on.
+pub const CAMERA_OFF: &str =
+    "Your camera is turned off. Turn it on with your camera key or privacy switch, then try again.";
+/// The camera stopped sending pictures part-way through.
+pub const CAMERA_SILENT: &str =
+    "Your camera stopped sending pictures. It may have been hidden: show your camera, then try again.";
+/// Shown while waiting: a hidden (retracted or covered) camera sends no
+/// picture at all, though the device is still there.
+pub const CAMERA_HIDDEN: &str =
+    "Your camera is hidden. Show your camera (pop it up or open its cover) to continue.";
+/// The camera stayed hidden for the whole wait.
+pub const CAMERA_STILL_HIDDEN: &str =
+    "Your camera stayed hidden, so BeauCold stopped waiting. Show your camera, then try again.";
+/// How long to wait for a hidden camera to be shown.
+const HIDDEN_WAIT: Duration = Duration::from_secs(30);
+/// How long every lit picture must look like haze before BeauCold says the
+/// camera is hidden.
+const HAZE_GRACE: Duration = Duration::from_millis(1500);
+/// Clear pictures in a row that count as the camera being shown. A hidden
+/// camera now and then sends a single dim exposure that isn't haze.
+const CLEAR_RUN: u32 = 3;
+/// No lit picture for this long means the IR emitter is off. A working
+/// camera lights every other exposure (about 15 a second); a hidden one
+/// switches its emitter off within about 1.5 s, and back on once shown.
+const LIGHT_OFF: Duration = Duration::from_secs(1);
+/// How long one attempt waits for a first picture.
+const FIRST_PICTURE_MS: i32 = 1500;
+
+/// Set while a face check is waiting for a hidden camera, so the app can ask
+/// the person to show it. Only one face check runs at a time.
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the running face check is waiting for a hidden camera.
+pub fn camera_hidden() -> bool {
+    HIDDEN.load(Ordering::Relaxed)
+}
+
+/// Clears [`HIDDEN`] however the wait ends.
+struct HiddenWhile;
+impl Drop for HiddenWhile {
+    fn drop(&mut self) {
+        HIDDEN.store(false, Ordering::Relaxed);
+    }
+}
+
+/// What one attempt to get a picture found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Attempt {
+    Picture,
+    /// No picture, or the device vanished: hidden or switched off. Try again.
+    Hidden,
+    /// Something waiting won't fix.
+    Fail(String),
+}
+
+/// Sort an error from opening the camera or reading its first picture.
+pub fn classify(error: &std::io::Error) -> Attempt {
+    match (error.kind(), error.raw_os_error()) {
+        (std::io::ErrorKind::TimedOut, _) => Attempt::Hidden,
+        (_, Some(code)) if [libc::ENODEV, libc::ENOENT, libc::EIO, libc::ENXIO].contains(&code) => {
+            Attempt::Hidden
+        }
+        (_, Some(libc::EBUSY)) => Attempt::Fail(
+            "Another app is using the camera. Close it and try again.".into(),
+        ),
+        _ => Attempt::Fail("Cannot open the camera. Close other camera applications and retry.".into()),
+    }
+}
+/// What [`HazeWatch`] makes of a lit picture.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Haze {
+    /// A normal picture; carry on.
+    Clear,
+    /// Looks hidden (or about to be called hidden): skip this picture.
+    Hidden,
+    /// Was hidden and is now shown: restart the time to look.
+    Shown,
+    /// Stayed hidden too long.
+    GaveUp,
+}
+
+/// Notices a hidden camera, which sends a moment of hazy pictures (of its
+/// cover or housing) and then switches its IR light off; says so through
+/// [`HIDDEN`], and notices when the camera is shown again.
+#[derive(Default)]
+pub struct HazeWatch {
+    since: Option<Instant>,
+    announced: bool,
+    clear_run: u32,
+    /// The last lit picture, or the first picture of all.
+    last_light: Option<Instant>,
+}
+
+impl HazeWatch {
+    /// Waiting for the camera to be shown; the look timer is paused.
+    pub fn waiting(&self) -> bool {
+        self.since.is_some()
+    }
+
+    /// Record one picture: `None` for an unlit exposure, else whether the lit
+    /// picture is haze. Unlit pictures still count toward giving up, since a
+    /// hidden camera may stop lighting its emitter.
+    pub fn frame(&mut self, hazy: Option<bool>, now: Instant) -> Haze {
+        let last_light = *self.last_light.get_or_insert(now);
+        let hazy = match hazy {
+            Some(_) => {
+                self.last_light = Some(now);
+                hazy
+            }
+            // The emitter is off: as good as a picture of the cover.
+            None if now.duration_since(last_light) >= LIGHT_OFF => {
+                self.since.get_or_insert(last_light);
+                Some(true)
+            }
+            None => None,
+        };
+        let waited_out = self
+            .since
+            .is_some_and(|since| now.duration_since(since) >= HIDDEN_WAIT);
+        match hazy {
+            _ if waited_out => Haze::GaveUp,
+            None if self.waiting() => Haze::Hidden,
+            None => Haze::Clear,
+            Some(true) => {
+                self.clear_run = 0;
+                let since = *self.since.get_or_insert(now);
+                if now.duration_since(since) >= HAZE_GRACE && !self.announced {
+                    self.announced = true;
+                    HIDDEN.store(true, Ordering::Relaxed);
+                }
+                Haze::Hidden
+            }
+            Some(false) => {
+                if !self.waiting() {
+                    return Haze::Clear;
+                }
+                self.clear_run += 1;
+                if self.clear_run < CLEAR_RUN {
+                    return Haze::Hidden;
+                }
+                self.since = None;
+                self.clear_run = 0;
+                if std::mem::take(&mut self.announced) {
+                    HIDDEN.store(false, Ordering::Relaxed);
+                    return Haze::Shown;
+                }
+                Haze::Clear
+            }
+        }
+    }
+}
+
+/// Whether an infrared camera is connected and switched on.
+pub fn camera_present() -> bool {
+    !camera::discover().is_empty()
+}
+
 /// The single infrared camera, as the earlier Python version required.
 fn only_camera() -> Result<std::path::PathBuf, String> {
     let mut found = camera::discover();
     match found.len() {
-        0 => Err("No matching accessible monochrome camera found.".into()),
+        0 => Err(CAMERA_OFF.into()),
         1 => Ok(found.remove(0)),
         _ => Err(
             "More than one infrared camera was found, so BeauCold can't tell which one to use."
@@ -120,25 +281,67 @@ pub fn fingerprint(
     }
 }
 
+/// Open the camera and wait for its first picture. A hidden camera sends
+/// none (or disappears), so keep trying for a while, flagging [`HIDDEN`]
+/// so the app can ask the person to show it.
+fn open_when_shown() -> Result<(camera::Camera, Gray), String> {
+    let _clear = HiddenWhile;
+    let give_up = Instant::now() + HIDDEN_WAIT;
+    loop {
+        let attempt = match only_camera() {
+            Ok(device) => match camera::Camera::open(&device) {
+                Ok(mut cam) => match cam.frame(FIRST_PICTURE_MS) {
+                    Ok(frame) => return Ok((cam, frame)),
+                    Err(e) => classify(&e),
+                },
+                Err(e) => classify(&e),
+            },
+            // A camera that pops into the screen can vanish while hidden.
+            Err(message) if message == CAMERA_OFF => Attempt::Hidden,
+            Err(message) => Attempt::Fail(message),
+        };
+        match attempt {
+            Attempt::Fail(message) => return Err(message),
+            Attempt::Picture => unreachable!("a picture returns above"),
+            Attempt::Hidden => HIDDEN.store(true, Ordering::Relaxed),
+        }
+        if Instant::now() >= give_up {
+            return Err(CAMERA_STILL_HIDDEN.into());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 /// Run the camera until `observe` is done or fails, or time runs out.
 fn run(
     models: &Models,
     seconds: u64,
     mut observe: impl FnMut(Vec<f32>, Instant) -> Step,
 ) -> Result<(), String> {
-    let device = only_camera()?;
-    let mut cam = camera::Camera::open(&device)
-        .map_err(|_| "Cannot open the camera. Close other camera applications and retry.")?;
+    let (mut cam, first) = open_when_shown()?;
     let detector = yunet::Detector::load(&models.detector, cam.width, cam.height)?;
     let recognizer = sface::Recognizer::load(&models.recognizer)?;
-    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let _clear = HiddenWhile;
+    let look = Duration::from_secs(seconds);
+    // The time to look starts once the camera is showing.
+    let mut deadline = Instant::now() + look;
     let mut usable = 0;
-    while Instant::now() < deadline {
-        let frame = cam
-            .frame(3000)
-            .map_err(|_| "The camera did not return an image.")?;
+    let mut hidden = HazeWatch::default();
+    let mut first = Some(first);
+    while hidden.waiting() || Instant::now() < deadline {
+        let frame = match first.take() {
+            Some(frame) => frame,
+            None => cam.frame(3000).map_err(|_| CAMERA_SILENT)?,
+        };
+        let lit = frame.is_lit();
+        match hidden.frame(lit.then(|| frame.is_hazy()), Instant::now()) {
+            Haze::Clear => (),
+            Haze::Hidden => continue,
+            Haze::Shown => deadline = Instant::now() + look,
+            Haze::GaveUp => return Err(CAMERA_STILL_HIDDEN.into()),
+        }
         // The IR emitter pulses on alternating exposures; skip unlit frames.
-        if !frame.is_lit() {
+        if !lit {
             continue;
         }
         let Some(vector) = fingerprint(&detector, &recognizer, &frame)? else {
@@ -177,6 +380,77 @@ pub fn verify(models: &Models, reference: &[f32]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hazy_pictures_mean_hidden_and_pause_the_timer() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let (haze, clear, unlit) = (Some(true), Some(false), None);
+        let mut watch = HazeWatch::default();
+        assert_eq!(watch.frame(clear, at(0)), Haze::Clear);
+        assert_eq!(watch.frame(unlit, at(30)), Haze::Clear);
+        // A moment of haze (a hand passing) is skipped but not announced.
+        assert_eq!(watch.frame(haze, at(100)), Haze::Hidden);
+        assert!(watch.waiting());
+        for ms in [130, 160] {
+            assert_eq!(watch.frame(clear, at(ms)), Haze::Hidden);
+        }
+        assert_eq!(watch.frame(clear, at(190)), Haze::Clear);
+        assert!(!watch.waiting());
+        // Haze that lasts is announced. A single dim clear picture (seen on a
+        // real hidden camera) doesn't end it; showing the camera does.
+        assert_eq!(watch.frame(haze, at(1000)), Haze::Hidden);
+        assert_eq!(watch.frame(clear, at(1100)), Haze::Hidden);
+        assert_eq!(watch.frame(haze, at(1200)), Haze::Hidden);
+        assert_eq!(watch.frame(haze, at(2600)), Haze::Hidden);
+        assert!(watch.announced);
+        for ms in [5000, 5030] {
+            assert_eq!(watch.frame(clear, at(ms)), Haze::Hidden);
+        }
+        assert_eq!(watch.frame(clear, at(5060)), Haze::Shown);
+        assert!(!watch.waiting());
+        // Hidden for the whole wait, even once the emitter stops: give up.
+        assert_eq!(watch.frame(haze, at(6000)), Haze::Hidden);
+        assert_eq!(watch.frame(unlit, at(20_000)), Haze::Hidden);
+        assert_eq!(watch.frame(unlit, at(36_000)), Haze::GaveUp);
+    }
+
+    /// The pattern recorded on a real hidden camera: lit frames for about
+    /// 1.3 s, then the emitter switches off until the camera is shown.
+    #[test]
+    fn an_emitter_that_switches_off_means_hidden() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut watch = HazeWatch::default();
+        let mut ms = 0;
+        while ms < 1300 {
+            assert_eq!(watch.frame(Some(false), at(ms)), Haze::Clear);
+            assert_eq!(watch.frame(None, at(ms + 66)), Haze::Clear);
+            ms += 133;
+        }
+        // Dark from here on: hidden after a second, announced after 1.5 more.
+        assert_eq!(watch.frame(None, at(2000)), Haze::Clear);
+        assert_eq!(watch.frame(None, at(2400)), Haze::Hidden);
+        assert_eq!(watch.frame(None, at(4000)), Haze::Hidden);
+        assert!(watch.announced);
+        // Shown: the emitter comes back with clear pictures.
+        for (i, ms) in [20_000, 20_133, 20_266].into_iter().enumerate() {
+            let expected = if i < 2 { Haze::Hidden } else { Haze::Shown };
+            assert_eq!(watch.frame(Some(false), at(ms)), expected);
+            let unlit = if i < 2 { Haze::Hidden } else { Haze::Clear };
+            assert_eq!(watch.frame(None, at(ms + 66)), unlit);
+        }
+    }
+
+    #[test]
+    fn a_silent_or_vanished_camera_counts_as_hidden() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(classify(&Error::new(ErrorKind::TimedOut, "no picture")), Attempt::Hidden);
+        assert_eq!(classify(&Error::from_raw_os_error(libc::ENODEV)), Attempt::Hidden);
+        assert_eq!(classify(&Error::from_raw_os_error(libc::ENOENT)), Attempt::Hidden);
+        assert!(matches!(classify(&Error::from_raw_os_error(libc::EBUSY)), Attempt::Fail(m) if m.contains("Another app")));
+        assert!(matches!(classify(&Error::from_raw_os_error(libc::EACCES)), Attempt::Fail(_)));
+    }
 
     fn unit(angle: f32) -> Vec<f32> {
         vec![angle.cos(), angle.sin()]
