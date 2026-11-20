@@ -1,6 +1,6 @@
 [package]
 name = "beaucold"
-version = "0.4.0-alpha"
+version = "0.4.1-alpha"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"
@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Use only the tiny-skia software renderer.
-iced = { version = "0.12.1", default-features = false, features = ["fira-sans", "tokio", "advanced"] }
+iced = { version = "0.12.1", default-features = false, features = ["fira-sans", "tokio", "advanced", "canvas"] }
 tokio = { version = "=1.53.3", default-features = false, features = ["rt", "rt-multi-thread", "time", "sync"] }
 sha2 = "0.10.9"
 libc = "0.2"
@@ -24,6 +24,10 @@ ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["std
 tract-onnx = { version = "=0.21.19", default-features = false }
 # Stores the face-unlock password in the desktop keyring (Secret Service over D-Bus).
 secret-service = { version = "=4.0.0", default-features = false, features = ["rt-tokio-crypto-rust"] }
-# Reads the X screen and monitor sizes to recognise screen-capture buffers.
+# Watches the session bus for programs asking GNOME for a screenshot.
+# Already used by secret-service, so it adds no new crates.
+zbus = { version = "=4.4.0", default-features = false, features = ["tokio"] }
+# Reads the X screen and monitor sizes to recognise screen-capture buffers,
+# and watches for screenshots (RECORD, X-Resource, MIT-SHM).
 # Already used by the windowing library, so it adds no new crates.
-x11rb = { version = "=0.13.2", default-features = false, features = ["randr"] }
+x11rb = { version = "=0.13.2", default-features = false, features = ["randr", "record", "res", "shm"] }

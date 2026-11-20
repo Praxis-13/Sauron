@@ -2,7 +2,7 @@
 //!
 //! Animations are pure functions of time: each frame reads `App::clock` (or an
 //! event's own timestamp) and derives sizes, colors and offsets from it.
-use super::{App, FeedItem, Modal, Msg, Switch};
+use super::{halo, App, FaceCheck, FeedItem, Modal, Msg, Switch};
 use crate::{
     icons::{icon, Icon},
     layers::Layers,
@@ -54,6 +54,7 @@ pub enum Detector {
     Ssh,
     Rdp,
     Custom,
+    Screenshots,
 }
 
 impl Detector {
@@ -644,6 +645,18 @@ impl App {
                 None,
                 tcp_down,
             ),
+            (
+                Detector::Screenshots,
+                Icon::Eye,
+                "Screenshots",
+                if self.screenshots_unavailable {
+                    "Not available here".into()
+                } else {
+                    "Pictures of your screen".into()
+                },
+                Some((self.c.screenshot_alerts, Switch::Screenshots)),
+                self.screenshots_unavailable,
+            ),
         ];
         let mut grid = Column::new().spacing(8);
         let mut line = Row::new().spacing(8);
@@ -1100,6 +1113,18 @@ impl App {
                         Msg::Toggle(Switch::Alerts, v)
                     }),
                 ),
+                setting(
+                    k,
+                    "Screenshot alerts",
+                    Some(if self.screenshots_unavailable {
+                        "Not available on this desktop (needs X11 with RECORD).".into()
+                    } else {
+                        "Warn when a program takes a picture of your screen. X11 can't block screenshots, so BeauCold tells you instead.".into()
+                    }),
+                    switch(k, self.c.screenshot_alerts, 18, |v| {
+                        Msg::Toggle(Switch::Screenshots, v)
+                    }),
+                ),
             ],
         );
 
@@ -1337,7 +1362,7 @@ impl App {
     fn sheet(&self, k: Colors, m: &Modal) -> El<'_> {
         let alert = Self::is_alert(Some(m));
         let body = match m {
-            Modal::Threat(..) | Modal::Session(_) | Modal::Program(_) => {
+            Modal::Threat(..) | Modal::Session(_) | Modal::Program(_) | Modal::Screenshot(_) => {
                 let (title, detail) = self.alert_text(m).unwrap_or_default();
                 self.alert_body(k, &title, detail)
             }
@@ -1369,6 +1394,83 @@ impl App {
             .padding([BAR + 24. + (1. - e) * 24., 20., 20., 20.])
             .style(fill(alpha(Color::BLACK, 0.35 * e), 0.))
             .into()
+    }
+
+    /// The Halo ring with its status line, title and explanation, while a
+    /// face check runs or has just finished.
+    fn halo_block<'a>(&self, k: Colors) -> Option<El<'a>> {
+        let (kind, since, purpose) = self.halo?;
+        let ring = iced::widget::canvas(halo::Halo {
+            kind,
+            t: self.t(),
+            since: since.elapsed().as_secs_f32(),
+            k,
+            motion: self.motion(),
+        })
+        .width(halo::SIZE)
+        .height(halo::SIZE);
+        let downloading = self.error.starts_with("Downloading");
+        let (status, title, detail): (Option<(&str, Color)>, &str, String) = match kind {
+            halo::Kind::Looking => (
+                None,
+                "Look at the camera",
+                if downloading {
+                    self.error.clone()
+                } else {
+                    match purpose {
+                        FaceCheck::Unlock => "Keep your face in view and hold still.",
+                        FaceCheck::Enroll => {
+                            "Look straight at the camera and hold still while BeauCold learns your face."
+                        }
+                        FaceCheck::Enable => "One quick look to confirm it's you.",
+                    }
+                    .into()
+                },
+            ),
+            halo::Kind::Hidden => (
+                Some(("Waiting for your camera", k.warning)),
+                "Your camera is hidden",
+                "Pop it up or open its cover. BeauCold carries on by itself.".into(),
+            ),
+            halo::Kind::Matched => (
+                Some(("Face enrolled", k.success)),
+                "Your face is saved",
+                "Enter your folder password below to turn on face unlock.".into(),
+            ),
+            halo::Kind::Failed => (
+                Some(("Stopped", k.danger)),
+                match purpose {
+                    FaceCheck::Unlock => "Face unlock didn't work",
+                    FaceCheck::Enroll => "Couldn't enroll your face",
+                    FaceCheck::Enable => "Face unlock wasn't turned on",
+                },
+                self.error.clone(),
+            ),
+        };
+        let mut block = Column::new()
+            .spacing(6)
+            .align_items(Alignment::Center)
+            .width(Length::Fill)
+            .push(ring);
+        if let Some((text, color)) = status {
+            block = block.push(strong(text, 12, color));
+        }
+        // iced only centres single lines, so longer text is wrapped here.
+        for line in crate::popup::wrap(title, 40) {
+            block = block.push(
+                strong(line, 16, k.text)
+                    .width(Length::Fill)
+                    .horizontal_alignment(alignment::Horizontal::Center),
+            );
+        }
+        for line in crate::popup::wrap(&detail, 58) {
+            block = block.push(
+                label(line, 12, k.secondary)
+                    .width(Length::Fill)
+                    .horizontal_alignment(alignment::Horizontal::Center),
+            );
+        }
+        Some(container(block).padding([4, 0, 8, 0]).into())
     }
 
     /// Shown in face sheets while the infrared camera is switched off.
@@ -1500,7 +1602,9 @@ impl App {
                     } else {
                         "Enroll your face with the infrared camera first."
                     }));
-                if !self.camera_on || self.camera_hidden {
+                if let Some(ring) = self.halo_block(k) {
+                    body = body.push(ring);
+                } else if !self.camera_on {
                     body = body.push(self.camera_warning(k));
                 }
                 body = body
@@ -1511,7 +1615,7 @@ impl App {
                     ].spacing(8))
                     .push(para("Saves your folder password in the desktop keyring so the camera can unlock your folders. Other apps with access to your unlocked keyring can read it too."))
                     .push(self.secret(k, "Current folder password", &self.pass, Msg::Pass));
-                if !self.error.is_empty() {
+                if !self.error.is_empty() && self.halo.is_none() {
                     body = body.push(label(&self.error, 12, k.danger));
                 }
                 return body
@@ -1562,16 +1666,26 @@ impl App {
                     )
                     .push(para(explanation));
                 if mode.decrypting() && self.face_enrolled {
-                    if !self.camera_on || self.camera_hidden {
+                    if let Some(ring) = self.halo_block(k) {
+                        body = body.push(ring);
+                    } else if !self.camera_on {
                         body = body.push(self.camera_warning(k));
                     }
-                    body = body.push(btn(
-                        k,
-                        Btn::Push,
-                        Some(Icon::FaceId),
-                        "Unlock with face",
-                        (!self.busy && self.camera_on).then_some(Msg::FaceUnlock),
-                    ));
+                    // While the camera looks, the ring says it all.
+                    if !self.busy || self.halo.is_none() {
+                        let again = matches!(self.halo, Some((halo::Kind::Failed, ..)));
+                        body = body.push(btn(
+                            k,
+                            Btn::Push,
+                            Some(Icon::FaceId),
+                            if again {
+                                "Try again"
+                            } else {
+                                "Unlock with face"
+                            },
+                            (!self.busy && self.camera_on).then_some(Msg::FaceUnlock),
+                        ));
+                    }
                 }
                 if mode.decrypting() {
                     body = body.push(
@@ -1826,9 +1940,9 @@ impl App {
                     )
                     .into();
             }
-            Modal::Threat(..) | Modal::Session(_) | Modal::Program(_) => {}
+            Modal::Threat(..) | Modal::Session(_) | Modal::Program(_) | Modal::Screenshot(_) => {}
         }
-        if !self.error.is_empty() {
+        if !self.error.is_empty() && self.halo.is_none() {
             body = body.push(label(&self.error, 12, k.danger));
         }
         body.into()

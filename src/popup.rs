@@ -14,14 +14,17 @@ use beaucold::config::ThemeMode;
 use iced::{
     alignment, executor,
     font::Weight,
-    widget::{button, column, container, mouse_area, text, Column, Row, Space},
-    window, Alignment, Application, Command, Element, Length, Size, Subscription, Theme,
+    mouse,
+    widget::{button, canvas, column, container, mouse_area, text, Column, Row, Space},
+    window, Alignment, Application, Command, Element, Length, Pixels, Rectangle, Renderer, Size,
+    Subscription, Theme,
 };
 use std::{
     io::{Read, Write},
     path::Path,
     process::{Command as Process, ExitCode, Stdio},
     sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 /// Exit status meaning "show the activity feed".
@@ -36,12 +39,61 @@ pub enum Msg {
     Dismiss,
     Activity,
     Drag,
+    Frame,
 }
 
 struct Popup {
     k: Colors,
     title: String,
     detail: String,
+    opened: Instant,
+}
+
+/// Size of the warning badge, including room for its pulse.
+const BADGE: f32 = 84.;
+
+/// The warning badge: a tinted circle with the warning sign, and a red ring
+/// that keeps pulsing outward from it.
+struct Badge {
+    k: Colors,
+    t: f32,
+}
+
+impl canvas::Program<Msg> for Badge {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let (k, c) = (self.k, frame.center());
+        let core = 28.;
+        let p = (self.t / 1.8).fract();
+        frame.stroke(
+            &canvas::Path::circle(c, core + (BADGE / 2. - core - 2.) * p),
+            canvas::Stroke::default()
+                .with_color(theme::alpha(k.danger, 0.8 * (1. - p)))
+                .with_width(2.),
+        );
+        frame.fill(&canvas::Path::circle(c, core), theme::alpha(k.danger, 0.16));
+        frame.fill_text(canvas::Text {
+            content: Icon::AlertTriangle.glyph().to_string(),
+            position: c,
+            color: k.danger,
+            size: Pixels(30.),
+            line_height: text::LineHeight::Relative(1.0),
+            font: crate::icons::FONT,
+            horizontal_alignment: alignment::Horizontal::Center,
+            vertical_alignment: alignment::Vertical::Center,
+            shaping: text::Shaping::Basic,
+        });
+        vec![frame.into_geometry()]
+    }
 }
 
 impl Application for Popup {
@@ -55,6 +107,7 @@ impl Application for Popup {
             k: Colors::new(mode),
             title,
             detail,
+            opened: Instant::now(),
         };
         // The level given at creation is lost on some window managers (GNOME
         // on X11), so set it again on the open window. Focus may still be
@@ -92,20 +145,26 @@ impl Application for Popup {
                 window::close(window::Id::MAIN)
             }
             Msg::Dismiss => window::close(window::Id::MAIN),
+            // Redraw for the pulse.
+            Msg::Frame => Command::none(),
         }
     }
 
     fn subscription(&self) -> Subscription<Msg> {
-        iced::event::listen_with(|e, _| match e {
-            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                key:
-                    iced::keyboard::Key::Named(
-                        iced::keyboard::key::Named::Escape | iced::keyboard::key::Named::Enter,
-                    ),
-                ..
-            }) => Some(Msg::Dismiss),
-            _ => None,
-        })
+        Subscription::batch([
+            iced::event::listen_with(|e, _| match e {
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key:
+                        iced::keyboard::Key::Named(
+                            iced::keyboard::key::Named::Escape | iced::keyboard::key::Named::Enter,
+                        ),
+                    ..
+                }) => Some(Msg::Dismiss),
+                _ => None,
+            }),
+            // About 30 frames a second while the alert is open.
+            iced::time::every(Duration::from_millis(33)).map(|_| Msg::Frame),
+        ])
     }
 
     fn view(&self) -> Element<'_, Msg> {
@@ -149,8 +208,14 @@ impl Application for Popup {
         for line in wrap(&self.detail, 50) {
             lines = lines.push(centred(line, 12, k.secondary, false));
         }
+        let badge = canvas(Badge {
+            k,
+            t: self.opened.elapsed().as_secs_f32(),
+        })
+        .width(BADGE)
+        .height(BADGE);
         let body = column![
-            icon(Icon::AlertTriangle, 34).style(k.danger),
+            badge,
             lines,
             Space::with_height(4),
             action(Btn::Primary, None, "OK", Msg::Dismiss),
@@ -211,7 +276,7 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
 /// Window height for this much text.
 fn height(title: &str, detail: &str) -> f32 {
     let text = wrap(title, 38).len() * 22 + wrap(detail, 50).len() * 17;
-    (190 + text).min(560) as f32
+    (240 + text).min(600) as f32
 }
 
 /// Entry point for `beaucold --alert <dark|light>`.

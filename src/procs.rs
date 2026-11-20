@@ -64,7 +64,34 @@ const KNOWN: &[(&str, &str)] = &[
     ("nxd", "NoMachine"),
     ("chrome-remote-desktop-host", "Chrome Remote Desktop"),
     ("remoting_me2me_host", "Chrome Remote Desktop"),
+    // These read the screen straight from the graphics hardware or the
+    // framebuffer, bypassing the X server (usually as root), so the
+    // screenshot watcher can't see them.
+    ("fbgrab", DIRECT),
+    ("fbcat", DIRECT),
+    ("fbdump", DIRECT),
+    ("fbshot", DIRECT),
+    ("kmsvnc", DIRECT),
+    ("gpu-screen-recorder", DIRECT),
+    ("gpu-screen-reco", DIRECT), // the kernel's 15-byte command name
+    ("gsr-kms-server", DIRECT),
+    ("framebuffer-vncserver", DIRECT),
+    ("framebuffer-vnc", DIRECT),
 ];
+
+const DIRECT: &str = "Direct screen capture";
+
+/// Whether a command line asks for the screen straight from the hardware:
+/// ffmpeg's `kmsgrab` or `fbdev` input, GStreamer's `kmssrc`, or a
+/// framebuffer device such as `/dev/fb0` (`cat /dev/fb0`).
+fn reads_screen_directly(args: &[&[u8]]) -> bool {
+    args.iter().any(|arg| {
+        let device = arg
+            .strip_prefix(b"/dev/fb")
+            .is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit));
+        device || *arg == b"kmsgrab" || *arg == b"fbdev" || arg.starts_with(b"kmssrc")
+    })
+}
 
 /// Interpreters whose first argument names the real program (e.g. `sh epoptes-client`).
 const INTERPRETERS: &[&str] = &["sh", "bash", "dash", "python", "python3", "perl"];
@@ -84,7 +111,11 @@ fn known(name: &str) -> Option<&'static str> {
 /// The names a process is identified by: its program, a script run by an
 /// interpreter, and the kernel's (15-byte) command name.
 fn identify(cmdline: &[u8], comm: &str) -> Option<(String, &'static str)> {
-    let mut args = cmdline.split(|&b| b == 0).filter(|a| !a.is_empty());
+    let all: Vec<&[u8]> = cmdline
+        .split(|&b| b == 0)
+        .filter(|a| !a.is_empty())
+        .collect();
+    let mut args = all.iter().copied();
     let first = args.next().map(base).unwrap_or("");
     let mut names = vec![first];
     if INTERPRETERS.contains(&first) {
@@ -92,10 +123,15 @@ fn identify(cmdline: &[u8], comm: &str) -> Option<(String, &'static str)> {
             names.push(base(script));
         }
     }
-    names.push(comm.trim_end());
+    let comm = comm.trim_end();
+    names.push(comm);
     names
         .into_iter()
         .find_map(|name| known(name).map(|tool| (name.to_owned(), tool)))
+        .or_else(|| {
+            let name = if first.is_empty() { comm } else { first };
+            (all.len() > 1 && reads_screen_directly(&all[1..])).then(|| (name.to_owned(), DIRECT))
+        })
 }
 
 /// True when the /proc mount hides other users' processes.
@@ -300,6 +336,48 @@ mod tests {
             identify(b"", "anydesk\n"),
             Some(("anydesk".into(), "AnyDesk"))
         );
+    }
+
+    #[test]
+    fn finds_programs_reading_the_screen_directly() {
+        let direct = |cmd: &[u8], comm: &str| identify(cmd, comm);
+        assert_eq!(
+            direct(
+                b"/usr/bin/ffmpeg\0-f\0kmsgrab\0-i\0-\0out.mp4\0",
+                "ffmpeg\n"
+            ),
+            Some(("ffmpeg".into(), DIRECT))
+        );
+        assert_eq!(
+            direct(b"ffmpeg\0-f\0fbdev\0-i\0/dev/fb0\0shot.png\0", "ffmpeg\n"),
+            Some(("ffmpeg".into(), DIRECT))
+        );
+        assert_eq!(
+            direct(b"/bin/cat\0/dev/fb0\0", "cat\n"),
+            Some(("cat".into(), DIRECT))
+        );
+        assert_eq!(
+            direct(
+                b"gst-launch-1.0\0kmssrc\0!\0videoconvert\0",
+                "gst-launch-1.0\n"
+            ),
+            Some(("gst-launch-1.0".into(), DIRECT))
+        );
+        assert_eq!(
+            direct(
+                b"/usr/bin/gpu-screen-recorder\0-w\0screen\0",
+                "gpu-screen-reco\n"
+            ),
+            Some(("gpu-screen-recorder".into(), DIRECT))
+        );
+        // Only the kernel name is known (no command line): still found.
+        assert_eq!(direct(b"", "fbgrab\n"), Some(("fbgrab".into(), DIRECT)));
+        // Mentions that aren't capture are left alone.
+        assert_eq!(direct(b"/usr/bin/vim\0kmsgrab.txt\0", "vim\n"), None);
+        assert_eq!(direct(b"/usr/bin/less\0/dev/fbcon\0", "less\n"), None);
+        assert_eq!(direct(b"kmsgrab\0", "kmsgrab\n"), None);
+        // ffmpeg grabbing through X is the screenshot watcher's job.
+        assert_eq!(direct(b"ffmpeg\0-f\0x11grab\0-i\0:0\0", "ffmpeg\n"), None);
     }
 
     #[test]

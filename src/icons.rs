@@ -7,7 +7,7 @@
 use iced::{widget::text, Font};
 
 pub const FONT_BYTES: &[u8] = include_bytes!("../assets/icons/tabler-icons.ttf");
-const FONT: Font = Font::with_name("tabler-icons");
+pub const FONT: Font = Font::with_name("tabler-icons");
 
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -57,7 +57,7 @@ pub enum Icon {
 }
 
 impl Icon {
-    fn glyph(self) -> char {
+    pub fn glyph(self) -> char {
         use Icon::*;
         let code = match self {
             Radar => 0xf017,

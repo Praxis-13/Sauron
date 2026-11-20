@@ -4,6 +4,7 @@ pub mod config;
 pub mod face;
 pub mod net_watch;
 pub mod procs;
+pub mod screenshots;
 pub mod tools;
 pub mod updates;
 pub mod vault;

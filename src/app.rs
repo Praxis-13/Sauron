@@ -1,3 +1,4 @@
+mod halo;
 mod view;
 
 use crate::theme::Colors;
@@ -11,7 +12,7 @@ use beaucold::{
 };
 use iced::{executor, theme, Application, Command, Element, Point, Size, Subscription, Theme};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -30,6 +31,7 @@ pub enum Switch {
     Processes,
     Alerts,
     Motion,
+    Screenshots,
 }
 #[derive(Clone)]
 pub enum Msg {
@@ -104,6 +106,8 @@ pub enum Msg {
     Ack,
     /// Close an alert and show the activity feed.
     ShowActivity,
+    /// News from the screenshot watcher.
+    Screenshot(beaucold::screenshots::Event),
     /// The alert window closed: whether to show the activity feed, or why it
     /// could not open.
     AlertClosed(Result<bool, String>),
@@ -121,6 +125,14 @@ impl std::fmt::Debug for Msg {
         write!(f, "BeauCold({:?})", std::mem::discriminant(self))
     }
 }
+/// What a face check is for; picks the Halo ring's words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaceCheck {
+    Unlock,
+    Enroll,
+    Enable,
+}
+
 enum Modal {
     FaceSettings,
     ForgetFace,
@@ -129,6 +141,8 @@ enum Modal {
     Threat(Peer, String),
     Session(String),
     Program(String),
+    /// A program took a picture of the screen.
+    Screenshot(String),
     Pass(Mode),
     RemoveAll,
     EraseVault,
@@ -180,6 +194,14 @@ pub struct App {
     camera_on: bool,
     /// A running face check is waiting for the camera to be shown.
     camera_hidden: bool,
+    /// The screenshot watcher can't run here (no X11 or no RECORD).
+    screenshots_unavailable: bool,
+    /// Programs that just set off a screenshot alert, so the running-program
+    /// scan doesn't alert about the same capture again.
+    recent_shots: HashMap<u32, Instant>,
+    /// The Halo ring shown in a face sheet: what it shows, since when, and
+    /// what the face check is for.
+    halo: Option<(halo::Kind, Instant, FaceCheck)>,
     /// The folder chooser is open.
     choosing_folder: bool,
     current_password: Zeroizing<String>,
@@ -326,6 +348,18 @@ impl App {
             self.notice = detail;
         }
     }
+    /// Show the Halo ring in a new state; the clock restarts only on a change.
+    fn set_halo(&mut self, kind: halo::Kind, purpose: FaceCheck) {
+        if self.halo.map(|(k, _, p)| (k, p)) != Some((kind, purpose)) {
+            self.halo = Some((kind, Instant::now(), purpose));
+        }
+    }
+    /// The running face check ended badly: the ring turns red.
+    fn halo_failed(&mut self) {
+        if let Some((_, _, purpose)) = self.halo {
+            self.set_halo(halo::Kind::Failed, purpose);
+        }
+    }
     /// Sheets that offer the face check, where a switched-off camera matters.
     fn uses_camera(m: Option<&Modal>) -> bool {
         matches!(m, Some(Modal::FaceSettings))
@@ -334,7 +368,7 @@ impl App {
     fn is_alert(m: Option<&Modal>) -> bool {
         matches!(
             m,
-            Some(Modal::Threat(..) | Modal::Session(_) | Modal::Program(_))
+            Some(Modal::Threat(..) | Modal::Session(_) | Modal::Program(_) | Modal::Screenshot(_))
         )
     }
     /// Title and details of an alert, for its window or the in-app sheet.
@@ -372,6 +406,10 @@ impl App {
             Modal::Session(detail) => ("Someone signed in remotely".into(), detail.clone()),
             Modal::Program(detail) => (
                 "Someone may be able to see your screen".into(),
+                detail.clone(),
+            ),
+            Modal::Screenshot(detail) => (
+                "A program took a picture of your screen".into(),
                 detail.clone(),
             ),
             _ => return None,
@@ -432,6 +470,9 @@ impl App {
         quick
             || self.busy
             || self
+                .halo
+                .is_some_and(|(_, since, _)| since.elapsed() < Duration::from_secs(1))
+            || self
                 .flash
                 .is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(3))
             || (self.tab == Tab::Monitor && self.active())
@@ -448,12 +489,14 @@ impl App {
         self.again.zeroize();
         self.error.clear();
         self.opened = Instant::now();
+        self.halo = None;
         self.modal = Some(m);
     }
     fn next(&mut self) {
         self.current_password.zeroize();
         self.pass.zeroize();
         self.again.zeroize();
+        self.halo = None;
         self.modal = None;
         self.error.clear();
         if std::mem::take(&mut self.setup_pending) {
@@ -510,6 +553,7 @@ impl App {
         (self.tcp_enabled() && self.watch.unavailable.contains(&true))
             || self.sessions_unavailable
             || (self.c.watch_processes && (self.processes_unavailable || self.processes_hidden))
+            || (self.c.screenshot_alerts && self.screenshots_unavailable)
     }
     fn needs_passphrase(&self, mode: Mode) -> bool {
         mode.decrypting()
@@ -560,6 +604,9 @@ impl Application for App {
             camera_on: true,
             choosing_folder: false,
             camera_hidden: false,
+            screenshots_unavailable: false,
+            recent_shots: HashMap::new(),
+            halo: None,
             current_password: Zeroizing::default(),
             installing_helper: false,
             vnc_log,
@@ -681,6 +728,11 @@ impl Application for App {
                         (Msg::Processes(generation, result), true)
                     },
                 )
+            } else {
+                Subscription::none()
+            },
+            if self.c.monitoring && self.c.screenshot_alerts {
+                screenshot_watch()
             } else {
                 Subscription::none()
             },
@@ -923,6 +975,10 @@ impl Application for App {
                     Switch::Processes => self.c.watch_processes = v,
                     Switch::Alerts => self.c.auto_alert_modal = v,
                     Switch::Motion => self.c.reduce_motion = v,
+                    Switch::Screenshots => {
+                        self.c.screenshot_alerts = v;
+                        self.screenshots_unavailable = false;
+                    }
                 };
                 self.c.sync_preset_from_toggles();
                 self.save();
@@ -1129,7 +1185,12 @@ impl Application for App {
                     let detail = sharer.detail();
                     self.alert(detail.clone(), Detector::Programs);
                     self.log("sharing_program", &detail);
-                    if self.c.auto_alert_modal {
+                    // Its screenshot alert already put up a window.
+                    let shown = self
+                        .recent_shots
+                        .get(&sharer.pid)
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+                    if self.c.auto_alert_modal && !shown {
                         if !self.focused {
                             notifications.push(detail.clone());
                         }
@@ -1145,6 +1206,16 @@ impl Application for App {
                 self.camera_hidden = self.busy
                     && Self::uses_camera(self.modal.as_ref())
                     && vault::face::camera_hidden();
+                if let Some((halo::Kind::Looking | halo::Kind::Hidden, _, purpose)) = self.halo {
+                    if self.busy {
+                        let kind = if self.camera_hidden {
+                            halo::Kind::Hidden
+                        } else {
+                            halo::Kind::Looking
+                        };
+                        self.set_halo(kind, purpose);
+                    }
+                }
                 if self.ticks % 4 == 0 {
                     self.refresh_vault();
                     // Notice the camera being switched on or off while a face
@@ -1229,6 +1300,53 @@ impl Application for App {
                 self.tab = Tab::Monitor;
                 self.tab_changed = Instant::now();
                 return self.update(Msg::Close);
+            }
+            Msg::Screenshot(event) => {
+                use beaucold::screenshots::Event;
+                if !self.c.monitoring || !self.c.screenshot_alerts {
+                    return Command::none();
+                }
+                match event {
+                    Event::Watching => self.screenshots_unavailable = false,
+                    Event::Notice(note) => {
+                        self.entry(note.clone());
+                        self.log("monitor_status", &note);
+                    }
+                    Event::Unavailable(why) => {
+                        if !self.screenshots_unavailable {
+                            self.screenshots_unavailable = true;
+                            self.entry(why.clone());
+                            self.log("monitor_status", &why);
+                        }
+                    }
+                    Event::Shot(shot) => {
+                        // A program already reported as sharing the screen
+                        // needs no second alert for the same capture.
+                        if shot
+                            .pid
+                            .is_some_and(|pid| self.sharers.iter().any(|s| s.pid == pid))
+                        {
+                            return Command::none();
+                        }
+                        let now = Instant::now();
+                        self.recent_shots
+                            .retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
+                        if let Some(pid) = shot.pid {
+                            self.recent_shots.insert(pid, now);
+                        }
+                        let detail = shot.detail();
+                        self.alert(detail.clone(), Detector::Screenshots);
+                        self.log("screenshot", &detail);
+                        if self.c.auto_alert_modal {
+                            let note = if self.focused {
+                                Command::none()
+                            } else {
+                                notify(vec![detail.clone()])
+                            };
+                            return Command::batch([note, self.raise(Modal::Screenshot(detail))]);
+                        }
+                    }
+                }
             }
             Msg::AlertClosed(result) => {
                 let shown = self.alert.take();
@@ -1330,6 +1448,7 @@ impl Application for App {
                 self.busy = true;
                 self.pass.zeroize();
                 self.error = self.camera_prompt("Look at your infrared camera.");
+                self.set_halo(halo::Kind::Looking, FaceCheck::Unlock);
                 let paths = self.p.clone();
                 let audit = self.audit.clone();
                 return Command::perform(
@@ -1355,6 +1474,7 @@ impl Application for App {
                 self.busy = true;
                 self.pass.zeroize();
                 self.error = self.camera_prompt("Look straight at your infrared camera.");
+                self.set_halo(halo::Kind::Looking, FaceCheck::Enroll);
                 let paths = self.p.clone();
                 return Command::perform(
                     async move {
@@ -1372,9 +1492,17 @@ impl Application for App {
             }
             Msg::FaceProfileChanged(result) => {
                 self.busy = false;
+                let enrolling = matches!(self.halo, Some((_, _, FaceCheck::Enroll)));
                 self.open(Modal::FaceSettings);
-                if let Err(error) = result {
-                    self.error = error;
+                match result {
+                    Ok(()) if enrolling => self.set_halo(halo::Kind::Matched, FaceCheck::Enroll),
+                    Ok(()) => (),
+                    Err(error) => {
+                        self.error = error;
+                        if enrolling {
+                            self.set_halo(halo::Kind::Failed, FaceCheck::Enroll);
+                        }
+                    }
                 }
             }
             Msg::FaceForget => {
@@ -1402,7 +1530,10 @@ impl Application for App {
                         self.notice = message;
                         self.next();
                     }
-                    Err(error) => self.error = error,
+                    Err(error) => {
+                        self.error = error;
+                        self.halo_failed();
+                    }
                 }
             }
             Msg::ChangePassword => self.open(Modal::ChangePassword),
@@ -1516,6 +1647,7 @@ impl Application for App {
                     let pass = std::mem::take(&mut self.pass);
                     self.busy = true;
                     self.error = self.camera_prompt("Look at your infrared camera.");
+                    self.set_halo(halo::Kind::Looking, FaceCheck::Enable);
                     return Command::perform(
                         async move {
                             tokio::task::spawn_blocking(move || vault::face::enable(&paths, &pass))
@@ -1630,6 +1762,7 @@ impl Application for App {
                     Err(e) => {
                         self.log("vault_error", &e);
                         self.error = e;
+                        self.halo_failed();
                     }
                 }
             }
@@ -1639,6 +1772,46 @@ impl Application for App {
     fn view(&self) -> El<'_> {
         self.render()
     }
+}
+
+/// Screenshot alerts while subscribed: the X watcher on its own thread, and
+/// the D-Bus watcher (screenshots GNOME takes for a program) as a task. Both
+/// stop when the subscription ends (setting or monitoring turned off).
+fn screenshot_watch() -> Subscription<Msg> {
+    use beaucold::screenshots::{self, Event};
+    use iced::futures::SinkExt;
+    /// Stops the D-Bus task with the subscription.
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    iced::subscription::channel("screenshot watch", 64, |mut output| async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let bus = tx.clone();
+        let _dbus = AbortOnDrop(tokio::spawn(screenshots::watch_dbus(move |event| {
+            let _ = bus.send(event);
+        })));
+        let _watcher = match screenshots::watch(move |event| {
+            let _ = tx.send(event);
+        }) {
+            Ok(watcher) => Some(watcher),
+            Err(why) => {
+                let _ = output.send(Msg::Screenshot(Event::Unavailable(why))).await;
+                None
+            }
+        };
+        loop {
+            match rx.recv().await {
+                Some(event) => {
+                    let _ = output.send(Msg::Screenshot(event)).await;
+                }
+                // The watcher ended; stay subscribed without spinning.
+                None => std::future::pending::<()>().await,
+            }
+        }
+    })
 }
 
 /// Run an update check off the UI thread.
@@ -1673,6 +1846,55 @@ mod tests {
         let _ = app.update(Msg::InstallGocryptfs);
         assert!(!app.installing_helper);
         assert!(matches!(app.modal, Some(Modal::Pass(Mode::Encrypt))));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn screenshots_alert_once_and_respect_the_setting() {
+        use beaucold::screenshots::{Event, Shot};
+        let home = std::env::temp_dir().join(format!("sg-shots-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = AppPaths::from_home(home.clone());
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Monitor));
+        let shot = |pid| {
+            Msg::Screenshot(Event::Shot(Shot {
+                pid: Some(pid),
+                uid: Some(1000),
+                program: "xwd".into(),
+                width: 1920,
+                height: 1080,
+            }))
+        };
+        let _ = app.update(shot(41));
+        assert!(matches!(&app.alert, Some(Modal::Screenshot(d)) if d.contains("xwd")));
+        assert_eq!(app.unseen, 1);
+        // The running-program scan finding the same program adds no window.
+        let _ = app.update(Msg::AlertClosed(Ok(false)));
+        let sharer = Sharer {
+            pid: 41,
+            uid: 1000,
+            program: "xwd".into(),
+            tool: "Screen capture",
+        };
+        let _ = app.update(Msg::Processes(
+            app.process_generation,
+            Ok(beaucold::procs::Scan {
+                found: vec![sharer],
+                hidden: false,
+            }),
+        ));
+        assert!(app.alert.is_none() && app.pending.is_empty());
+        // ...and a screenshot by a program already reported adds none either.
+        let _ = app.update(shot(41));
+        assert!(app.alert.is_none());
+        // Unavailable is reported once and counts as limited coverage.
+        let _ = app.update(Msg::Screenshot(Event::Unavailable("no X11".into())));
+        assert!(app.limited_coverage());
+        // Switched off: nothing alerts, and the choice is saved.
+        let _ = app.update(Msg::Toggle(Switch::Screenshots, false));
+        let _ = app.update(shot(99));
+        assert!(app.alert.is_none());
+        assert!(!Config::load(&app.p).unwrap().screenshot_alerts);
         std::fs::remove_dir_all(home).unwrap();
     }
 

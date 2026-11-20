@@ -1,0 +1,520 @@
+//! Notice programs taking pictures of the screen on X11.
+//!
+//! X11 has no way to refuse a screenshot: any program on the display may ask
+//! the X server for the screen's contents. What BeauCold can do is notice
+//! every such request as it happens. The X server's RECORD extension shows
+//! the requests other programs send; a screenshot is a `GetImage` (or the
+//! faster MIT-SHM `ShmGetImage`) of the whole screen, the root window.
+//! Programs reading back their own windows ask for those windows instead, so
+//! they are not counted. The X-Resource extension then names the program that
+//! sent the request.
+//!
+//! Screenshot tools, VNC servers and screen sharing all work this way, so one
+//! alert covers them all: a screenshot alerts once; continuous capture alerts
+//! at its first frame and again only after it has been quiet for a while.
+//!
+//! GNOME can also take the picture itself, inside GNOME Shell, when a program
+//! asks over D-Bus: through the desktop portal (any program, no dialog for
+//! programs that aren't sandboxed) or GNOME Shell's own screenshot service.
+//! Those never reach the X server, so [`watch_dbus`] listens on the session
+//! bus for such requests and names the program that sent them.
+use std::{
+    collections::HashMap,
+    os::unix::fs::MetadataExt,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use x11rb::{
+    connection::{Connection, RequestConnection},
+    protocol::{
+        record::{self, ConnectionExt as _},
+        res::{self, ConnectionExt as _},
+    },
+    rust_connection::RustConnection,
+};
+
+/// One program reading the whole screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shot {
+    /// None for a program connected over the network.
+    pub pid: Option<u32>,
+    pub uid: Option<u32>,
+    pub program: String,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Shot {
+    pub fn detail(&self) -> String {
+        // The size isn't shown: many tools read the screen in strips, so the
+        // first request says little about how much was captured.
+        let who = match (self.pid, self.uid) {
+            (Some(pid), Some(uid)) => format!("pid {pid}, uid {uid}"),
+            (Some(pid), None) => format!("pid {pid}"),
+            _ => "connected over the network".into(),
+        };
+        format!("{} took a picture of your screen ({who})", self.program)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// The watcher is running.
+    Watching,
+    Shot(Shot),
+    /// The watcher can't run here (no X display, or no RECORD extension).
+    Unavailable(String),
+    /// Part of the watching can't run; worth a line in the activity feed.
+    Notice(String),
+}
+
+/// `GetImage` in the core protocol.
+const GET_IMAGE: u8 = 73;
+/// `ShmGetImage` in MIT-SHM.
+const SHM_GET_IMAGE: u8 = 4;
+/// RECORD categories.
+const FROM_CLIENT: u8 = 1;
+const CLIENT_DIED: u8 = 3;
+const END_OF_DATA: u8 = 5;
+/// A capture counts as new again after this long without requests.
+pub const QUIET: Duration = Duration::from_secs(10);
+
+/// A request for the screen's contents: which drawable, and how much of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Read {
+    pub drawable: u32,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Find `GetImage` and `ShmGetImage` requests in RECORD data, which holds one
+/// or more whole client requests in the client's byte order.
+pub fn image_reads(mut data: &[u8], swapped: bool, shm_major: Option<u8>) -> Vec<Read> {
+    let u16_at = |b: &[u8], i: usize| {
+        let v = [b[i], b[i + 1]];
+        if swapped == cfg!(target_endian = "little") {
+            u16::from_be_bytes(v)
+        } else {
+            u16::from_le_bytes(v)
+        }
+    };
+    let u32_at = |b: &[u8], i: usize| {
+        let v = [b[i], b[i + 1], b[i + 2], b[i + 3]];
+        if swapped == cfg!(target_endian = "little") {
+            u32::from_be_bytes(v)
+        } else {
+            u32::from_le_bytes(v)
+        }
+    };
+    let mut found = Vec::new();
+    while data.len() >= 4 {
+        // Length in 4-byte units; 0 means BIG-REQUESTS, with the real length next.
+        let (len, body) = match u16_at(data, 2) as usize {
+            0 if data.len() >= 8 => (u32_at(data, 4) as usize * 4, 4),
+            0 => break,
+            n => (n * 4, 0),
+        };
+        if len < 4 || len > data.len() {
+            break;
+        }
+        let request = &data[..len];
+        let image = request[0] == GET_IMAGE
+            || (Some(request[0]) == shm_major && request[1] == SHM_GET_IMAGE);
+        if image && request.len() >= body + 16 {
+            found.push(Read {
+                drawable: u32_at(request, body + 4),
+                width: u16_at(request, body + 12),
+                height: u16_at(request, body + 14),
+            });
+        }
+        data = &data[len..];
+    }
+    found
+}
+
+/// Decides which reads deserve an alert: one per capture, not one per frame.
+#[derive(Default)]
+pub struct Throttle {
+    last: HashMap<u32, Instant>,
+}
+
+impl Throttle {
+    /// Record a read by `client`; true when it starts a new capture.
+    pub fn fresh(&mut self, client: u32, now: Instant) -> bool {
+        let new = self
+            .last
+            .get(&client)
+            .map_or(true, |t| now.duration_since(*t) >= QUIET);
+        self.last.insert(client, now);
+        self.last.retain(|_, t| now.duration_since(*t) < QUIET * 6);
+        new
+    }
+
+    /// A client disconnected. The X server hands its id to the next program
+    /// that connects, which must count as a new capture.
+    pub fn forget(&mut self, client: u32) {
+        self.last.remove(&client);
+    }
+}
+
+fn program(pid: u32) -> (String, Option<u32>) {
+    let name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map(|c| c.trim_end().to_owned())
+        .unwrap_or_else(|_| "A hidden program".into());
+    let uid = std::fs::metadata(format!("/proc/{pid}"))
+        .ok()
+        .map(|m| m.uid());
+    (name, uid)
+}
+
+/// The process behind an X client, from X-Resource.
+fn client_pid(conn: &RustConnection, xid_base: u32) -> Option<u32> {
+    let reply = conn
+        .res_query_client_ids(&[res::ClientIdSpec {
+            client: xid_base,
+            mask: res::ClientIdMask::LOCAL_CLIENT_PID,
+        }])
+        .ok()?
+        .reply()
+        .ok()?;
+    reply.ids.first()?.value.first().copied()
+}
+
+/// Stops the watcher when dropped.
+pub struct Watcher {
+    control: Arc<RustConnection>,
+    context: u32,
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        // Ends the recording, which ends the watching thread.
+        let _ = self.control.record_disable_context(self.context);
+        let _ = self.control.record_free_context(self.context);
+        let _ = self.control.flush();
+    }
+}
+
+/// Start watching for screenshots. `send` receives events from a background
+/// thread until the returned [`Watcher`] is dropped.
+pub fn watch(send: impl Fn(Event) + Send + 'static) -> Result<Watcher, String> {
+    let unavailable = |why: &str| format!("Screenshot alerts can't run here: {why}.");
+    let (control, _) = RustConnection::connect(None)
+        .map_err(|_| unavailable("no X display (Wayland sessions aren't supported yet)"))?;
+    let (data, _) = RustConnection::connect(None).map_err(|_| unavailable("no X display"))?;
+    for name in [record::X11_EXTENSION_NAME, res::X11_EXTENSION_NAME] {
+        if control.extension_information(name).ok().flatten().is_none() {
+            return Err(unavailable(&format!(
+                "the X server has no {name} extension"
+            )));
+        }
+    }
+    let shm_major = control
+        .extension_information(x11rb::protocol::shm::X11_EXTENSION_NAME)
+        .ok()
+        .flatten()
+        .map(|e| e.major_opcode);
+    let roots: Vec<u32> = control.setup().roots.iter().map(|r| r.root).collect();
+    let none8 = record::Range8 { first: 0, last: 0 };
+    let none_ext = record::ExtRange {
+        major: none8,
+        minor: record::Range16 { first: 0, last: 0 },
+    };
+    let mut ranges = vec![record::Range {
+        core_requests: record::Range8 {
+            first: GET_IMAGE,
+            last: GET_IMAGE,
+        },
+        core_replies: none8,
+        ext_requests: none_ext,
+        ext_replies: none_ext,
+        delivered_events: none8,
+        device_events: none8,
+        errors: none8,
+        client_started: false,
+        client_died: true,
+    }];
+    if let Some(major) = shm_major {
+        ranges[0].ext_requests = record::ExtRange {
+            major: record::Range8 {
+                first: major,
+                last: major,
+            },
+            minor: record::Range16 {
+                first: u16::from(SHM_GET_IMAGE),
+                last: u16::from(SHM_GET_IMAGE),
+            },
+        };
+    }
+    let context = control.generate_id().map_err(|e| e.to_string())?;
+    control
+        .record_create_context(context, 0, &[record::CS::ALL_CLIENTS.into()], &ranges)
+        .map_err(|e| e.to_string())?
+        .check()
+        .map_err(|e| unavailable(&format!("RECORD refused ({e})")))?;
+    let control = Arc::new(control);
+    let lookup = Arc::clone(&control);
+    let own_pid = std::process::id();
+    std::thread::Builder::new()
+        .name("screenshot watch".into())
+        .spawn(move || {
+            let replies = match data.record_enable_context(context) {
+                Ok(replies) => replies,
+                Err(e) => {
+                    send(Event::Unavailable(format!(
+                        "Screenshot alerts stopped: {e}"
+                    )));
+                    return;
+                }
+            };
+            send(Event::Watching);
+            let mut throttle = Throttle::default();
+            for reply in replies {
+                let Ok(reply) = reply else { break };
+                match reply.category {
+                    END_OF_DATA => break,
+                    CLIENT_DIED => {
+                        throttle.forget(reply.xid_base);
+                        continue;
+                    }
+                    FROM_CLIENT => (),
+                    _ => continue,
+                }
+                let screen_reads = image_reads(&reply.data, reply.client_swapped, shm_major)
+                    .into_iter()
+                    .filter(|r| roots.contains(&r.drawable));
+                for read in screen_reads {
+                    if !throttle.fresh(reply.xid_base, Instant::now()) {
+                        continue;
+                    }
+                    let pid = client_pid(&lookup, reply.xid_base);
+                    if pid == Some(own_pid) {
+                        continue;
+                    }
+                    let (program, uid) = match pid {
+                        Some(pid) => program(pid),
+                        None => ("A program on another computer".into(), None),
+                    };
+                    send(Event::Shot(Shot {
+                        pid,
+                        uid,
+                        program,
+                        width: read.width,
+                        height: read.height,
+                    }));
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(Watcher { control, context })
+}
+
+/// Requests that make GNOME take a screenshot for the caller.
+const SCREENSHOT_CALLS: [&str; 2] = [
+    "type='method_call',interface='org.freedesktop.portal.Screenshot',member='Screenshot'",
+    "type='method_call',interface='org.gnome.Shell.Screenshot'",
+];
+
+/// Whether a request should alert. The portal's GNOME backend passes each
+/// portal request on to GNOME Shell; that relay is the same screenshot,
+/// already reported when the program asked the portal.
+pub fn reportable_caller(program: &str) -> bool {
+    !program.starts_with("xdg-desktop-por")
+}
+
+/// Watch the session bus for programs asking GNOME for a screenshot, until
+/// the future is dropped. Reports through `send` like [`watch`].
+pub async fn watch_dbus(send: impl Fn(Event)) {
+    use iced::futures::StreamExt;
+    let unavailable = |e: zbus::Error| {
+        Event::Notice(format!(
+            "Screenshots taken through GNOME's screenshot service can't be watched: {e}"
+        ))
+    };
+    let start = async {
+        let monitor = zbus::Connection::session().await?;
+        let lookup = zbus::Connection::session().await?;
+        let rules = SCREENSHOT_CALLS
+            .iter()
+            .map(|r| zbus::MatchRule::try_from(*r))
+            .collect::<Result<Vec<_>, _>>()?;
+        zbus::fdo::MonitoringProxy::new(&monitor)
+            .await?
+            .become_monitor(&rules, 0)
+            .await?;
+        let names = zbus::fdo::DBusProxy::new(&lookup).await?;
+        Ok::<_, zbus::Error>((monitor, names))
+    };
+    let (monitor, names) = match start.await {
+        Ok(started) => started,
+        Err(e) => return send(unavailable(e)),
+    };
+    let mut calls = zbus::MessageStream::from(&monitor);
+    while let Some(message) = calls.next().await {
+        let Ok(message) = message else { continue };
+        let header = message.header();
+        if header.message_type() != zbus::message::Type::MethodCall {
+            continue;
+        }
+        let Some(sender) = header.sender() else {
+            continue;
+        };
+        let pid = names
+            .get_connection_unix_process_id(zbus::names::BusName::Unique(sender.to_owned()))
+            .await
+            .ok();
+        let (program, uid) = match pid {
+            Some(pid) => program(pid),
+            None => ("A program".into(), None),
+        };
+        if pid == Some(std::process::id()) || !reportable_caller(&program) {
+            continue;
+        }
+        send(Event::Shot(Shot {
+            pid,
+            uid,
+            program,
+            width: 0,
+            height: 0,
+        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request as a client sends it; `swapped` for a client whose byte
+    /// order is the opposite of this machine's.
+    fn sent(opcode: u8, minor: u8, drawable: u32, w: u16, h: u16, swapped: bool) -> Vec<u8> {
+        let s16 = |v: u16| if swapped { v.swap_bytes() } else { v }.to_ne_bytes();
+        let s32 = |v: u32| if swapped { v.swap_bytes() } else { v }.to_ne_bytes();
+        let mut r = vec![opcode, minor];
+        r.extend_from_slice(&s16(5)); // 5 units = 20 bytes
+        r.extend_from_slice(&s32(drawable));
+        r.extend_from_slice(&[0; 4]); // x, y
+        r.extend_from_slice(&s16(w));
+        r.extend_from_slice(&s16(h));
+        r.extend_from_slice(&s32(u32::MAX));
+        r
+    }
+
+    fn request(opcode: u8, minor: u8, drawable: u32, w: u16, h: u16) -> Vec<u8> {
+        sent(opcode, minor, drawable, w, h, false)
+    }
+
+    #[test]
+    fn finds_core_and_shm_screen_reads() {
+        let mut data = request(GET_IMAGE, 2, 0x1e5, 1920, 1080);
+        data.extend(request(130, SHM_GET_IMAGE, 0x1e5, 800, 600));
+        data.extend(request(130, 3, 0x1e5, 10, 10)); // ShmPutImage: not a read
+        assert_eq!(
+            image_reads(&data, false, Some(130)),
+            [
+                Read {
+                    drawable: 0x1e5,
+                    width: 1920,
+                    height: 1080
+                },
+                Read {
+                    drawable: 0x1e5,
+                    width: 800,
+                    height: 600
+                },
+            ]
+        );
+        // Without MIT-SHM only the core request counts.
+        assert_eq!(image_reads(&data, false, None).len(), 1);
+        // Truncated or nonsense data is ignored rather than misread.
+        assert!(image_reads(&data[..10], false, Some(130)).is_empty());
+        assert!(image_reads(&[GET_IMAGE, 0, 0, 0], false, None).is_empty());
+    }
+
+    #[test]
+    fn reads_byte_swapped_clients() {
+        let r = sent(GET_IMAGE, 2, 0x1e5, 1920, 1080, true);
+        assert_eq!(
+            image_reads(&r, true, None),
+            [Read {
+                drawable: 0x1e5,
+                width: 1920,
+                height: 1080
+            }]
+        );
+    }
+
+    #[test]
+    fn one_alert_per_capture_not_per_frame() {
+        let t = Instant::now();
+        let mut throttle = Throttle::default();
+        assert!(throttle.fresh(7, t));
+        // A VNC server or screen share reading every frame stays one alert.
+        for i in 1..100 {
+            assert!(!throttle.fresh(7, t + Duration::from_millis(33 * i)));
+        }
+        // Another program is its own capture.
+        assert!(throttle.fresh(8, t + Duration::from_secs(1)));
+        // After a quiet spell, a new screenshot alerts again.
+        assert!(throttle.fresh(7, t + Duration::from_secs(20)));
+        // A program that quits hands its id to the next one: that's new too.
+        throttle.forget(7);
+        assert!(throttle.fresh(7, t + Duration::from_secs(21)));
+    }
+
+    /// Take screenshots while this runs to check detection on real hardware:
+    /// `cargo test --lib live_screenshot_watch -- --ignored --nocapture`
+    #[test]
+    #[ignore = "watches this machine's X display"]
+    fn live_screenshot_watch() {
+        let watcher = watch(|event| println!("{event:?}")).unwrap();
+        std::thread::sleep(Duration::from_secs(
+            std::env::var("BC_WATCH_SECS").map_or(20, |s| s.parse().unwrap()),
+        ));
+        drop(watcher);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    #[test]
+    fn the_portal_relay_is_not_a_second_screenshot() {
+        assert!(!reportable_caller("xdg-desktop-por"));
+        assert!(reportable_caller("python3"));
+        assert!(reportable_caller("gnome-screenshot"));
+        for rule in SCREENSHOT_CALLS {
+            assert!(zbus::MatchRule::try_from(rule).is_ok(), "{rule}");
+        }
+    }
+
+    /// Ask GNOME for screenshots while this runs:
+    /// `cargo test --lib live_dbus_watch -- --ignored --nocapture`
+    #[test]
+    #[ignore = "watches this machine's session bus"]
+    fn live_dbus_watch() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let secs = std::env::var("BC_WATCH_SECS").map_or(20, |s| s.parse().unwrap());
+        runtime.block_on(async {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(secs),
+                watch_dbus(|event| println!("{event:?}")),
+            )
+            .await;
+        });
+    }
+
+    #[test]
+    fn describes_the_program() {
+        let shot = Shot {
+            pid: Some(42),
+            uid: Some(1000),
+            program: "xwd".into(),
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(
+            shot.detail(),
+            "xwd took a picture of your screen (pid 42, uid 1000)"
+        );
+    }
+}

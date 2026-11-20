@@ -193,6 +193,8 @@ pub struct Config {
     pub watch_tools: bool,
     /// Look for running screen-sharing programs in /proc.
     pub watch_processes: bool,
+    /// Warn when a program takes a picture of the screen (X11).
+    pub screenshot_alerts: bool,
     /// Server log read for VNC viewer connections.
     pub vnc_log: PathBuf,
     pub auto_alert_modal: bool,
@@ -214,6 +216,7 @@ impl Default for Config {
             watch_rdp: false,
             watch_tools: true,
             watch_processes: true,
+            screenshot_alerts: true,
             vnc_log: PathBuf::from(DEFAULT_VNC_LOG),
             auto_alert_modal: true,
             reduce_motion: false,
@@ -430,6 +433,7 @@ impl Config {
         let mut parsed_auto_alert_modal: Option<bool> = None;
         let mut parsed_watch_tools: Option<bool> = None;
         let mut parsed_watch_processes: Option<bool> = None;
+        let mut parsed_screenshot_alerts: Option<bool> = None;
         let mut parsed_reduce_motion: Option<bool> = None;
         let mut parsed_vnc_log: Option<PathBuf> = None;
         let mut parsed_encrypt_dirs: Option<Vec<PathBuf>> = None;
@@ -545,6 +549,13 @@ impl Config {
                     }
                     Err(err) => return Err(err),
                 },
+                "screenshot_alerts" => match parse_bool(val_bytes, line_num) {
+                    Ok(v) => parsed_screenshot_alerts = Some(v),
+                    Err(err) if lenient => {
+                        warnings.push(format!("{err}; using default screenshot_alerts"))
+                    }
+                    Err(err) => return Err(err),
+                },
                 "vnc_log" => match std::str::from_utf8(trim_ascii_bytes(val_bytes))
                     .map_err(|_| "vnc_log must be UTF-8")
                     .and_then(|v| Self::valid_vnc_log(v).map(|_| PathBuf::from(v)))
@@ -606,6 +617,9 @@ impl Config {
         if let Some(v) = parsed_watch_processes {
             cfg.watch_processes = v;
         }
+        if let Some(v) = parsed_screenshot_alerts {
+            cfg.screenshot_alerts = v;
+        }
         if let Some(v) = parsed_reduce_motion {
             cfg.reduce_motion = v;
         }
@@ -656,6 +670,7 @@ impl Config {
         out.extend_from_slice(format!("watch_rdp={}\n", self.watch_rdp).as_bytes());
         out.extend_from_slice(format!("watch_tools={}\n", self.watch_tools).as_bytes());
         out.extend_from_slice(format!("watch_processes={}\n", self.watch_processes).as_bytes());
+        out.extend_from_slice(format!("screenshot_alerts={}\n", self.screenshot_alerts).as_bytes());
         out.extend_from_slice(format!("reduce_motion={}\n", self.reduce_motion).as_bytes());
         let log = self
             .vnc_log
