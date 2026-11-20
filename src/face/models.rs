@@ -73,6 +73,36 @@ pub fn missing_mb(dir: &Path) -> u64 {
         .sum()
 }
 
+/// Bytes of the models in place so far, and in all. A model being
+/// downloaded counts with what has arrived, so this can drive a progress bar
+/// while another thread downloads.
+pub fn progress(dir: &Path) -> (u64, u64) {
+    let specs = parse(LIST);
+    let total = specs.iter().map(|s| s.size).sum();
+    let done = specs
+        .iter()
+        .map(|s| match fs::metadata(dir.join(s.file)) {
+            Ok(m) if m.len() == s.size => s.size,
+            _ => partial(dir, s.file).min(s.size),
+        })
+        .sum::<u64>();
+    (done.min(total), total)
+}
+
+/// Size of the largest download in progress for `file`.
+fn partial(dir: &Path, file: &str) -> u64 {
+    let prefix = format!(".download-{file}-");
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .max()
+        .unwrap_or(0)
+}
+
 fn verified(spec: &Spec, bytes: &[u8]) -> bool {
     bytes.len() as u64 == spec.size && format!("{:x}", Sha256::digest(bytes)) == spec.sha256
 }
@@ -211,6 +241,32 @@ mod tests {
         );
         assert!(origin
             .starts_with("https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa5"));
+    }
+
+    #[test]
+    fn progress_counts_finished_models_and_downloads_in_progress() {
+        let dir = temp("progress");
+        let (done, total) = progress(&dir);
+        assert_eq!(done, 0);
+        assert_eq!(total, 232_589 + 38_696_353);
+        fs::create_dir_all(&dir).unwrap();
+        // The small model is in place; the large one is a third downloaded.
+        fs::File::create(dir.join(DETECTOR))
+            .unwrap()
+            .set_len(232_589)
+            .unwrap();
+        fs::File::create(dir.join(format!(".download-{RECOGNIZER}-77")))
+            .unwrap()
+            .set_len(12_000_000)
+            .unwrap();
+        assert_eq!(progress(&dir), (232_589 + 12_000_000, total));
+        // A model of the wrong size doesn't count as finished.
+        fs::File::create(dir.join(RECOGNIZER))
+            .unwrap()
+            .set_len(5)
+            .unwrap();
+        assert_eq!(progress(&dir).0, 232_589 + 12_000_000);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

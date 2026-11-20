@@ -113,6 +113,12 @@ pub enum Msg {
     AlertClosed(Result<bool, String>),
     /// Open the unlock sheet and start the face check straight away.
     QuickFace,
+    /// Open the guided face unlock setup.
+    FaceSetup,
+    /// Go on to the next setup step (or retry the current one).
+    SetupNext,
+    /// The face models finished downloading, or failed to.
+    ModelsReady(Result<(), String>),
     /// Ask to restore every folder and reset the vault.
     RemoveAllPrompt,
     /// Ask to erase all encrypted storage (forgotten password).
@@ -125,6 +131,20 @@ impl std::fmt::Debug for Msg {
         write!(f, "BeauCold({:?})", std::mem::discriminant(self))
     }
 }
+/// The steps of the face unlock setup sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Setup {
+    /// What face unlock is, and what it stores where.
+    Intro,
+    /// Downloading the recognition models, with progress.
+    Download,
+    /// Enrolling the face (the Halo ring).
+    Enroll,
+    /// Saving the folder password, which turns face unlock on.
+    Password,
+    Done,
+}
+
 /// What a face check is for; picks the Halo ring's words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FaceCheck {
@@ -146,6 +166,8 @@ enum Modal {
     Pass(Mode),
     RemoveAll,
     EraseVault,
+    /// Guided face unlock setup.
+    FaceSetup(Setup),
     /// A new release is available (details in `App::update_release`).
     Update,
 }
@@ -362,8 +384,36 @@ impl App {
     }
     /// Sheets that offer the face check, where a switched-off camera matters.
     fn uses_camera(m: Option<&Modal>) -> bool {
-        matches!(m, Some(Modal::FaceSettings))
-            || matches!(m, Some(Modal::Pass(mode)) if mode.decrypting())
+        matches!(
+            m,
+            Some(Modal::FaceSettings | Modal::FaceSetup(Setup::Enroll | Setup::Password))
+        ) || matches!(m, Some(Modal::Pass(mode)) if mode.decrypting())
+    }
+    /// The setup step after `step`, skipping what is already done.
+    fn setup_after(&self, step: Setup) -> Setup {
+        match step {
+            Setup::Intro if vault::face::download_mb(&self.p) > 0 => Setup::Download,
+            Setup::Intro | Setup::Download if !self.face_enrolled => Setup::Enroll,
+            Setup::Intro | Setup::Download | Setup::Enroll => Setup::Password,
+            Setup::Password | Setup::Done => Setup::Done,
+        }
+    }
+    /// Show a setup step; the download step starts downloading at once.
+    fn setup_step(&mut self, step: Setup) -> Command<Msg> {
+        self.open(Modal::FaceSetup(step));
+        if step != Setup::Download {
+            return Command::none();
+        }
+        self.busy = true;
+        let paths = self.p.clone();
+        Command::perform(
+            async move {
+                tokio::task::spawn_blocking(move || vault::face::prepare_models(&paths))
+                    .await
+                    .map_err(|e| e.to_string())?
+            },
+            Msg::ModelsReady,
+        )
     }
     fn is_alert(m: Option<&Modal>) -> bool {
         matches!(
@@ -472,13 +522,15 @@ impl App {
             || self
                 .halo
                 .is_some_and(|(_, since, _)| since.elapsed() < Duration::from_secs(1))
+            || (matches!(self.modal, Some(Modal::FaceSetup(Setup::Done)))
+                && self.opened.elapsed() < Duration::from_secs(1))
             || self
                 .flash
                 .is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(3))
             || (self.tab == Tab::Monitor && self.active())
     }
     fn open(&mut self, m: Modal) {
-        if matches!(m, Modal::FaceSettings) {
+        if matches!(m, Modal::FaceSettings | Modal::FaceSetup(_)) {
             self.face_enrolled = vault::face::enrolled(&self.p);
         }
         if Self::uses_camera(Some(&m)) {
@@ -1433,6 +1485,33 @@ impl Application for App {
                     self.open(Modal::FaceSettings);
                 }
             }
+            Msg::FaceSetup => {
+                if !self.busy {
+                    return self.setup_step(Setup::Intro);
+                }
+            }
+            Msg::SetupNext => {
+                if let (false, Some(Modal::FaceSetup(step))) = (self.busy, &self.modal) {
+                    let step = *step;
+                    // A failed download is retried by going through it again.
+                    let next = if step == Setup::Download {
+                        Setup::Download
+                    } else {
+                        self.setup_after(step)
+                    };
+                    return self.setup_step(next);
+                }
+            }
+            Msg::ModelsReady(result) => {
+                self.busy = false;
+                if !matches!(self.modal, Some(Modal::FaceSetup(Setup::Download))) {
+                    return Command::none();
+                }
+                match result {
+                    Ok(()) => return self.setup_step(self.setup_after(Setup::Download)),
+                    Err(e) => self.error = e,
+                }
+            }
             Msg::FaceUnlock => {
                 if self.busy
                     || self.update_busy
@@ -1463,7 +1542,12 @@ impl Application for App {
                 );
             }
             Msg::FaceEnroll => {
-                if self.busy || !matches!(self.modal, Some(Modal::FaceSettings)) {
+                if self.busy
+                    || !matches!(
+                        self.modal,
+                        Some(Modal::FaceSettings | Modal::FaceSetup(Setup::Enroll))
+                    )
+                {
                     return Command::none();
                 }
                 self.camera_on = vault::face::camera_on();
@@ -1493,6 +1577,18 @@ impl Application for App {
             Msg::FaceProfileChanged(result) => {
                 self.busy = false;
                 let enrolling = matches!(self.halo, Some((_, _, FaceCheck::Enroll)));
+                if matches!(self.modal, Some(Modal::FaceSetup(_))) {
+                    // Stay in the setup; the Halo ring shows how it went.
+                    self.face_enrolled = vault::face::enrolled(&self.p);
+                    match result {
+                        Ok(()) => self.set_halo(halo::Kind::Matched, FaceCheck::Enroll),
+                        Err(error) => {
+                            self.error = error;
+                            self.set_halo(halo::Kind::Failed, FaceCheck::Enroll);
+                        }
+                    }
+                    return Command::none();
+                }
                 self.open(Modal::FaceSettings);
                 match result {
                     Ok(()) if enrolling => self.set_halo(halo::Kind::Matched, FaceCheck::Enroll),
@@ -1526,6 +1622,10 @@ impl Application for App {
             Msg::FaceConfigured(result) => {
                 self.busy = false;
                 match result {
+                    Ok(message) if matches!(self.modal, Some(Modal::FaceSetup(_))) => {
+                        self.notice = message;
+                        return self.setup_step(Setup::Done);
+                    }
                     Ok(message) => {
                         self.notice = message;
                         self.next();
@@ -1631,7 +1731,10 @@ impl Application for App {
                         Msg::FaceProfileChanged,
                     );
                 }
-                if matches!(self.modal, Some(Modal::FaceSettings)) {
+                if matches!(
+                    self.modal,
+                    Some(Modal::FaceSettings | Modal::FaceSetup(Setup::Password))
+                ) {
                     if !self.face_enrolled {
                         self.error = "Choose Enroll face first.".into();
                         return Command::none();
@@ -1846,6 +1949,44 @@ mod tests {
         let _ = app.update(Msg::InstallGocryptfs);
         assert!(!app.installing_helper);
         assert!(matches!(app.modal, Some(Modal::Pass(Mode::Encrypt))));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn face_setup_walks_through_its_steps() {
+        let home = std::env::temp_dir().join(format!("sg-face-setup-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = AppPaths::from_home(home.clone());
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Settings));
+        let _ = app.update(Msg::FaceSetup);
+        assert!(matches!(app.modal, Some(Modal::FaceSetup(Setup::Intro))));
+        // No models yet: the next step downloads them straight away.
+        let _ = app.update(Msg::SetupNext);
+        assert!(matches!(app.modal, Some(Modal::FaceSetup(Setup::Download))));
+        assert!(app.busy);
+        // A failed download stays on the step and can be retried.
+        let _ = app.update(Msg::ModelsReady(Err("offline".into())));
+        assert!(!app.busy && app.error == "offline");
+        let _ = app.update(Msg::SetupNext);
+        assert!(matches!(app.modal, Some(Modal::FaceSetup(Setup::Download))) && app.busy);
+        let _ = app.update(Msg::ModelsReady(Ok(())));
+        assert!(matches!(app.modal, Some(Modal::FaceSetup(Setup::Enroll))));
+        // Enrolling keeps the setup open and shows the result in the ring.
+        app.busy = true;
+        app.halo = Some((halo::Kind::Looking, Instant::now(), FaceCheck::Enroll));
+        let _ = app.update(Msg::FaceProfileChanged(Err("No clear face".into())));
+        assert!(matches!(app.modal, Some(Modal::FaceSetup(Setup::Enroll))));
+        assert!(matches!(app.halo, Some((halo::Kind::Failed, ..))));
+        app.halo = Some((halo::Kind::Looking, Instant::now(), FaceCheck::Enroll));
+        let _ = app.update(Msg::FaceProfileChanged(Ok(())));
+        assert!(matches!(app.halo, Some((halo::Kind::Matched, ..))));
+        let _ = app.update(Msg::SetupNext);
+        assert!(matches!(app.modal, Some(Modal::FaceSetup(Setup::Password))));
+        // Turning it on finishes the setup.
+        let _ = app.update(Msg::FaceConfigured(Ok("Face unlock enabled.".into())));
+        assert!(matches!(app.modal, Some(Modal::FaceSetup(Setup::Done))));
+        let _ = app.update(Msg::Close);
+        assert!(app.modal.is_none());
         std::fs::remove_dir_all(home).unwrap();
     }
 

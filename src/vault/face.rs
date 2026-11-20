@@ -49,6 +49,16 @@ pub fn camera_hidden() -> bool {
 /// What to tell someone whose camera is hidden.
 pub const CAMERA_HIDDEN: &str = session::CAMERA_HIDDEN;
 
+/// Bytes of the face models downloaded so far, and in all.
+pub fn download_progress(p: &AppPaths) -> (u64, u64) {
+    models::progress(&models_dir(p))
+}
+
+/// Download and check the face models now, so later steps start at once.
+pub fn prepare_models(p: &AppPaths) -> Result<()> {
+    models::load(&models_dir(p)).map(|_| ())
+}
+
 /// Megabytes of face models still to download (0 when ready).
 pub fn download_mb(p: &AppPaths) -> u64 {
     models::missing_mb(&models_dir(p))
