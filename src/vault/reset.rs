@@ -152,8 +152,10 @@ mod tests {
         fs::create_dir_all(store.join("cipher")).unwrap();
         fs::write(store.join("cipher/gocryptfs.conf"), b"conf").unwrap();
         fs::create_dir_all(p.vault_dir.join(".import-1")).unwrap();
-        let mut config = crate::config::Config::default();
-        config.encrypt_dirs = vec![folder.clone()];
+        let config = crate::config::Config {
+            encrypt_dirs: vec![folder.clone()],
+            ..crate::config::Config::default()
+        };
         config.save_atomic(&p).unwrap();
 
         erase_with(&p, &[]).unwrap();

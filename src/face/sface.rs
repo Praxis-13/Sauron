@@ -278,7 +278,7 @@ mod tests {
         assert_eq!(out.at(111, 111), 0);
         // Half a pixel to the left blends neighbours evenly.
         let out = warp_affine(&src, &[[1., 0., -0.5], [0., 1., 0.]]);
-        let expected = (src.at(10, 3) as u16 + src.at(11, 3) as u16 + 1) / 2;
+        let expected = (src.at(10, 3) as u16 + src.at(11, 3) as u16).div_ceil(2);
         assert_eq!(out.at(10, 3) as u16, expected);
     }
 }

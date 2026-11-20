@@ -249,10 +249,7 @@ impl AuditLogger {
 
         Err(AuditError::Io {
             path: self.log_path.clone(),
-            source: io::Error::new(
-                ErrorKind::Other,
-                "exceeded rotation retry limit while acquiring audit.log",
-            ),
+            source: io::Error::other("exceeded rotation retry limit while acquiring audit.log"),
         })
     }
 }
@@ -276,7 +273,6 @@ fn rotated_path(log_path: &Path) -> PathBuf {
 fn open_log_file(path: &Path) -> Result<File, AuditError> {
     OpenOptions::new()
         .create(true)
-        .write(true)
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)

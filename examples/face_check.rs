@@ -60,8 +60,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for path in frames {
                 let frame = Gray::read_pgm(Path::new(path))?;
                 let size = (frame.width, frame.height);
-                if !detectors.contains_key(&size) {
-                    detectors.insert(size, yunet::Detector::load(&det, size.0, size.1)?);
+                if let std::collections::hash_map::Entry::Vacant(e) = detectors.entry(size) {
+                    e.insert(yunet::Detector::load(&det, size.0, size.1)?);
                 }
                 let detector = &detectors[&size];
                 let mut via = "original";

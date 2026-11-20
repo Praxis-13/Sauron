@@ -56,8 +56,8 @@ pub fn apply(src: &Gray, clip_limit: f32, tiles_x: usize, tiles_y: usize) -> Gra
                 for bin in hist.iter_mut() {
                     *bin += batch;
                 }
-                if residual != 0 {
-                    let step = (BINS / residual).max(1);
+                if let Some(step) = BINS.checked_div(residual) {
+                    let step = step.max(1);
                     let mut i = 0;
                     while i < BINS && residual > 0 {
                         hist[i] += 1;

@@ -62,9 +62,24 @@ fn vault_path_validation_and_add_path_boundaries() {
     assert_eq!(added, priv_dir);
 
     // Reject overlap (parent/child and duplicate)
-    assert!(vault::add_path(&paths, &sub_dir.to_string_lossy(), &[added.clone()]).is_err());
-    assert!(vault::add_path(&paths, &priv_dir.to_string_lossy(), &[added.clone()]).is_err());
-    assert!(vault::add_path(&paths, &home.to_string_lossy(), &[other_dir.clone()]).is_err());
+    assert!(vault::add_path(
+        &paths,
+        &sub_dir.to_string_lossy(),
+        std::slice::from_ref(&added)
+    )
+    .is_err());
+    assert!(vault::add_path(
+        &paths,
+        &priv_dir.to_string_lossy(),
+        std::slice::from_ref(&added)
+    )
+    .is_err());
+    assert!(vault::add_path(
+        &paths,
+        &home.to_string_lossy(),
+        std::slice::from_ref(&other_dir)
+    )
+    .is_err());
 
     // Reject $HOME, $HOME/., ./.., outside $HOME, missing, file, control chars
     let reg_file = home.join("file.txt");
@@ -236,7 +251,7 @@ fn failed_import_keeps_source_and_does_not_create_archives() {
     let result = vault::execute(
         &p,
         Mode::Encrypt,
-        &[dir.clone()],
+        std::slice::from_ref(&dir),
         Zeroizing::new(String::new()),
         None,
     );
@@ -363,8 +378,15 @@ fn roundtrip(install: bool) {
     let dir = p.home_dir.join("Private");
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("note"), b"first").unwrap();
-    let run =
-        |mode, pw: &str| vault::execute(&p, mode, &[dir.clone()], Zeroizing::new(pw.into()), None);
+    let run = |mode, pw: &str| {
+        vault::execute(
+            &p,
+            mode,
+            std::slice::from_ref(&dir),
+            Zeroizing::new(pw.into()),
+            None,
+        )
+    };
     let result = run(Mode::Encrypt, "test").unwrap();
     assert!(!result.warnings.is_empty());
     assert!(dir.is_dir() && !dir.join("note").exists());
@@ -386,7 +408,7 @@ fn roundtrip(install: bool) {
     vault::execute(
         &p,
         Mode::Encrypt,
-        &[second.clone()],
+        std::slice::from_ref(&second),
         Zeroizing::new("test".into()),
         None,
     )

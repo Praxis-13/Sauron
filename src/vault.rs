@@ -592,10 +592,10 @@ pub fn execute(
         }
         validated.push(path);
     }
-    if mode.decrypting() || planned.iter().any(|dir| !managed(p, dir)) {
-        if pass.is_empty() || pass.len() > 1023 || pass.bytes().any(|b| matches!(b, 0 | 10 | 13)) {
-            return Err("Enter a single-line passphrase of up to 1023 bytes.".into());
-        }
+    if (mode.decrypting() || planned.iter().any(|dir| !managed(p, dir)))
+        && (pass.is_empty() || pass.len() > 1023 || pass.bytes().any(|b| matches!(b, 0 | 10 | 13)))
+    {
+        return Err("Enter a single-line passphrase of up to 1023 bytes.".into());
     }
     let mut outcome = VaultOutcome::default();
     if legacy {

@@ -119,16 +119,19 @@ fn hides_pids(mountinfo: &str) -> bool {
     })
 }
 
+// The only failure is /proc being unreadable; callers only need to know that.
+#[allow(clippy::result_unit_err)]
 pub fn scan() -> Result<Scan, ()> {
     let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let mut scan = scan_root(Path::new("/proc"), &mountinfo)?;
     let table = fs::read_to_string("/proc/sysvipc/shm").unwrap_or_default();
     let frames = frame_sizes(&screen_sizes());
-    scan.found.extend(captures(&table, &frames, std::process::id(), |pid| {
-        fs::read_to_string(format!("/proc/{pid}/comm"))
-            .ok()
-            .map(|c| c.trim_end().to_owned())
-    }));
+    scan.found
+        .extend(captures(&table, &frames, std::process::id(), |pid| {
+            fs::read_to_string(format!("/proc/{pid}/comm"))
+                .ok()
+                .map(|c| c.trim_end().to_owned())
+        }));
     scan.found.sort();
     scan.found.dedup();
     Ok(scan)
@@ -200,9 +203,11 @@ fn captures(
         else {
             continue;
         };
-        let (Ok(cpid), Ok(lpid), Ok(cuid)) =
-            (u32::try_from(cpid), u32::try_from(lpid), u32::try_from(cuid))
-        else {
+        let (Ok(cpid), Ok(lpid), Ok(cuid)) = (
+            u32::try_from(cpid),
+            u32::try_from(lpid),
+            u32::try_from(cuid),
+        ) else {
             continue;
         };
         if !frames.contains(&size) || nattch < 2 || cpid == lpid || cpid == own_pid {
@@ -231,6 +236,7 @@ fn captures(
     found
 }
 
+#[allow(clippy::result_unit_err)]
 pub fn scan_root(root: &Path, mountinfo: &str) -> Result<Scan, ()> {
     let mut found = Vec::new();
     for entry in fs::read_dir(root).map_err(|_| ())? {
@@ -338,11 +344,22 @@ mod tests {
         );
         // A second monitor's size counts too.
         assert_eq!(
-            captures(&format!("{SHM_HEADER}{}", shm(1280 * 1024 * 4, 20, 10, 2)), &frames, 99, names).len(),
+            captures(
+                &format!("{SHM_HEADER}{}", shm(1280 * 1024 * 4, 20, 10, 2)),
+                &frames,
+                99,
+                names
+            )
+            .len(),
             1
         );
         // An admin's capture hidden by hidepid is still reported.
-        let hidden = captures(&format!("{SHM_HEADER}{}", shm(8_294_400, 77, 78, 2)), &frames, 99, names);
+        let hidden = captures(
+            &format!("{SHM_HEADER}{}", shm(8_294_400, 77, 78, 2)),
+            &frames,
+            99,
+            names,
+        );
         assert_eq!(hidden[0].program, "a hidden program");
     }
 
@@ -363,7 +380,13 @@ mod tests {
             );
         }
         // Without a reachable X display nothing is guessed.
-        assert!(captures(&format!("{SHM_HEADER}{}", shm(8_294_400, 20, 10, 2)), &[], 99, names).is_empty());
+        assert!(captures(
+            &format!("{SHM_HEADER}{}", shm(8_294_400, 20, 10, 2)),
+            &[],
+            99,
+            names
+        )
+        .is_empty());
     }
 
     /// Run while sharing the screen to check detection on real hardware:

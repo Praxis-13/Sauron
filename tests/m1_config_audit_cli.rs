@@ -260,8 +260,10 @@ fn config_rejects_control_chars_in_encrypt_dirs() {
         PathBuf::from("/tmp/evil\rkey=val"),
         PathBuf::from("/tmp/evil\0null"),
     ] {
-        let mut cfg = Config::default();
-        cfg.encrypt_dirs = vec![bad];
+        let cfg = Config {
+            encrypt_dirs: vec![bad],
+            ..Config::default()
+        };
         assert!(matches!(
             cfg.save_atomic(&paths),
             Err(ConfigError::InvalidPath(_))
@@ -802,8 +804,10 @@ fn config_load_with_fallback_still_refuses_symlinks_and_non_files() {
 fn monitor_switch_and_custom_port_persist_independently_of_preset() {
     let tmp = TestDir::new("custom_rule");
     let paths = AppPaths::from_home(tmp.path().to_path_buf());
-    let mut cfg = Config::default();
-    cfg.monitoring = false;
+    let mut cfg = Config {
+        monitoring: false,
+        ..Config::default()
+    };
     cfg.custom_ports.insert(2000, "VNC · lab".into());
     cfg.apply_preset(SecurityPreset::Normal);
     cfg.save_atomic(&paths).unwrap();

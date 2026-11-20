@@ -944,7 +944,7 @@ impl Application for App {
                     self.notice = format!("x11vnc log: {e}.");
                     return Command::none();
                 }
-                if self.c.vnc_log != PathBuf::from(log) {
+                if self.c.vnc_log.as_path() != std::path::Path::new(log) {
                     self.c.vnc_log = PathBuf::from(log);
                     self.watch = Watch::default();
                 }
@@ -1641,6 +1641,18 @@ impl Application for App {
     }
 }
 
+/// Run an update check off the UI thread.
+fn check_updates(auto: bool) -> Command<Msg> {
+    Command::perform(
+        async {
+            tokio::task::spawn_blocking(beaucold::updates::check)
+                .await
+                .map_err(|e| e.to_string())?
+        },
+        move |result| Msg::UpdatesChecked(auto, result),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1811,16 +1823,4 @@ mod tests {
         assert!(Config::load(&app.p).unwrap().monitoring);
         std::fs::remove_dir_all(home).unwrap();
     }
-}
-
-/// Run an update check off the UI thread.
-fn check_updates(auto: bool) -> Command<Msg> {
-    Command::perform(
-        async {
-            tokio::task::spawn_blocking(beaucold::updates::check)
-                .await
-                .map_err(|e| e.to_string())?
-        },
-        move |result| Msg::UpdatesChecked(auto, result),
-    )
 }

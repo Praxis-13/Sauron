@@ -4,7 +4,7 @@ use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -908,12 +908,12 @@ fn ensure_secure_config_dir(paths: &AppPaths) -> Result<fs::File, ConfigError> {
     Ok(dir_file)
 }
 
-fn map_open_err(path: &PathBuf, err: io::Error) -> ConfigError {
+fn map_open_err(path: &Path, err: io::Error) -> ConfigError {
     match err.raw_os_error() {
-        Some(libc::ELOOP) => ConfigError::SymlinkDetected(path.clone()),
-        Some(libc::ENOTDIR) => ConfigError::NotADirectory(path.clone()),
+        Some(libc::ELOOP) => ConfigError::SymlinkDetected(path.to_path_buf()),
+        Some(libc::ENOTDIR) => ConfigError::NotADirectory(path.to_path_buf()),
         _ => ConfigError::Io {
-            path: path.clone(),
+            path: path.to_path_buf(),
             source: err,
         },
     }
@@ -1156,8 +1156,10 @@ encrypt_dirs=/home/example/Documents/very_secret_files_pls;
         let weird_dir = PathBuf::from(OsString::from_vec(
             b"/tmp/dir_\xFF_with;semi\\slash#hash=eq".to_vec(),
         ));
-        let mut cfg = Config::default();
-        cfg.encrypt_dirs = vec![weird_dir.clone()];
+        let cfg = Config {
+            encrypt_dirs: vec![weird_dir.clone()],
+            ..Config::default()
+        };
         cfg.save_atomic(&paths).unwrap();
 
         // Inject non-UTF-8 comment and non-UTF-8 unknown key.

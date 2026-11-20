@@ -170,9 +170,11 @@ fn net_watch_port_boundaries_and_detector_toggles() {
 
     // Strict config: VNC + SSH + RDP
     let mut watch_strict = Watch::default();
-    let mut cfg_strict = Config::default();
-    cfg_strict.watch_ssh = true;
-    cfg_strict.watch_rdp = true;
+    let cfg_strict = Config {
+        watch_ssh: true,
+        watch_rdp: true,
+        ..Config::default()
+    };
     let ev_all = watch_strict.poll_paths(&cfg_strict, &tcp, &tcp6, &log, t0);
     let protos: Vec<(&str, u16)> = ev_all.iter().map(|p| (p.protocol, p.local)).collect();
     assert_eq!(
@@ -182,10 +184,12 @@ fn net_watch_port_boundaries_and_detector_toggles() {
 
     // All detectors OFF -> nothing emitted for sockets or log lines
     let mut watch_paused = Watch::default();
-    let mut cfg_paused = Config::default();
-    cfg_paused.watch_vnc = false;
-    cfg_paused.watch_ssh = false;
-    cfg_paused.watch_rdp = false;
+    let cfg_paused = Config {
+        watch_vnc: false,
+        watch_ssh: false,
+        watch_rdp: false,
+        ..Config::default()
+    };
     assert!(watch_paused
         .poll_paths(&cfg_paused, &tcp, &tcp6, &log, t0)
         .is_empty());
@@ -205,8 +209,10 @@ fn net_watch_port_boundaries_and_detector_toggles() {
 fn net_watch_ipv6_and_ipv4_mapped_normalization() {
     let tmp = TestDir::new("ipv6");
     let (tcp, tcp6, log) = tmp.fixtures();
-    let mut cfg = Config::default();
-    cfg.watch_vnc = true;
+    let cfg = Config {
+        watch_vnc: true,
+        ..Config::default()
+    };
     let mut watch = Watch::default();
     let t0 = Instant::now();
 
@@ -264,8 +270,10 @@ fn net_watch_ipv6_and_ipv4_mapped_normalization() {
 fn net_watch_dedup_close_reconnect_and_multi_port() {
     let tmp = TestDir::new("dedup");
     let (tcp, tcp6, log) = tmp.fixtures();
-    let mut cfg = Config::default();
-    cfg.watch_ssh = true;
+    let cfg = Config {
+        watch_ssh: true,
+        ..Config::default()
+    };
     let mut watch = Watch::default();
     let t0 = Instant::now();
     let lip = Ipv4Addr::new(127, 0, 0, 1);

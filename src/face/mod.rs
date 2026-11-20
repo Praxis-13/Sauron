@@ -213,11 +213,10 @@ fn parse_pgm(bytes: &[u8]) -> Option<Gray> {
 pub(crate) fn round_even(x: f32) -> i32 {
     let floor = x.floor();
     let diff = x - floor;
+    // Below half rounds down; exactly half rounds to the even neighbour.
     let r = if diff > 0.5 {
         floor + 1.
-    } else if diff < 0.5 {
-        floor
-    } else if floor % 2. == 0. {
+    } else if diff < 0.5 || floor % 2. == 0. {
         floor
     } else {
         floor + 1.
@@ -275,9 +274,16 @@ mod tests {
     #[ignore = "needs frames captured on real hardware"]
     fn captured_frames() {
         let dir = std::env::var("BC_FRAMES").expect("BC_FRAMES=<dir of .pgm frames>");
-        let mut files: Vec<_> = fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+        let mut files: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
         files.sort();
-        for file in files.iter().filter(|f| f.extension().is_some_and(|e| e == "pgm")) {
+        for file in files
+            .iter()
+            .filter(|f| f.extension().is_some_and(|e| e == "pgm"))
+        {
             let frame = Gray::read_pgm(file).unwrap();
             println!(
                 "{} lit={} hazy={}",

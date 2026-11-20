@@ -152,10 +152,12 @@ pub fn classify(error: &std::io::Error) -> Attempt {
         (_, Some(code)) if [libc::ENODEV, libc::ENOENT, libc::EIO, libc::ENXIO].contains(&code) => {
             Attempt::Hidden
         }
-        (_, Some(libc::EBUSY)) => Attempt::Fail(
-            "Another app is using the camera. Close it and try again.".into(),
+        (_, Some(libc::EBUSY)) => {
+            Attempt::Fail("Another app is using the camera. Close it and try again.".into())
+        }
+        _ => Attempt::Fail(
+            "Cannot open the camera. Close other camera applications and retry.".into(),
         ),
-        _ => Attempt::Fail("Cannot open the camera. Close other camera applications and retry.".into()),
     }
 }
 /// What [`HazeWatch`] makes of a lit picture.
@@ -445,11 +447,25 @@ mod tests {
     #[test]
     fn a_silent_or_vanished_camera_counts_as_hidden() {
         use std::io::{Error, ErrorKind};
-        assert_eq!(classify(&Error::new(ErrorKind::TimedOut, "no picture")), Attempt::Hidden);
-        assert_eq!(classify(&Error::from_raw_os_error(libc::ENODEV)), Attempt::Hidden);
-        assert_eq!(classify(&Error::from_raw_os_error(libc::ENOENT)), Attempt::Hidden);
-        assert!(matches!(classify(&Error::from_raw_os_error(libc::EBUSY)), Attempt::Fail(m) if m.contains("Another app")));
-        assert!(matches!(classify(&Error::from_raw_os_error(libc::EACCES)), Attempt::Fail(_)));
+        assert_eq!(
+            classify(&Error::new(ErrorKind::TimedOut, "no picture")),
+            Attempt::Hidden
+        );
+        assert_eq!(
+            classify(&Error::from_raw_os_error(libc::ENODEV)),
+            Attempt::Hidden
+        );
+        assert_eq!(
+            classify(&Error::from_raw_os_error(libc::ENOENT)),
+            Attempt::Hidden
+        );
+        assert!(
+            matches!(classify(&Error::from_raw_os_error(libc::EBUSY)), Attempt::Fail(m) if m.contains("Another app"))
+        );
+        assert!(matches!(
+            classify(&Error::from_raw_os_error(libc::EACCES)),
+            Attempt::Fail(_)
+        ));
     }
 
     fn unit(angle: f32) -> Vec<f32> {

@@ -30,6 +30,17 @@ use std::time::Instant;
 
 type El<'a> = Element<'a, Msg>;
 
+/// One detector tile: which detector, its icon, name, detail line, its
+/// on/off switch (state and key, if it has one), and whether it is active.
+type TileSpec<'a> = (
+    Detector,
+    Icon,
+    &'a str,
+    String,
+    Option<(bool, Switch)>,
+    bool,
+);
+
 const SIDEBAR: f32 = 200.;
 const BAR: f32 = 38.;
 
@@ -572,7 +583,7 @@ impl App {
             1 => "1 port".to_string(),
             n => format!("{n} ports"),
         };
-        let specs: Vec<(Detector, Icon, &str, String, Option<(bool, Switch)>, bool)> = vec![
+        let specs: Vec<TileSpec> = vec![
             (
                 Detector::Programs,
                 Icon::ScreenShare,
@@ -1479,8 +1490,16 @@ impl App {
             }
             Modal::FaceSettings => {
                 body = body
-                    .push(row![icon(Icon::FaceId, 22).style(k.accent), title("Face unlock")].spacing(8).align_items(Alignment::Center))
-                    .push(para(if self.face_enrolled { "A face is enrolled on this computer." } else { "Enroll your face with the infrared camera first." }));
+                    .push(
+                        row![icon(Icon::FaceId, 22).style(k.accent), title("Face unlock")]
+                            .spacing(8)
+                            .align_items(Alignment::Center),
+                    )
+                    .push(para(if self.face_enrolled {
+                        "A face is enrolled on this computer."
+                    } else {
+                        "Enroll your face with the infrared camera first."
+                    }));
                 if !self.camera_on || self.camera_hidden {
                     body = body.push(self.camera_warning(k));
                 }
@@ -1584,7 +1603,13 @@ impl App {
                                 field(k, "~/Private", &self.dir)
                                     .on_input(Msg::Path)
                                     .on_submit(Msg::Add),
-                                btn(k, Btn::Push, Some(Icon::Folder), "Choose…", (!self.choosing_folder).then_some(Msg::ChooseFolder)),
+                                btn(
+                                    k,
+                                    Btn::Push,
+                                    Some(Icon::Folder),
+                                    "Choose…",
+                                    (!self.choosing_folder).then_some(Msg::ChooseFolder)
+                                ),
                                 btn(k, Btn::Push, Some(Icon::Plus), "Add folder", Some(Msg::Add)),
                             ]
                             .spacing(8),

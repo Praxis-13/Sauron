@@ -184,11 +184,15 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
                 if !line.is_empty() {
                     out.push(std::mem::take(&mut line));
                 }
-                let cut = word.char_indices().nth(width).map_or(word.len(), |(i, _)| i);
+                let cut = word
+                    .char_indices()
+                    .nth(width)
+                    .map_or(word.len(), |(i, _)| i);
                 out.push(word[..cut].to_owned());
                 word = &word[cut..];
             }
-            let needed = line.chars().count() + usize::from(!line.is_empty()) + word.chars().count();
+            let needed =
+                line.chars().count() + usize::from(!line.is_empty()) + word.chars().count();
             if !line.is_empty() && needed > width {
                 out.push(std::mem::take(&mut line));
             }
@@ -292,10 +296,19 @@ mod tests {
     #[test]
     fn wraps_at_spaces_and_keeps_line_breaks() {
         assert_eq!(
-            wrap("Screen capture is running (chrome, pid 1309434, uid 101839)", 50),
-            ["Screen capture is running (chrome, pid 1309434,", "uid 101839)"]
+            wrap(
+                "Screen capture is running (chrome, pid 1309434, uid 101839)",
+                50
+            ),
+            [
+                "Screen capture is running (chrome, pid 1309434,",
+                "uid 101839)"
+            ]
         );
-        assert_eq!(wrap("VNC · 1.2.3.4\nDetected now", 50), ["VNC · 1.2.3.4", "Detected now"]);
+        assert_eq!(
+            wrap("VNC · 1.2.3.4\nDetected now", 50),
+            ["VNC · 1.2.3.4", "Detected now"]
+        );
         assert_eq!(wrap("abcdefgh ij", 4), ["abcd", "efgh", "ij"]);
         assert!(wrap("", 10).is_empty());
     }

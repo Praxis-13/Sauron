@@ -10,7 +10,7 @@ use iced::{
 static UI_FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 pub fn choose_fonts() -> &'static str {
-    *UI_FAMILY.get_or_init(|| {
+    UI_FAMILY.get_or_init(|| {
         let installed = |family: &str| {
             std::process::Command::new(beaucold::tools::path("fc-list"))
                 .args(["-q", family])
