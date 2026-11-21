@@ -19,7 +19,10 @@ use std::{
 use zeroize::Zeroizing;
 
 mod installer;
-pub use installer::{executable as gocryptfs_path, install_gocryptfs};
+pub use installer::{
+    check_gocryptfs, executable as gocryptfs_path, install_gocryptfs, GocryptfsStatus,
+    GocryptfsVersion, MIN_VERSION as MIN_GOCRYPTFS_VERSION,
+};
 pub mod face;
 mod overlay;
 mod reset;

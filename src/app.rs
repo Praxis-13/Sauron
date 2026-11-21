@@ -80,6 +80,8 @@ pub enum Msg {
     DownloadUpdate,
     UpdateDownloaded(Result<(), String>),
     InstallGocryptfs,
+    UpdateGocryptfs,
+    GocryptfsChecked(vault::GocryptfsStatus),
     FaceSettings,
     FaceUnlock,
     FaceForget,
@@ -219,7 +221,12 @@ pub struct App {
     pass: Zeroizing<String>,
     again: Zeroizing<String>,
     installing_helper: bool,
+    helper_updating: bool,
     helper_status: String,
+    helper_version: Option<vault::GocryptfsVersion>,
+    helper_outdated: bool,
+    helper_update: Option<vault::GocryptfsVersion>,
+    helper_can_install: bool,
     update_status: String,
     update_busy: bool,
     update_release: Option<beaucold::updates::Release>,
@@ -722,6 +729,11 @@ impl Application for App {
             update_skipped: None,
             helper_status,
             helper_ready,
+            helper_updating: false,
+            helper_version: None,
+            helper_outdated: false,
+            helper_update: None,
+            helper_can_install: false,
             setup_pending: false,
             face_enrolled,
             camera_on: true,
@@ -796,6 +808,7 @@ impl Application for App {
             Command::none()
         };
         let check = Command::perform(async {}, |_| Msg::AutoCheckUpdates);
+        let gocryptfs = check_gocryptfs(app.p.clone());
         // Earlier versions saved the face profile unencrypted; move it into
         // the keyring and wipe the file.
         let paths = app.p.clone();
@@ -804,7 +817,7 @@ impl Application for App {
             off_runtime_result("face profile", secure_job),
             Msg::ProfileSecured,
         );
-        (app, Command::batch([startup, check, secure]))
+        (app, Command::batch([startup, check, gocryptfs, secure]))
     }
     fn title(&self) -> String {
         "BeauCold".into()
@@ -1020,6 +1033,7 @@ impl Application for App {
                     return Command::none();
                 }
                 self.installing_helper = true;
+                self.helper_updating = false;
                 self.helper_status = "Downloading and checking gocryptfs…".into();
                 let paths = self.p.clone();
                 return Command::perform(
@@ -1031,17 +1045,103 @@ impl Application for App {
                     Msg::GocryptfsInstalled,
                 );
             }
+            Msg::UpdateGocryptfs => {
+                if self.installing_helper || self.update_busy || self.busy {
+                    return Command::none();
+                }
+                self.installing_helper = true;
+                self.helper_updating = true;
+                self.helper_status = "Updating gocryptfs…".into();
+                let paths = self.p.clone();
+                return Command::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || vault::install_gocryptfs(&paths))
+                            .await
+                            .map_err(|e| e.to_string())?
+                    },
+                    Msg::GocryptfsInstalled,
+                );
+            }
             Msg::GocryptfsInstalled(result) => {
+                let updating = std::mem::take(&mut self.helper_updating);
                 self.installing_helper = false;
-                self.helper_ready = result.is_ok();
-                if self.helper_ready {
-                    if self.modal.is_some() {
-                        self.setup_pending = true;
-                    } else {
-                        self.directory_setup();
+                match result {
+                    Ok(message) => {
+                        self.helper_ready = true;
+                        self.helper_status = message;
+                        if !updating {
+                            if self.modal.is_some() {
+                                self.setup_pending = true;
+                            } else {
+                                self.directory_setup();
+                            }
+                        }
+                        return check_gocryptfs(self.p.clone());
+                    }
+                    Err(e) => {
+                        self.helper_ready = vault::gocryptfs_path(&self.p).is_ok();
+                        let verb = if updating { "Update" } else { "Installation" };
+                        self.helper_status = format!("{verb} failed: {e}");
                     }
                 }
-                self.helper_status = result.unwrap_or_else(|e| format!("Installation failed: {e}"));
+            }
+            Msg::GocryptfsChecked(status) => {
+                if self.installing_helper {
+                    return Command::none();
+                }
+                let min = vault::MIN_GOCRYPTFS_VERSION;
+                let min_str = format!("{}.{}.{}", min.0, min.1, min.2);
+                match status {
+                    vault::GocryptfsStatus::Ready {
+                        path,
+                        version,
+                        update_available,
+                    } => {
+                        self.helper_ready = true;
+                        self.helper_outdated = false;
+                        self.helper_version = version;
+                        self.helper_update = update_available;
+                        self.helper_can_install = update_available.is_some();
+                        self.helper_status = match (version, update_available) {
+                            (Some(v), Some(next)) => {
+                                format!("gocryptfs {v} · {next} available ({})", path.display())
+                            }
+                            (Some(v), None) => format!("gocryptfs {v} · {}", path.display()),
+                            (None, _) => format!("Using {}", path.display()),
+                        };
+                    }
+                    vault::GocryptfsStatus::Outdated {
+                        path,
+                        version,
+                        update_available,
+                    } => {
+                        self.helper_ready = true;
+                        self.helper_outdated = true;
+                        self.helper_version = Some(version);
+                        self.helper_update = update_available;
+                        self.helper_can_install = update_available.is_some();
+                        self.helper_status = match update_available {
+                            Some(next) => format!(
+                                "gocryptfs {version} is outdated ({min_str}+ recommended; {next} available)"
+                            ),
+                            None => format!(
+                                "gocryptfs {version} is outdated ({min_str}+ recommended) · {}",
+                                path.display()
+                            ),
+                        };
+                    }
+                    vault::GocryptfsStatus::Missing {
+                        reason,
+                        can_install,
+                    } => {
+                        self.helper_ready = false;
+                        self.helper_outdated = false;
+                        self.helper_version = None;
+                        self.helper_update = None;
+                        self.helper_can_install = can_install;
+                        self.helper_status = reason;
+                    }
+                }
             }
             Msg::SaveRule => {
                 if let Some(port) = self
@@ -2318,6 +2418,19 @@ fn render_banner_rgba(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(rgba.into_raw())
 }
 
+/// Check gocryptfs installation and version off the UI thread.
+fn check_gocryptfs(paths: AppPaths) -> Command<Msg> {
+    let fallback = vault::GocryptfsStatus::Missing {
+        reason: "Could not check gocryptfs.".into(),
+        can_install: false,
+    };
+    let job = move || vault::check_gocryptfs(&paths);
+    Command::perform(
+        off_runtime("gocryptfs check", job),
+        move |result| Msg::GocryptfsChecked(result.unwrap_or(fallback)),
+    )
+}
+
 /// Run an update check off the UI thread.
 fn check_updates(auto: bool) -> Command<Msg> {
     Command::perform(
@@ -2720,6 +2833,53 @@ mod tests {
         app.busy = true;
         let _ = app.update(Msg::FaceProfileChanged(Ok(())));
         assert!(!app.busy && matches!(app.modal, Some(Modal::FaceSettings)));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn gocryptfs_status_tracks_missing_outdated_and_available_updates() {
+        let home = std::env::temp_dir().join(format!(
+            "sg-gcfs-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir(&home).unwrap();
+        let paths = AppPaths::from_home(home.clone());
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Settings));
+        let old = vault::GocryptfsVersion {
+            major: 1,
+            minor: 7,
+            patch: 1,
+        };
+        let current = vault::GocryptfsVersion {
+            major: 1,
+            minor: 8,
+            patch: 0,
+        };
+        let newer = vault::GocryptfsVersion {
+            major: 2,
+            minor: 4,
+            patch: 0,
+        };
+        let _ = app.update(Msg::GocryptfsChecked(vault::GocryptfsStatus::Missing {
+            reason: "Not found".into(),
+            can_install: true,
+        }));
+        assert!(!app.helper_ready && !app.helper_outdated && app.helper_can_install);
+        let _ = app.update(Msg::GocryptfsChecked(vault::GocryptfsStatus::Outdated {
+            path: PathBuf::from("/usr/bin/gocryptfs"),
+            version: old,
+            update_available: Some(newer),
+        }));
+        assert!(app.helper_ready && app.helper_outdated && app.helper_update == Some(newer));
+        assert!(app.helper_status.contains("1.7.1") && app.helper_status.contains("2.4.0"));
+        let _ = app.update(Msg::GocryptfsChecked(vault::GocryptfsStatus::Ready {
+            path: PathBuf::from("/usr/bin/gocryptfs"),
+            version: Some(current),
+            update_available: None,
+        }));
+        assert!(app.helper_ready && !app.helper_outdated && app.helper_update.is_none());
+        assert!(app.helper_status.contains("1.8.0"));
         std::fs::remove_dir_all(home).unwrap();
     }
 }

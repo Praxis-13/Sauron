@@ -639,14 +639,6 @@ impl App {
                 tcp_down,
             ),
             (
-                Detector::Custom,
-                Icon::Plug,
-                "Custom ports",
-                custom,
-                None,
-                tcp_down,
-            ),
-            (
                 Detector::Devices,
                 Icon::Headset,
                 "Camera & mic",
@@ -671,12 +663,20 @@ impl App {
                 Some((self.c.screenshot_alerts, Switch::Screenshots)),
                 self.screenshots_unavailable,
             ),
+            (
+                Detector::Custom,
+                Icon::Plug,
+                "Custom ports",
+                custom,
+                None,
+                tcp_down,
+            ),
         ];
         let mut grid = Column::new().spacing(8);
         let mut line = Row::new().spacing(8);
         let count = specs.len();
         for (i, (det, glyph, name, detail, toggle, limited)) in specs.into_iter().enumerate() {
-            line = line.push(self.tile(k, i, det, glyph, name, detail, toggle, limited));
+            line = line.push(self.tile(k, det, glyph, name, detail, toggle, limited));
             if i % 4 == 3 || i + 1 == count {
                 for _ in (i % 4)..3 {
                     line = line.push(Space::with_width(Length::FillPortion(1)));
@@ -692,7 +692,6 @@ impl App {
     fn tile<'a>(
         &'a self,
         k: Colors,
-        index: usize,
         det: Detector,
         glyph: Icon,
         name: &str,
@@ -706,24 +705,10 @@ impl App {
             .filter(|(d, _)| *d == det)
             .map(|(_, at)| at.elapsed().as_secs_f32())
             .filter(|e| *e < 2.5);
-        // A quick accent outline sweeps across the tiles to show each scan.
-        let scan = if on && self.motion() && flash.is_none() {
-            let phase = (self.t() - index as f32 * 0.35).rem_euclid(3.5);
-            if phase < 0.45 {
-                1. - phase / 0.45
-            } else {
-                0.
-            }
-        } else {
-            0.
-        };
+        let idle_fg = if on { k.text } else { k.tertiary };
         let (bg, edge, fg) = match flash {
             Some(_) => (k.tint(k.danger), k.danger, k.danger),
-            None => (
-                k.group,
-                alpha(k.accent, 0.8 * scan),
-                if on { k.text } else { k.tertiary },
-            ),
+            None => (k.group, Color::TRANSPARENT, idle_fg),
         };
         let control: El = match toggle {
             Some((v, key)) => switch(k, v, 14, move |b| Msg::Toggle(key, b)),
@@ -1003,6 +988,81 @@ impl App {
         if !self.dir_error.is_empty() {
             page = page.push(label(&self.dir_error, 12, k.danger));
         }
+        if !self.helper_ready && !self.installing_helper {
+            let mut banner = row![
+                icon(Icon::AlertCircle, 18).style(k.warning),
+                column![
+                    strong("gocryptfs is not installed", 13, k.text),
+                    label(
+                        "Encrypted folders need gocryptfs. Install it here (Ubuntu/Debian) or with your package manager.",
+                        12,
+                        k.secondary,
+                    ),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_items(Alignment::Center);
+            if self.helper_can_install {
+                banner = banner.push(btn(
+                    k,
+                    Btn::Primary,
+                    Some(Icon::Download),
+                    "Install",
+                    Some(Msg::InstallGocryptfs),
+                ));
+            }
+            page = page.push(
+                container(banner)
+                    .padding(12)
+                    .style(boxed(k.tint(k.warning), alpha(k.warning, 0.35), 0.5, 10.)),
+            );
+        } else if self.helper_outdated {
+            let ver = self
+                .helper_version
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            let detail = match self.helper_update {
+                Some(next) => format!(
+                    "BeauCold recommends gocryptfs 1.8.0 or newer. Version {next} is available."
+                ),
+                None => {
+                    "BeauCold recommends gocryptfs 1.8.0 or newer. Update it with your package manager."
+                        .into()
+                }
+            };
+            let mut banner = row![
+                icon(Icon::AlertTriangle, 18).style(k.warning),
+                column![
+                    strong(format!("gocryptfs {ver} is outdated"), 13, k.text),
+                    label(detail, 12, k.secondary),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_items(Alignment::Center);
+            if self.helper_update.is_some() {
+                let label_text = if self.installing_helper {
+                    "Updating…"
+                } else {
+                    "Update"
+                };
+                banner = banner.push(btn(
+                    k,
+                    Btn::Primary,
+                    Some(Icon::Download),
+                    label_text,
+                    (!self.installing_helper && !self.busy).then_some(Msg::UpdateGocryptfs),
+                ));
+            }
+            page = page.push(
+                container(banner)
+                    .padding(12)
+                    .style(boxed(k.tint(k.warning), alpha(k.warning, 0.35), 0.5, 10.)),
+            );
+        }
         for dir in &self.c.encrypt_dirs {
             if let Some(backup) = vault::retained_backup(&self.p, dir) {
                 page = page.push(
@@ -1203,38 +1263,60 @@ impl App {
             .encrypt_dirs
             .iter()
             .any(|d| vault::managed(&self.p, d));
+        let helper_controls: El = if self.installing_helper {
+            let text = if self.helper_updating {
+                "Updating…"
+            } else {
+                "Installing…"
+            };
+            btn(k, Btn::Push, None, text, None).into()
+        } else if !self.helper_ready {
+            btn(k, Btn::Push, None, "Install", Some(Msg::InstallGocryptfs)).into()
+        } else if self.helper_update.is_some() {
+            let kind = if self.helper_outdated {
+                Btn::Primary
+            } else {
+                Btn::Push
+            };
+            let update_btn = btn(
+                k,
+                kind,
+                Some(Icon::Download),
+                "Update",
+                (!self.busy).then_some(Msg::UpdateGocryptfs),
+            );
+            let setup_btn = btn(
+                k,
+                Btn::Push,
+                None,
+                "Set up folders",
+                Some(Msg::InstallGocryptfs),
+            );
+            row![update_btn, setup_btn].spacing(6).into()
+        } else {
+            btn(
+                k,
+                Btn::Push,
+                None,
+                "Set up folders",
+                Some(Msg::InstallGocryptfs),
+            )
+            .into()
+        };
+        let helper_sub = if self.helper_ready
+            || self.installing_helper
+            || self.helper_status.starts_with("Installation failed")
+            || self.helper_status.starts_with("Update failed")
+        {
+            self.helper_status.clone()
+        } else {
+            "Not installed. Encrypted folders need it.".into()
+        };
         let encryption =
             group(
                 k,
                 vec![
-                setting(
-                    k,
-                    "gocryptfs",
-                    Some(
-                        if self.helper_ready
-                            || self.installing_helper
-                            || self.helper_status.starts_with("Installation failed")
-                        {
-                            self.helper_status.clone()
-                        } else {
-                            "Not installed. Encrypted folders need it.".into()
-                        },
-                    ),
-                    btn(
-                        k,
-                        Btn::Push,
-                        None,
-                        if self.installing_helper {
-                            "Installing…"
-                        } else if self.helper_ready {
-                            "Set up folders"
-                        } else {
-                            "Install"
-                        },
-                        (!self.installing_helper).then_some(Msg::InstallGocryptfs),
-                    )
-                    .into(),
-                ),
+                setting(k, "gocryptfs", Some(helper_sub), helper_controls),
                 setting(
                     k,
                     "Face unlock",

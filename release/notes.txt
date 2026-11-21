@@ -1,7 +1,7 @@
 # User-facing "What's new" lines for the next BeauCold release.
 # Blank lines and "#" comments are ignored; see MAINTAINERS.md for details.
 
-- Fixed Quit freezing the app while waiting on background session watchers or open dialogs
-- Fixed Forget face and face unlock setup when encrypted folders are already unlocked
-- Redesigned the update popup with full-bleed hero banner support, version badge, and signed release notes
-- Automatic background update checks now run every 30 minutes (plus on startup) so everyone stays up to date
+- Checks whether gocryptfs is installed or outdated (< 1.8.0), shows its version, and warns in the Vault tab
+- Detects newer gocryptfs APT packages on Debian/Ubuntu with one-click Update in Settings and Vault
+- Cleaned up the Monitor detectors grid by removing the sweeping tile border animation
+- Moved the Custom ports tile to the end of the Detectors grid so toggle detectors line up cleanly
