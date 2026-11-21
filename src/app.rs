@@ -388,7 +388,11 @@ impl App {
     pub(crate) fn has_encrypted_folders(&self) -> bool {
         self.count != Ok(0)
             || !self.open_dirs.is_empty()
-            || self.c.encrypt_dirs.iter().any(|d| vault::managed(&self.p, d))
+            || self
+                .c
+                .encrypt_dirs
+                .iter()
+                .any(|d| vault::managed(&self.p, d))
     }
     /// Recreate protected folders that were deleted while locked, and say so.
     fn heal(&mut self) {
@@ -2272,7 +2276,11 @@ async fn off_runtime_result<T: Send + 'static>(
 /// and round its top corners to match the update sheet's 12 px radius.
 fn prepare_banner(bytes: &[u8]) -> Option<iced::widget::image::Handle> {
     let rgba = render_banner_rgba(bytes)?;
-    Some(iced::widget::image::Handle::from_pixels(BANNER_WIDTH, BANNER_HEIGHT, rgba))
+    Some(iced::widget::image::Handle::from_pixels(
+        BANNER_WIDTH,
+        BANNER_HEIGHT,
+        rgba,
+    ))
 }
 
 const BANNER_WIDTH: u32 = 880;
