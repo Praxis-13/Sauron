@@ -140,8 +140,12 @@ jobs:
           fi
 
           # 2. Optional banner image: release/banner.{png,jpg,jpeg,webp} (max 1 MiB).
-          shopt -s nullglob
-          banners=(release/banner.png release/banner.jpg release/banner.jpeg release/banner.webp)
+          banners=()
+          for candidate in release/banner.png release/banner.jpg release/banner.jpeg release/banner.webp; do
+            if [[ -f "$candidate" ]]; then
+              banners+=("$candidate")
+            fi
+          done
           if [[ "${#banners[@]}" -gt 1 ]]; then
             echo "::error::Found multiple release banners (${banners[*]}). Keep only one."
             exit 1
