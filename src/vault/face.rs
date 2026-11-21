@@ -64,48 +64,144 @@ pub fn download_mb(p: &AppPaths) -> u64 {
     models::missing_mb(&models_dir(p))
 }
 
-fn profile(p: &AppPaths) -> PathBuf {
+/// Where face profiles used to be saved, unencrypted. Only read to move an
+/// existing profile into the keyring.
+fn legacy_profile(p: &AppPaths) -> PathBuf {
     p.face_dir.join("face.npy")
 }
 
+/// An empty file saying a face is enrolled, so the interface can tell
+/// without opening the keyring. The profile itself is in the keyring.
+fn marker(p: &AppPaths) -> PathBuf {
+    p.face_dir.join("enrolled")
+}
+
 pub fn enrolled(p: &AppPaths) -> bool {
-    profile(p).is_file()
+    marker(p).is_file() || legacy_profile(p).is_file()
 }
 
-/// The saved profile, checked the way the Python version checked it.
-fn reference(p: &AppPaths) -> Result<Vec<f32>> {
-    let v = npy::read_profile(&profile(p))?;
-    if !valid_profile(&v) {
-        return Err("Invalid face profile. Run forget and enroll again.".into());
+fn invalid() -> String {
+    "Invalid face profile. Run forget and enroll again.".into()
+}
+
+/// Overwrite a file in place, first with random data and then zeros, each
+/// pass flushed to the disk, before deleting it, so its contents don't linger
+/// in the freed space. XFS and ext4 rewrite file data in place, so this
+/// replaces it at the file system level. The disk underneath (an SSD, or a
+/// disk image on a server) may still keep older copies; no program running
+/// as you can reach those.
+fn wipe(path: &Path) -> Result<()> {
+    let len = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => m.len() as usize,
+        Ok(_) => return Err(format!("Not a regular file: {}", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(err(e)),
+    };
+    let mut noise = vec![0; len];
+    File::open("/dev/urandom")
+        .and_then(|mut r| io::Read::read_exact(&mut r, &mut noise))
+        .map_err(err)?;
+    for pass in [noise, vec![0; len]] {
+        let mut file = OpenOptions::new().write(true).open(path).map_err(err)?;
+        file.write_all(&pass)
+            .and_then(|_| file.sync_all())
+            .map_err(err)?;
     }
-    Ok(v)
+    fs::remove_file(path).map_err(err)
 }
 
-/// Write a new profile without ever replacing an existing one: a private
-/// temporary file is hard-linked into place.
-fn save_profile(p: &AppPaths, vector: &[f32]) -> Result<()> {
+/// Write the enrolled marker, refusing if one is already there.
+fn mark_enrolled(p: &AppPaths) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&p.face_dir)
         .map_err(err)?;
-    let temporary = p.face_dir.join(format!(".face-{}.npy", unique()));
-    let written = private_file(&temporary).and_then(|mut f| {
-        f.write_all(&npy::encode_vector(vector))
-            .and_then(|_| f.sync_all())
-            .map_err(err)
-    });
-    let linked = written.and_then(|_| {
-        fs::hard_link(&temporary, profile(p)).map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                "A profile already exists. Run forget before enrolling again.".to_string()
+    private_file(&marker(p))
+        .and_then(|f| f.sync_all().map_err(err))
+        .map_err(|e| {
+            if marker(p).is_file() {
+                "A face is already enrolled. Choose Forget face before enrolling again.".into()
             } else {
-                err(e)
+                e
             }
         })
-    });
-    let _ = fs::remove_file(&temporary);
-    linked
+}
+
+/// Save a profile in the keyring and check it reads back the same.
+fn store_profile(p: &AppPaths, bytes: &[u8]) -> Result<()> {
+    let vault = vault_key(p)?;
+    keyring::store_profile(vault, bytes)?;
+    if *keyring::read_profile(vault)? != bytes {
+        let _ = keyring::forget_profile(vault);
+        return Err("The keyring did not keep the face profile. Try again.".into());
+    }
+    Ok(())
+}
+
+/// Move a profile saved by an earlier version from its unencrypted file into
+/// the keyring, then wipe the file. Returns whether there was one to move.
+fn move_legacy_profile(p: &AppPaths) -> Result<bool> {
+    let path = legacy_profile(p);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(err(e)),
+    };
+    if !npy::read_vector(&bytes).is_ok_and(|v| valid_profile(&v)) {
+        return Err(invalid());
+    }
+    store_profile(p, &bytes)?;
+    if let Err(e) = mark_enrolled(p) {
+        if !marker(p).is_file() {
+            return Err(e);
+        }
+    }
+    wipe(&path)?;
+    Ok(true)
+}
+
+/// Secure a face profile left unencrypted by an earlier version. Run at
+/// start; returns whether a profile was moved.
+pub fn secure_legacy_profile(p: &AppPaths) -> Result<bool> {
+    if !legacy_profile(p).is_file() {
+        return Ok(false);
+    }
+    let _lock = operation_lock(p)?;
+    move_legacy_profile(p)
+}
+
+/// The enrolled profile's bytes, from the keyring.
+fn profile_bytes(p: &AppPaths) -> Result<Zeroizing<Vec<u8>>> {
+    move_legacy_profile(p)?;
+    if !marker(p).is_file() {
+        return Err(keyring::NO_PROFILE.into());
+    }
+    keyring::read_profile(vault_key(p)?)
+}
+
+/// The saved profile, checked the way the Python version checked it.
+fn reference(p: &AppPaths) -> Result<Vec<f32>> {
+    let v = npy::read_vector(&profile_bytes(p)?).map_err(|_| invalid())?;
+    if !valid_profile(&v) {
+        return Err(invalid());
+    }
+    Ok(v)
+}
+
+/// Save a new profile in the keyring, never replacing an enrolled one.
+fn save_profile(p: &AppPaths, vector: &[f32]) -> Result<()> {
+    if enrolled(p) {
+        return Err(
+            "A face is already enrolled. Choose Forget face before enrolling again.".into(),
+        );
+    }
+    store_profile(p, &npy::encode_vector(vector))?;
+    if let Err(e) = mark_enrolled(p) {
+        let _ = vault_key(p).map(keyring::forget_profile);
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub fn enroll(p: &AppPaths) -> Result<()> {
@@ -114,7 +210,7 @@ pub fn enroll(p: &AppPaths) -> Result<()> {
 
 pub fn enroll_with(p: &AppPaths, eyes: &Eyes) -> Result<()> {
     let _lock = operation_lock(p)?;
-    if profile(p).try_exists().map_err(err)? {
+    if enrolled(p) {
         return Err(
             "A face is already enrolled. Choose Forget face before enrolling again.".into(),
         );
@@ -125,7 +221,10 @@ pub fn enroll_with(p: &AppPaths, eyes: &Eyes) -> Result<()> {
 
 pub fn forget_face(p: &AppPaths) -> Result<()> {
     let _lock = operation_lock(p)?;
-    match fs::remove_file(profile(p)) {
+    wipe(&legacy_profile(p)).map_err(|e| format!("Could not remove the face profile: {e}"))?;
+    keyring::forget_profile(vault_key(p)?)
+        .map_err(|e| format!("Could not remove the face profile from the keyring: {e}"))?;
+    match fs::remove_file(marker(p)) {
         Ok(()) => (),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(format!("Could not remove the face profile: {e}")),
@@ -136,11 +235,17 @@ pub fn forget_face(p: &AppPaths) -> Result<()> {
     Ok(())
 }
 
+/// Ties the saved password to this exact face profile and these folders:
+/// if either is replaced, face unlock refuses to hand the password over.
 fn binding(p: &AppPaths, dirs: &[PathBuf]) -> Result<String> {
     let mut hash = Sha256::new();
-    hash.update(Sha256::digest(
-        fs::read(profile(p)).map_err(|_| "Set up your face profile in Settings first.")?,
-    ));
+    hash.update(Sha256::digest(&*profile_bytes(p).map_err(|e| {
+        if e == keyring::NO_PROFILE {
+            "Set up your face profile in Settings first.".to_string()
+        } else {
+            e
+        }
+    })?));
     for path in dirs {
         let config = overlay::store(p, path).join("cipher/gocryptfs.conf");
         hash.update(Sha256::digest(fs::read(config).map_err(err)?));
@@ -250,20 +355,71 @@ mod tests {
         AppPaths::from_home(home)
     }
 
-    #[test]
-    fn profiles_are_saved_privately_as_numpy_and_never_replaced() {
-        let p = paths("save");
+    fn unit(i: usize) -> Vec<f32> {
         let mut v = vec![0f32; 128];
-        v[3] = 1.;
-        save_profile(&p, &v).unwrap();
+        v[i] = 1.;
+        v
+    }
+
+    #[test]
+    fn profiles_live_in_the_keyring_never_on_disk_and_are_never_replaced() {
+        let p = paths("save");
+        save_profile(&p, &unit(3)).unwrap();
         assert!(enrolled(&p));
-        assert_eq!(reference(&p).unwrap(), v);
-        assert_eq!(fs::metadata(profile(&p)).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(reference(&p).unwrap(), unit(3));
+        // Only the empty, private marker is on disk; no face data.
+        let files: Vec<_> = fs::read_dir(&p.face_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(files, ["enrolled"]);
+        assert_eq!(fs::metadata(marker(&p)).unwrap().len(), 0);
+        assert_eq!(fs::metadata(marker(&p)).unwrap().mode() & 0o777, 0o600);
         assert_eq!(fs::metadata(&p.face_dir).unwrap().mode() & 0o777, 0o700);
-        let e = save_profile(&p, &v).unwrap_err();
-        assert!(e.contains("already exists"), "{e}");
-        let leftovers = fs::read_dir(&p.face_dir).unwrap().count();
-        assert_eq!(leftovers, 1, "no temporary files left behind");
+        let e = save_profile(&p, &unit(4)).unwrap_err();
+        assert!(e.contains("already enrolled"), "{e}");
+        assert_eq!(reference(&p).unwrap(), unit(3));
+        forget_face(&p).unwrap();
+        assert!(!enrolled(&p));
+        assert!(reference(&p).is_err());
+        assert!(keyring::read_profile(vault_key(&p).unwrap()).is_err());
+        fs::remove_dir_all(&p.home_dir).unwrap();
+    }
+
+    #[test]
+    fn an_old_unencrypted_profile_moves_into_the_keyring_and_is_wiped() {
+        let p = paths("legacy");
+        fs::create_dir_all(&p.face_dir).unwrap();
+        let old = npy::encode_vector(&unit(7));
+        fs::write(legacy_profile(&p), &old).unwrap();
+        assert!(enrolled(&p));
+        assert!(secure_legacy_profile(&p).unwrap());
+        assert!(!legacy_profile(&p).exists(), "the old file is gone");
+        assert!(marker(&p).is_file() && enrolled(&p));
+        // The same bytes, so a password saved against the old file still binds.
+        assert_eq!(*keyring::read_profile(vault_key(&p).unwrap()).unwrap(), old);
+        assert_eq!(reference(&p).unwrap(), unit(7));
+        assert!(!secure_legacy_profile(&p).unwrap(), "nothing left to move");
+        fs::remove_dir_all(&p.home_dir).unwrap();
+    }
+
+    #[test]
+    fn wiping_overwrites_before_deleting() {
+        let p = paths("wipe");
+        fs::create_dir_all(&p.face_dir).unwrap();
+        let path = p.face_dir.join("secret");
+        fs::write(&path, b"face data").unwrap();
+        // Keep a second name for the same file to see its contents afterwards.
+        let witness = p.face_dir.join("witness");
+        fs::hard_link(&path, &witness).unwrap();
+        wipe(&path).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read(&witness).unwrap(), [0; 9]);
+        wipe(&path).unwrap(); // already gone: fine
+                              // A symlink is never followed: refusing beats wiping something else.
+        std::os::unix::fs::symlink(&witness, &path).unwrap();
+        assert!(wipe(&path).is_err());
+        assert_eq!(fs::read(&witness).unwrap(), [0; 9]);
         fs::remove_dir_all(&p.home_dir).unwrap();
     }
 
@@ -271,9 +427,22 @@ mod tests {
     fn invalid_profiles_are_refused() {
         let p = paths("invalid");
         fs::create_dir_all(&p.face_dir).unwrap();
-        fs::write(profile(&p), npy::encode_vector(&[0.5; 128])).unwrap();
+        fs::write(legacy_profile(&p), npy::encode_vector(&[0.5; 128])).unwrap();
         let e = reference(&p).unwrap_err();
         assert!(e.contains("Invalid face profile"), "{e}");
+        // An invalid old file is left alone rather than half-moved.
+        assert!(legacy_profile(&p).exists() && !marker(&p).exists());
+        fs::remove_dir_all(&p.home_dir).unwrap();
+    }
+
+    #[test]
+    fn swapping_the_profile_breaks_the_password_binding() {
+        let p = paths("binding");
+        save_profile(&p, &unit(1)).unwrap();
+        let before = binding(&p, &[]).unwrap();
+        // Someone with keyring access replaces the profile with another face.
+        keyring::store_profile(vault_key(&p).unwrap(), &npy::encode_vector(&unit(2))).unwrap();
+        assert_ne!(binding(&p, &[]).unwrap(), before);
         fs::remove_dir_all(&p.home_dir).unwrap();
     }
 

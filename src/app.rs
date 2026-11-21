@@ -119,6 +119,9 @@ pub enum Msg {
     SetupNext,
     /// The face models finished downloading, or failed to.
     ModelsReady(Result<(), String>),
+    /// An unencrypted face profile from an earlier version was moved into
+    /// the keyring (true), there was none (false), or moving it failed.
+    ProfileSecured(Result<bool, String>),
     /// Ask to restore every folder and reset the vault.
     RemoveAllPrompt,
     /// Ask to erase all encrypted storage (forgotten password).
@@ -722,7 +725,18 @@ impl Application for App {
             Command::none()
         };
         let check = Command::perform(async {}, |_| Msg::AutoCheckUpdates);
-        (app, Command::batch([startup, check]))
+        // Earlier versions saved the face profile unencrypted; move it into
+        // the keyring and wipe the file.
+        let paths = app.p.clone();
+        let secure = Command::perform(
+            async move {
+                tokio::task::spawn_blocking(move || vault::face::secure_legacy_profile(&paths))
+                    .await
+                    .map_err(|e| e.to_string())?
+            },
+            Msg::ProfileSecured,
+        );
+        (app, Command::batch([startup, check, secure]))
     }
     fn title(&self) -> String {
         "BeauCold".into()
@@ -1502,6 +1516,19 @@ impl Application for App {
                     return self.setup_step(next);
                 }
             }
+            Msg::ProfileSecured(result) => match result {
+                Ok(false) => (),
+                Ok(true) => {
+                    let note = "Your face profile was moved into the encrypted keyring and the old unencrypted file was wiped.";
+                    self.entry(note.into());
+                    self.log("face_profile_secured", note);
+                }
+                Err(e) => {
+                    let note = format!("Your face profile is still in its old unencrypted file: {e} BeauCold tries again next time it starts.");
+                    self.entry(note.clone());
+                    self.log("face_profile_secured", &note);
+                }
+            },
             Msg::ModelsReady(result) => {
                 self.busy = false;
                 if !matches!(self.modal, Some(Modal::FaceSetup(Setup::Download))) {

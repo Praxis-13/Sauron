@@ -1,6 +1,6 @@
 [package]
 name = "beaucold"
-version = "0.4.2-alpha"
+version = "0.4.3-alpha"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"
@@ -27,6 +27,14 @@ secret-service = { version = "=4.0.0", default-features = false, features = ["rt
 # Watches the session bus for programs asking GNOME for a screenshot.
 # Already used by secret-service, so it adds no new crates.
 zbus = { version = "=4.4.0", default-features = false, features = ["tokio"] }
+# BeauCold's own locked GNOME keyring: the Secret Service key exchange
+# (1024-bit DH, HKDF-SHA256, AES-128-CBC) for sending its password over
+# D-Bus encrypted. All already used by secret-service; no new crates.
+num-bigint = "=0.4.8"
+hkdf = "=0.12.4"
+aes = "=0.8.4"
+cbc = { version = "=0.1.2", features = ["block-padding", "alloc"] }
+serde = "1"
 # Reads the X screen and monitor sizes to recognise screen-capture buffers,
 # and watches for screenshots (RECORD, X-Resource, MIT-SHM).
 # Already used by the windowing library, so it adds no new crates.

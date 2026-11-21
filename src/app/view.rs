@@ -1502,19 +1502,19 @@ impl App {
                     .push(fact(
                         Icon::FaceId,
                         "Your face profile",
-                        "128 numbers that describe your face, not a photo. Saved as a private file only your account can read. It is not encrypted. Camera pictures are never saved.".into(),
-                        Some(format!("{face_dir}/face.npy")),
+                        "128 numbers that describe your face, not a photo. Kept encrypted in BeauCold's own keyring with the password. Camera pictures are never saved.".into(),
+                        None,
                     ))
                     .push(fact(
                         Icon::Key,
                         "Your folder password",
-                        "Saved in your desktop keyring, which encrypts it with your login password and opens it when you sign in. It only works with this face profile and these folders.".into(),
+                        "Saved in BeauCold's own keyring, which stays locked except for the moment BeauCold reads it. Its key is kept in your login keyring. The password is tied to this exact face profile and these folders: if either is replaced, face unlock refuses to use it.".into(),
                         None,
                     ))
                     .push(fact(
                         Icon::InfoCircle,
                         "Good to know",
-                        "Face unlock is a convenience, not extra security: apps that can read your unlocked keyring can read the password, and an administrator can read your face profile. Your password keeps working.".into(),
+                        "Face unlock is a convenience, not extra security: a program running as you could still open BeauCold's keyring the way BeauCold does. Your password keeps working.".into(),
                         None,
                     ))
                     .push(actions(next("Continue", true)));

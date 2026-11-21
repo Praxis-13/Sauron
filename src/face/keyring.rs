@@ -1,27 +1,65 @@
-//! The face-unlock password in the desktop keyring (Secret Service over D-Bus),
-//! with the same items and behaviour as the earlier Python helper, so saved
-//! passwords keep working.
+//! Face unlock's secrets in the desktop keyring (Secret Service over D-Bus):
+//! the folder password, with the same item and behaviour as the earlier
+//! Python helper so saved passwords keep working, and the face profile.
+//!
+//! The keyring encrypts both at rest with the login password and opens them
+//! only while that person is signed in.
 //!
 //! Secrets cross D-Bus encrypted (Diffie-Hellman session, AES-128-CBC), the
 //! same as Python's `secretstorage`, and never appear on a command line.
-use secret_service::{EncryptionType, Error, SecretService};
+use super::gnome_keyring;
+use secret_service::{Collection, EncryptionType, Error, SecretService};
 use std::collections::HashMap;
 use zeroize::Zeroizing;
 
-const LABEL: &str = "BeauCold directory password";
+// Unit tests use the in-memory keyring below instead of the real one.
+#[cfg_attr(test, allow(dead_code))]
 const CONTENT_TYPE: &str = "text/plain";
 pub const NOT_SET_UP: &str = "Set up face unlock in Settings first.";
+pub const NO_PROFILE: &str = "No face is enrolled. Set up face unlock in Settings.";
+
+/// What a keyring item holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// The folder password, bound to the face profile and folders.
+    Password,
+    /// The enrolled face profile (a `.npy` vector of 128 numbers).
+    Profile,
+}
+
+impl Kind {
+    fn purpose(self) -> &'static str {
+        match self {
+            Kind::Password => "face-unlock",
+            Kind::Profile => "face-profile",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Kind::Password => "BeauCold directory password",
+            Kind::Profile => "BeauCold face profile",
+        }
+    }
+    fn missing(self) -> &'static str {
+        match self {
+            Kind::Password => NOT_SET_UP,
+            Kind::Profile => NO_PROFILE,
+        }
+    }
+}
 pub const LOCKED: &str = "The desktop keyring is locked.";
 pub const NO_ANSWER: &str = "The desktop keyring did not respond. Use your directory password.";
 /// Long enough to type into a real unlock prompt; a keyring that cannot show
 /// its prompt (or has no default keyring) would otherwise wait forever.
+#[cfg_attr(test, allow(dead_code))]
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// The lookup key keeps its ScreenGuard-era value so saved passwords keep working.
-fn attributes(vault: &str) -> HashMap<&str, &str> {
+/// The lookup key keeps its ScreenGuard-era value so saved passwords keep
+/// working; the purpose tells the password and the face profile apart.
+fn attributes(vault: &str, kind: Kind) -> HashMap<&str, &str> {
     HashMap::from([
         ("application", "ScreenGuard"),
-        ("purpose", "face-unlock"),
+        ("purpose", kind.purpose()),
         ("vault", vault),
     ])
 }
@@ -45,20 +83,20 @@ enum Action<'a> {
     Forget,
 }
 
-async fn act(vault: &str, action: Action<'_>) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
-    let service = SecretService::connect(EncryptionType::Dh)
-        .await
-        .map_err(unavailable)?;
+/// The login (default) keyring, unlocked; it may ask for the login password.
+/// `None` when there is none and none is needed.
+#[cfg_attr(test, allow(dead_code))]
+async fn login_keyring<'a>(
+    service: &'a SecretService<'a>,
+    create: bool,
+) -> Result<Option<Collection<'a>>, String> {
     let collection = match service.get_default_collection().await {
         Ok(c) => c,
-        Err(Error::NoResult) => match action {
-            Action::Forget => return Ok(None),
-            Action::Read => return Err(NOT_SET_UP.into()),
-            Action::Store(_) => service
-                .create_collection("Default", "default")
-                .await
-                .map_err(unavailable)?,
-        },
+        Err(Error::NoResult) if !create => return Ok(None),
+        Err(Error::NoResult) => service
+            .create_collection("Default", "default")
+            .await
+            .map_err(unavailable)?,
         Err(e) => return Err(unavailable(e)),
     };
     if collection.is_locked().await.map_err(unavailable)? {
@@ -67,42 +105,232 @@ async fn act(vault: &str, action: Action<'_>) -> Result<Option<Zeroizing<Vec<u8>
             e => unavailable(e),
         })?;
     }
-    match action {
-        Action::Store(secret) => {
-            collection
-                .create_item(LABEL, attributes(vault), secret, true, CONTENT_TYPE)
-                .await
-                .map_err(unavailable)?;
-            Ok(None)
+    Ok(Some(collection))
+}
+
+/// Where the BeauCold keyring's password is kept: the login keyring, so
+/// BeauCold can open its own keyring without asking.
+#[cfg_attr(test, allow(dead_code))]
+fn password_attributes() -> HashMap<&'static str, &'static str> {
+    HashMap::from([
+        ("application", "ScreenGuard"),
+        ("purpose", "keyring-password"),
+    ])
+}
+
+/// Find BeauCold's own keyring by its label.
+#[cfg_attr(test, allow(dead_code))]
+async fn find_own<'a>(service: &'a SecretService<'a>) -> Result<Option<Collection<'a>>, String> {
+    for collection in service.get_all_collections().await.map_err(unavailable)? {
+        if collection.get_label().await.map_err(unavailable)? == gnome_keyring::LABEL {
+            return Ok(Some(collection));
         }
-        Action::Read => {
-            let items = collection
-                .search_items(attributes(vault))
+    }
+    Ok(None)
+}
+
+/// BeauCold's own keyring, unlocked, created on first use. `None` when the
+/// keyring service can't hold one (not GNOME Keyring).
+#[cfg_attr(test, allow(dead_code))]
+async fn open_own<'a>(
+    service: &'a SecretService<'a>,
+    login: &Collection<'_>,
+) -> Result<Option<Collection<'a>>, String> {
+    if let Some(own) = find_own(service).await? {
+        if own.is_locked().await.map_err(unavailable)? {
+            let items = login
+                .search_items(password_attributes())
                 .await
                 .map_err(unavailable)?;
             let [item] = items.as_slice() else {
-                return Err(NOT_SET_UP.into());
+                return Err("BeauCold's keyring can't be opened: its password is missing from your login keyring. Choose Forget face, then set up face unlock again.".into());
             };
-            Ok(Some(Zeroizing::new(
-                item.get_secret().await.map_err(unavailable)?,
-            )))
+            let password = Zeroizing::new(item.get_secret().await.map_err(unavailable)?);
+            let password = std::str::from_utf8(&password)
+                .map_err(|_| "BeauCold's keyring password is damaged.".to_string())?;
+            gnome_keyring::unlock(&own.collection_path, password).await?;
         }
-        Action::Forget => {
-            for item in collection
-                .search_items(attributes(vault))
+        return Ok(Some(own));
+    }
+    // First use: save a fresh password, then create the keyring with it.
+    let password = gnome_keyring::new_password()?;
+    login
+        .create_item(
+            "BeauCold keyring password",
+            password_attributes(),
+            password.as_bytes(),
+            true,
+            CONTENT_TYPE,
+        )
+        .await
+        .map_err(unavailable)?;
+    match gnome_keyring::create(&password).await {
+        Ok(_) => find_own(service).await,
+        Err(e) => {
+            for item in login
+                .search_items(password_attributes())
                 .await
                 .map_err(unavailable)?
             {
+                let _ = item.delete().await;
+            }
+            if e == gnome_keyring::UNSUPPORTED {
+                Ok(None)
+            } else {
+                Err(format!("BeauCold's keyring couldn't be created ({e})."))
+            }
+        }
+    }
+}
+
+/// Every item for this vault and kind in a keyring.
+#[cfg_attr(test, allow(dead_code))]
+async fn items_in<'a>(
+    collection: &'a Collection<'a>,
+    vault: &str,
+    kind: Kind,
+) -> Result<Vec<secret_service::Item<'a>>, String> {
+    collection
+        .search_items(attributes(vault, kind))
+        .await
+        .map_err(unavailable)
+}
+
+/// Do `action` in `keyring`; with `old` (the login keyring once BeauCold has
+/// its own), move a secret found only there across, and clear it from there.
+#[cfg_attr(test, allow(dead_code))]
+async fn act_in(
+    keyring: &Collection<'_>,
+    old: Option<&Collection<'_>>,
+    vault: &str,
+    kind: Kind,
+    action: Action<'_>,
+) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    let clear_old = || async {
+        if let Some(old) = old {
+            for item in items_in(old, vault, kind).await? {
                 item.delete().await.map_err(unavailable)?;
             }
+        }
+        Ok::<_, String>(())
+    };
+    match action {
+        Action::Store(secret) => {
+            keyring
+                .create_item(
+                    kind.label(),
+                    attributes(vault, kind),
+                    secret,
+                    true,
+                    CONTENT_TYPE,
+                )
+                .await
+                .map_err(unavailable)?;
+            clear_old().await?;
             Ok(None)
+        }
+        Action::Read => {
+            let items = items_in(keyring, vault, kind).await?;
+            if let [item] = items.as_slice() {
+                return Ok(Some(Zeroizing::new(
+                    item.get_secret().await.map_err(unavailable)?,
+                )));
+            }
+            if !items.is_empty() {
+                return Err(kind.missing().into());
+            }
+            // Saved by an earlier version in the login keyring: move it.
+            let Some(old) = old else {
+                return Err(kind.missing().into());
+            };
+            let found = items_in(old, vault, kind).await?;
+            let [item] = found.as_slice() else {
+                return Err(kind.missing().into());
+            };
+            let secret = Zeroizing::new(item.get_secret().await.map_err(unavailable)?);
+            keyring
+                .create_item(
+                    kind.label(),
+                    attributes(vault, kind),
+                    &secret,
+                    true,
+                    CONTENT_TYPE,
+                )
+                .await
+                .map_err(unavailable)?;
+            let moved = items_in(keyring, vault, kind).await?;
+            let [copy] = moved.as_slice() else {
+                return Err(
+                    "The keyring didn't keep a secret it was moving. Nothing was removed.".into(),
+                );
+            };
+            if *Zeroizing::new(copy.get_secret().await.map_err(unavailable)?) != *secret {
+                return Err(
+                    "The keyring didn't keep a secret it was moving. Nothing was removed.".into(),
+                );
+            }
+            clear_old().await?;
+            Ok(Some(secret))
+        }
+        Action::Forget => {
+            for item in items_in(keyring, vault, kind).await? {
+                item.delete().await.map_err(unavailable)?;
+            }
+            clear_old().await?;
+            Ok(None)
+        }
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+async fn act(
+    vault: &str,
+    kind: Kind,
+    action: Action<'_>,
+) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    let service = SecretService::connect(EncryptionType::Dh)
+        .await
+        .map_err(unavailable)?;
+    let creating = matches!(action, Action::Store(_));
+    let Some(login) = login_keyring(&service, creating).await? else {
+        return match action {
+            Action::Read => Err(kind.missing().into()),
+            _ => Ok(None),
+        };
+    };
+    match open_own(&service, &login).await? {
+        Some(own) => {
+            let result = act_in(&own, Some(&login), vault, kind, action).await;
+            // Locked again whatever happened, so its secrets are readable
+            // only for this moment.
+            let locked = own.lock().await.map_err(unavailable);
+            match (result, locked) {
+                (Ok(_), Err(e)) => Err(format!("BeauCold's keyring couldn't be locked again: {e}")),
+                (result, _) => result,
+            }
+        }
+        // Not GNOME Keyring: keep the secrets in the login keyring.
+        None => act_in(&login, None, vault, kind, action).await,
+    }
+}
+
+/// Lock BeauCold's keyring; used when an action was cut short.
+#[cfg_attr(test, allow(dead_code))]
+async fn relock() {
+    if let Ok(service) = SecretService::connect(EncryptionType::Dh).await {
+        if let Ok(Some(own)) = find_own(&service).await {
+            let _ = own.lock().await;
         }
     }
 }
 
 /// Run on a private thread with its own small runtime, so callers can be
 /// plain threads or tasks inside BeauCold's runtime alike.
-fn run(vault: &str, action: Action<'_>) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+fn run(vault: &str, kind: Kind, action: Action<'_>) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    // Unit tests never touch the real keyring.
+    #[cfg(test)]
+    return fake::run(vault, kind, action);
+    #[cfg(not(test))]
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
@@ -113,9 +341,19 @@ fn run(vault: &str, action: Action<'_>) -> Result<Option<Zeroizing<Vec<u8>>>, St
                         format!("Desktop keyring unavailable ({e}). Use your directory password.")
                     })?
                     .block_on(async {
-                        tokio::time::timeout(PATIENCE, act(vault, action))
-                            .await
-                            .unwrap_or_else(|_| Err(NO_ANSWER.into()))
+                        match tokio::time::timeout(PATIENCE, act(vault, kind, action)).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                // Cut short, maybe after opening BeauCold's
+                                // keyring: make sure it is locked again.
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(10),
+                                    relock(),
+                                )
+                                .await;
+                                Err(NO_ANSWER.into())
+                            }
+                        }
                     })
             })
             .join()
@@ -125,19 +363,71 @@ fn run(vault: &str, action: Action<'_>) -> Result<Option<Zeroizing<Vec<u8>>>, St
     })
 }
 
-/// Save (or replace) the secret for this vault.
+/// Save (or replace) the folder password for this vault.
 pub fn store(vault: &str, secret: &[u8]) -> Result<(), String> {
-    run(vault, Action::Store(secret)).map(|_| ())
+    run(vault, Kind::Password, Action::Store(secret)).map(|_| ())
 }
 
-/// The saved secret; exactly one matching item must exist.
+/// The saved folder password; exactly one matching item must exist.
 pub fn read(vault: &str) -> Result<Zeroizing<Vec<u8>>, String> {
-    run(vault, Action::Read)?.ok_or_else(|| NOT_SET_UP.into())
+    run(vault, Kind::Password, Action::Read)?.ok_or_else(|| NOT_SET_UP.into())
 }
 
-/// Delete every saved secret for this vault. Nothing saved is not an error.
+/// Delete the saved folder password for this vault. Nothing saved is not an error.
 pub fn forget(vault: &str) -> Result<(), String> {
-    run(vault, Action::Forget).map(|_| ())
+    run(vault, Kind::Password, Action::Forget).map(|_| ())
+}
+
+/// Save (or replace) the face profile for this vault.
+pub fn store_profile(vault: &str, profile: &[u8]) -> Result<(), String> {
+    run(vault, Kind::Profile, Action::Store(profile)).map(|_| ())
+}
+
+/// The saved face profile; exactly one matching item must exist.
+pub fn read_profile(vault: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    run(vault, Kind::Profile, Action::Read)?.ok_or_else(|| NO_PROFILE.into())
+}
+
+/// Delete the saved face profile. Nothing saved is not an error.
+pub fn forget_profile(vault: &str) -> Result<(), String> {
+    run(vault, Kind::Profile, Action::Forget).map(|_| ())
+}
+
+/// An in-memory keyring for unit tests, keyed like the real one.
+#[cfg(test)]
+mod fake {
+    use super::{Action, Kind};
+    use std::{collections::HashMap, sync::Mutex};
+    use zeroize::Zeroizing;
+
+    /// Secrets by vault and purpose, like the real keyring's lookup.
+    type Items = HashMap<(String, &'static str), Vec<u8>>;
+
+    static ITEMS: Mutex<Option<Items>> = Mutex::new(None);
+
+    pub fn run(
+        vault: &str,
+        kind: Kind,
+        action: Action<'_>,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+        let mut items = ITEMS.lock().unwrap();
+        let items = items.get_or_insert_with(HashMap::new);
+        let key = (vault.to_owned(), kind.purpose());
+        match action {
+            Action::Store(secret) => {
+                items.insert(key, secret.to_vec());
+                Ok(None)
+            }
+            Action::Read => items
+                .get(&key)
+                .map(|v| Some(Zeroizing::new(v.clone())))
+                .ok_or_else(|| kind.missing().into()),
+            Action::Forget => {
+                items.remove(&key);
+                Ok(None)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -146,11 +436,15 @@ mod tests {
 
     #[test]
     fn uses_the_same_lookup_attributes_as_the_python_helper() {
-        let a = attributes("/home/u/.local/share/beaucold/vault");
+        let a = attributes("/home/u/.local/share/beaucold/vault", Kind::Password);
         assert_eq!(a.len(), 3);
         assert_eq!(a["application"], "ScreenGuard");
         assert_eq!(a["purpose"], "face-unlock");
         assert_eq!(a["vault"], "/home/u/.local/share/beaucold/vault");
+        // The face profile is a separate item a password lookup never finds.
+        let p = attributes("/home/u/.local/share/beaucold/vault", Kind::Profile);
+        assert_eq!(p["purpose"], "face-profile");
+        assert_ne!(Kind::Profile.label(), Kind::Password.label());
     }
 
     #[test]

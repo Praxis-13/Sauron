@@ -494,7 +494,13 @@ fn face_unlock_keyring_roundtrip() {
     vault::face::enroll_with(&p, &seen).unwrap();
     assert!(vault::face::enrolled(&p));
     assert!(vault::face::enroll_with(&p, &seen).is_err());
-    let enrolled = fs::read(face.join("face.npy")).unwrap();
+    // The profile is in the keyring; only an empty marker is on disk.
+    assert!(!face.join("face.npy").exists());
+    assert_eq!(fs::metadata(face.join("enrolled")).unwrap().len(), 0);
+    let vault_key = p.vault_dir.to_str().unwrap();
+    let enrolled = beaucold::face::keyring::read_profile(vault_key)
+        .unwrap()
+        .to_vec();
 
     vault::install_gocryptfs(&p).unwrap();
     let dir = p.home_dir.join("face-roundtrip");
@@ -513,13 +519,10 @@ fn face_unlock_keyring_roundtrip() {
     // A different (valid) profile no longer matches the saved binding.
     let mut other = profile();
     other.swap(0, 1);
-    fs::write(
-        face.join("face.npy"),
-        beaucold::face::npy::encode_vector(&other),
-    )
-    .unwrap();
+    beaucold::face::keyring::store_profile(vault_key, &beaucold::face::npy::encode_vector(&other))
+        .unwrap();
     assert!(vault::face::unlock_with(&p, None, &seen).is_err());
-    fs::write(face.join("face.npy"), &enrolled).unwrap();
+    beaucold::face::keyring::store_profile(vault_key, &enrolled).unwrap();
     assert!(vault::face::unlock_with(&p, None, &seen).unwrap().decrypted);
     assert_eq!(fs::read(dir.join("document")).unwrap(), b"latest");
     lock("");
@@ -536,4 +539,129 @@ fn face_unlock_keyring_roundtrip() {
     assert!(vault::face::unlock_with(&p, None, &seen).unwrap().decrypted);
     lock("");
     assert_eq!(vault::count(&p), Ok(1));
+}
+
+#[test]
+#[ignore = "requires a disposable Secret Service session"]
+fn an_old_face_profile_moves_into_the_real_keyring() {
+    let test_home =
+        std::env::var_os("SCREENGUARD_TEST_KEYRING_HOME").expect("use disposable session");
+    assert_eq!(std::env::var_os("HOME").as_ref(), Some(&test_home));
+    // Its own folder (and keyring item) so it can run beside the round trip.
+    let home = std::path::PathBuf::from(test_home).join("legacy-move");
+    fs::create_dir_all(&home).unwrap();
+    let p = AppPaths::from_home(home);
+    let mut v = vec![0f32; 128];
+    v[5] = 1.;
+    let old = beaucold::face::npy::encode_vector(&v);
+    fs::create_dir_all(&p.face_dir).unwrap();
+    fs::write(p.face_dir.join("face.npy"), &old).unwrap();
+    assert!(vault::face::secure_legacy_profile(&p).unwrap());
+    assert!(!p.face_dir.join("face.npy").exists());
+    let key = p.vault_dir.to_str().unwrap();
+    assert_eq!(*beaucold::face::keyring::read_profile(key).unwrap(), old);
+    vault::face::forget_face(&p).unwrap();
+    assert!(!vault::face::enrolled(&p));
+    assert!(beaucold::face::keyring::read_profile(key).is_err());
+}
+
+/// Inspect a keyring the way any other program could, with secret-service.
+fn keyring_state(vault: &str) -> (bool, bool, usize, usize) {
+    use secret_service::{EncryptionType, SecretService};
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
+            let login = ss.get_default_collection().await.unwrap();
+            let mut own = None;
+            for c in ss.get_all_collections().await.unwrap() {
+                if c.get_label().await.unwrap() == "BeauCold" {
+                    own = Some(c);
+                }
+            }
+            let own = own.expect("BeauCold keyring exists");
+            let in_login = login
+                .search_items(std::collections::HashMap::from([("vault", vault)]))
+                .await
+                .unwrap()
+                .len();
+            let key_in_login = login
+                .search_items(std::collections::HashMap::from([(
+                    "purpose",
+                    "keyring-password",
+                )]))
+                .await
+                .unwrap()
+                .len();
+            (
+                own.is_locked().await.unwrap(),
+                login.is_locked().await.unwrap(),
+                in_login,
+                key_in_login,
+            )
+        })
+}
+
+#[test]
+#[ignore = "requires a disposable GNOME Keyring session"]
+fn secrets_live_in_beaucolds_own_keyring_locked_between_uses() {
+    use beaucold::face::keyring;
+    let test_home =
+        std::env::var_os("SCREENGUARD_TEST_KEYRING_HOME").expect("use disposable session");
+    assert_eq!(std::env::var_os("HOME").as_ref(), Some(&test_home));
+    let vault = "/disposable/own-keyring/vault";
+    // An earlier version left the password in the login keyring.
+    {
+        use secret_service::{EncryptionType, SecretService};
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
+                ss.get_default_collection()
+                    .await
+                    .unwrap()
+                    .create_item(
+                        "BeauCold directory password",
+                        std::collections::HashMap::from([
+                            ("application", "ScreenGuard"),
+                            ("purpose", "face-unlock"),
+                            ("vault", vault),
+                        ]),
+                        b"binding\nold password",
+                        true,
+                        "text/plain",
+                    )
+                    .await
+                    .unwrap();
+            });
+    }
+    // Reading moves it into BeauCold's keyring and locks that again.
+    assert_eq!(&*keyring::read(vault).unwrap(), b"binding\nold password");
+    let (own_locked, login_locked, in_login, key_in_login) = keyring_state(vault);
+    assert!(own_locked, "BeauCold's keyring is locked after reading");
+    assert!(!login_locked);
+    assert_eq!(
+        in_login, 0,
+        "nothing of the vault left in the login keyring"
+    );
+    assert_eq!(
+        key_in_login, 1,
+        "the keyring's own password is in the login keyring"
+    );
+    // It still reads (unlocking and locking again silently), and saves.
+    assert_eq!(&*keyring::read(vault).unwrap(), b"binding\nold password");
+    keyring::store_profile(vault, b"profile bytes").unwrap();
+    assert!(keyring_state(vault).0, "locked after saving");
+    assert_eq!(&*keyring::read_profile(vault).unwrap(), b"profile bytes");
+    assert!(keyring_state(vault).0, "locked after reading the profile");
+    keyring::forget(vault).unwrap();
+    keyring::forget_profile(vault).unwrap();
+    assert!(keyring::read(vault).is_err());
+    assert!(keyring::read_profile(vault).is_err());
+    let (own_locked, _, in_login, _) = keyring_state(vault);
+    assert!(own_locked && in_login == 0);
 }

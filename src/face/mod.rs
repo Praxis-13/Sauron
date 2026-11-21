@@ -4,6 +4,7 @@
 //! Camera capture, CLAHE, YuNet detection, SFace fingerprints and matching.
 pub mod camera;
 pub mod clahe;
+pub mod gnome_keyring;
 pub mod keyring;
 pub mod models;
 pub mod npy;
