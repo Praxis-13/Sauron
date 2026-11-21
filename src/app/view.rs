@@ -988,7 +988,39 @@ impl App {
         if !self.dir_error.is_empty() {
             page = page.push(label(&self.dir_error, 12, k.danger));
         }
-        if !self.helper_ready && !self.installing_helper {
+        if let (Some(reason), false) = (&self.helper_refused, self.installing_helper) {
+            // Not "missing": a copy is there but unsafe, possibly tampered with.
+            let mut banner = row![
+                icon(Icon::AlertTriangle, 18).style(k.danger),
+                column![
+                    strong("BeauCold refused your gocryptfs copy", 13, k.text),
+                    label(
+                        format!("{reason}. It receives your folder password, so it must belong to you and be writable only by you. Installing replaces it with a fresh copy."),
+                        12,
+                        k.secondary,
+                    ),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_items(Alignment::Center);
+            if self.helper_can_install {
+                banner = banner.push(btn(
+                    k,
+                    Btn::Primary,
+                    Some(Icon::Download),
+                    "Install",
+                    Some(Msg::InstallGocryptfs),
+                ));
+            }
+            page = page.push(container(banner).padding(12).style(boxed(
+                k.tint(k.danger),
+                alpha(k.danger, 0.45),
+                0.5,
+                10.,
+            )));
+        } else if !self.helper_ready && !self.installing_helper {
             let mut banner = row![
                 icon(Icon::AlertCircle, 18).style(k.warning),
                 column![
@@ -1013,24 +1045,25 @@ impl App {
                     Some(Msg::InstallGocryptfs),
                 ));
             }
-            page = page.push(
-                container(banner)
-                    .padding(12)
-                    .style(boxed(k.tint(k.warning), alpha(k.warning, 0.35), 0.5, 10.)),
-            );
+            page = page.push(container(banner).padding(12).style(boxed(
+                k.tint(k.warning),
+                alpha(k.warning, 0.35),
+                0.5,
+                10.,
+            )));
         } else if self.helper_outdated {
             let ver = self
                 .helper_version
                 .map(|v| v.to_string())
                 .unwrap_or_default();
+            let (a, b, c) = vault::MIN_GOCRYPTFS_VERSION;
             let detail = match self.helper_update {
                 Some(next) => format!(
-                    "BeauCold recommends gocryptfs 1.8.0 or newer. Version {next} is available."
+                    "BeauCold recommends gocryptfs {a}.{b}.{c} or newer. Version {next} is available."
                 ),
-                None => {
-                    "BeauCold recommends gocryptfs 1.8.0 or newer. Update it with your package manager."
-                        .into()
-                }
+                None => format!(
+                    "BeauCold recommends gocryptfs {a}.{b}.{c} or newer. Update it with your package manager."
+                ),
             };
             let mut banner = row![
                 icon(Icon::AlertTriangle, 18).style(k.warning),
@@ -1057,11 +1090,12 @@ impl App {
                     (!self.installing_helper && !self.busy).then_some(Msg::UpdateGocryptfs),
                 ));
             }
-            page = page.push(
-                container(banner)
-                    .padding(12)
-                    .style(boxed(k.tint(k.warning), alpha(k.warning, 0.35), 0.5, 10.)),
-            );
+            page = page.push(container(banner).padding(12).style(boxed(
+                k.tint(k.warning),
+                alpha(k.warning, 0.35),
+                0.5,
+                10.,
+            )));
         }
         for dir in &self.c.encrypt_dirs {
             if let Some(backup) = vault::retained_backup(&self.p, dir) {
@@ -1305,6 +1339,7 @@ impl App {
         };
         let helper_sub = if self.helper_ready
             || self.installing_helper
+            || self.helper_refused.is_some()
             || self.helper_status.starts_with("Installation failed")
             || self.helper_status.starts_with("Update failed")
         {

@@ -1,7 +1,8 @@
-# User-facing "What's new" lines for the next BeauCold release.
+# User-facing "What's new" lines for BeauCold 0.4.8-alpha.
 # Blank lines and "#" comments are ignored; see MAINTAINERS.md for details.
 
-- Checks whether gocryptfs is installed or outdated (< 1.8.0), shows its version, and warns in the Vault tab
-- Detects newer gocryptfs APT packages on Debian/Ubuntu with one-click Update in Settings and Vault
-- Cleaned up the Monitor detectors grid by removing the sweeping tile border animation
-- Moved the Custom ports tile to the end of the Detectors grid so toggle detectors line up cleanly
+- Shows your gocryptfs version and warns in the Vault tab when it is older than 1.8.0
+- One-click gocryptfs updates on Debian/Ubuntu when a newer APT package is available
+- Warns clearly when your gocryptfs copy has unsafe permissions instead of calling it missing
+- Tells you when the gocryptfs version can't be read rather than showing it as up to date
+- Cleaner Monitor tab: no more sweeping tile animation, and Custom ports moved to the end
