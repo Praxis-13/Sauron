@@ -70,7 +70,7 @@ pub enum Msg {
     RuleLabel(String),
     SaveRule,
     CheckUpdates,
-    /// Background check: on startup and every few hours. Stays quiet unless
+    /// Background check: on startup and every 30 minutes. Stays quiet unless
     /// a new release is found.
     AutoCheckUpdates,
     /// Result of a check; `true` when it ran in the background.
@@ -223,6 +223,8 @@ pub struct App {
     update_status: String,
     update_busy: bool,
     update_release: Option<beaucold::updates::Release>,
+    /// Decoded hero banner image for `update_release`, cached with rounded top corners.
+    update_banner: Option<iced::widget::image::Handle>,
     /// Show the update popup once nothing else is on screen.
     update_prompt: bool,
     /// Build the person chose "Later" for; background checks don't ask again.
@@ -323,7 +325,7 @@ fn notify(notifications: Vec<String>) -> Command<Msg> {
     }
     let body = notifications.join("\n");
     Command::perform(
-        tokio::task::spawn_blocking(move || {
+        off_runtime("notification", move || {
             std::process::Command::new(beaucold::tools::path("notify-send"))
                 .args(["--", "BeauCold", &body])
                 .status()
@@ -380,6 +382,13 @@ impl App {
         }
         self.count = vault::count(&self.p);
         self.open_dirs = vault::unlocked_dirs(&self.p).unwrap_or_default();
+    }
+    /// True when at least one encrypted folder exists (locked or unlocked),
+    /// or when the vault state could not be read.
+    pub(crate) fn has_encrypted_folders(&self) -> bool {
+        self.count != Ok(0)
+            || !self.open_dirs.is_empty()
+            || self.c.encrypt_dirs.iter().any(|d| vault::managed(&self.p, d))
     }
     /// Recreate protected folders that were deleted while locked, and say so.
     fn heal(&mut self) {
@@ -539,14 +548,10 @@ impl App {
         self.alert = Some(m);
         let dark = Colors::new(self.appearance()).dark;
         Command::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let program = std::env::current_exe().map_err(|e| e.to_string())?;
-                    crate::popup::show(&program, dark, &title, &detail, button)
-                })
-                .await
-                .map_err(|e| e.to_string())?
-            },
+            off_runtime_result("alert window", move || {
+                let program = std::env::current_exe().map_err(|e| e.to_string())?;
+                crate::popup::show(&program, dark, &title, &detail, button)
+            }),
             Msg::AlertClosed,
         )
     }
@@ -567,6 +572,7 @@ impl App {
         }
         quick
             || self.busy
+            || self.update_busy
             || self
                 .halo
                 .is_some_and(|(_, since, _)| since.elapsed() < Duration::from_secs(1))
@@ -707,6 +713,7 @@ impl Application for App {
             update_status: String::new(),
             update_busy: false,
             update_release: None,
+            update_banner: None,
             update_prompt: false,
             update_skipped: None,
             helper_status,
@@ -788,12 +795,9 @@ impl Application for App {
         // Earlier versions saved the face profile unencrypted; move it into
         // the keyring and wipe the file.
         let paths = app.p.clone();
+        let secure_job = move || vault::face::secure_legacy_profile(&paths);
         let secure = Command::perform(
-            async move {
-                tokio::task::spawn_blocking(move || vault::face::secure_legacy_profile(&paths))
-                    .await
-                    .map_err(|e| e.to_string())?
-            },
+            off_runtime_result("face profile", secure_job),
             Msg::ProfileSecured,
         );
         (app, Command::batch([startup, check, secure]))
@@ -822,29 +826,7 @@ impl Application for App {
     fn subscription(&self) -> Subscription<Msg> {
         Subscription::batch([
             if self.c.monitoring && self.c.watch_sessions {
-                let generation = self.session_generation;
-                // Checked the moment logind adds or removes a session file,
-                // and every 30 s in case a change was missed.
-                iced::subscription::unfold(
-                    ("remote sessions", generation),
-                    (false, None::<crate::sessions::SessionFiles>),
-                    move |(started, files)| async move {
-                        let joined = tokio::task::spawn_blocking(move || {
-                            let files = files.or_else(crate::sessions::SessionFiles::new);
-                            if started {
-                                match &files {
-                                    Some(f) => f.wait(Duration::from_secs(30)),
-                                    None => std::thread::sleep(Duration::from_secs(5)),
-                                }
-                            }
-                            let result = crate::sessions::snapshot();
-                            (files, result)
-                        })
-                        .await;
-                        let (files, result) = joined.unwrap_or((None, Err(())));
-                        (Msg::Sessions(generation, result), (true, files))
-                    },
-                )
+                session_watch(self.session_generation)
             } else {
                 Subscription::none()
             },
@@ -895,7 +877,7 @@ impl Application for App {
                 Subscription::none()
             },
             iced::time::every(Duration::from_millis(500)).map(|_| Msg::Tick),
-            iced::time::every(Duration::from_secs(6 * 60 * 60)).map(|_| Msg::AutoCheckUpdates),
+            iced::time::every(Duration::from_secs(30 * 60)).map(|_| Msg::AutoCheckUpdates),
             iced::event::listen_with(|e, _| match e {
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
@@ -952,6 +934,7 @@ impl Application for App {
                 }
                 self.update_busy = true;
                 self.update_release = None;
+                self.update_banner = None;
                 self.update_status = "Checking for updates…".into();
                 return check_updates(false);
             }
@@ -969,6 +952,7 @@ impl Application for App {
                     Ok(Some(release)) => {
                         self.update_status = format!("Version {} is available", release.version);
                         let ask = !auto || self.update_skipped != Some(release.build);
+                        self.update_banner = release.banner.as_deref().and_then(prepare_banner);
                         self.update_release = Some(release);
                         if ask {
                             if self.modal.is_none() {
@@ -980,6 +964,7 @@ impl Application for App {
                     }
                     Ok(None) => {
                         self.update_release = None;
+                        self.update_banner = None;
                         self.update_status = "Up to date".into();
                     }
                     // Background checks fail quietly (offline, local build…).
@@ -1181,12 +1166,9 @@ impl Application for App {
                 self.choosing_folder = true;
                 self.dir_error.clear();
                 let home = self.p.home_dir.clone();
+                let job = move || crate::picker::choose_folder(&home);
                 return Command::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || crate::picker::choose_folder(&home))
-                            .await
-                            .map_err(|e| e.to_string())?
-                    },
+                    off_runtime_result("folder picker", job),
                     Msg::FolderChosen,
                 );
             }
@@ -1800,6 +1782,7 @@ impl Application for App {
             }
             Msg::ForgetFacePrompt => {
                 if !self.busy && matches!(self.modal, Some(Modal::FaceSettings)) {
+                    self.refresh_vault();
                     self.open(Modal::ForgetFace);
                 }
             }
@@ -1817,6 +1800,12 @@ impl Application for App {
                         }
                     }
                     return Command::none();
+                }
+                if matches!(self.modal, Some(Modal::ForgetFace)) {
+                    if let Err(error) = result {
+                        self.error = error;
+                        return Command::none();
+                    }
                 }
                 self.open(Modal::FaceSettings);
                 match result {
@@ -1836,7 +1825,7 @@ impl Application for App {
                 }
                 // Only you may turn face unlock off: the folder password, from
                 // the field on this sheet.
-                if self.count != Ok(0) && self.pass.is_empty() {
+                if self.has_encrypted_folders() && self.pass.is_empty() {
                     self.error =
                         "Enter your folder password below to forget the saved password.".into();
                     return Command::none();
@@ -1956,11 +1945,12 @@ impl Application for App {
                     );
                 }
                 if matches!(self.modal, Some(Modal::ForgetFace)) && !self.busy {
-                    if self.count != Ok(0) && self.pass.is_empty() {
+                    if self.has_encrypted_folders() && self.pass.is_empty() {
                         self.error = "Enter your folder password to forget your face.".into();
                         return Command::none();
                     }
                     self.busy = true;
+                    self.error.clear();
                     let pass = std::mem::take(&mut self.pass);
                     let paths = self.p.clone();
                     return Command::perform(
@@ -2226,14 +2216,104 @@ fn device_watch() -> Subscription<Msg> {
     })
 }
 
+/// Remote user sessions while subscribed, watched on their own thread so a
+/// long wait never stalls shutdown (dropping the Tokio runtime waits for every
+/// `spawn_blocking` task to finish).
+fn session_watch(generation: u64) -> Subscription<Msg> {
+    use iced::futures::SinkExt;
+    let id = ("remote sessions", generation);
+    iced::subscription::channel(id, 16, move |mut output| async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _watcher = match crate::sessions::watch(move |result| {
+            let _ = tx.send(result);
+        }) {
+            Ok(watcher) => Some(watcher),
+            Err(_) => {
+                let _ = output.send(Msg::Sessions(generation, Err(()))).await;
+                None
+            }
+        };
+        loop {
+            match rx.recv().await {
+                Some(result) => {
+                    let _ = output.send(Msg::Sessions(generation, result)).await;
+                }
+                // The watcher couldn't start or ended; stay without spinning.
+                None => std::future::pending::<()>().await,
+            }
+        }
+    })
+}
+
+/// Run blocking work on its own thread instead of Tokio's blocking pool, so
+/// dropping the Tokio runtime on quit never waits for it.
+async fn off_runtime<T: Send + 'static>(
+    name: &'static str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())
+}
+
+async fn off_runtime_result<T: Send + 'static>(
+    name: &'static str,
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    off_runtime(name, f).await?
+}
+
+/// Decode a verified release banner, center-crop it to 2x HiDPI (`880x252`),
+/// and round its top corners to match the update sheet's 12 px radius.
+fn prepare_banner(bytes: &[u8]) -> Option<iced::widget::image::Handle> {
+    let rgba = render_banner_rgba(bytes)?;
+    Some(iced::widget::image::Handle::from_pixels(BANNER_WIDTH, BANNER_HEIGHT, rgba))
+}
+
+const BANNER_WIDTH: u32 = 880;
+const BANNER_HEIGHT: u32 = 252;
+const BANNER_RADIUS: f32 = 24.;
+
+fn render_banner_rgba(bytes: &[u8]) -> Option<Vec<u8>> {
+    let reader = image::io::Reader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (w, h) = reader.into_dimensions().ok()?;
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return None;
+    }
+    let img = image::load_from_memory(bytes).ok()?;
+    let mut rgba = img
+        .resize_to_fill(
+            BANNER_WIDTH,
+            BANNER_HEIGHT,
+            image::imageops::FilterType::Lanczos3,
+        )
+        .to_rgba8();
+    let r = BANNER_RADIUS as u32;
+    for y in 0..r {
+        let dy = BANNER_RADIUS - (y as f32 + 0.5);
+        for x in 0..r {
+            let dx = BANNER_RADIUS - (x as f32 + 0.5);
+            let cov = (BANNER_RADIUS + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0., 1.);
+            for px in [x, BANNER_WIDTH - 1 - x] {
+                let p = rgba.get_pixel_mut(px, y);
+                p[3] = (f32::from(p[3]) * cov).round() as u8;
+            }
+        }
+    }
+    Some(rgba.into_raw())
+}
+
 /// Run an update check off the UI thread.
 fn check_updates(auto: bool) -> Command<Msg> {
     Command::perform(
-        async {
-            tokio::task::spawn_blocking(beaucold::updates::check)
-                .await
-                .map_err(|e| e.to_string())?
-        },
+        off_runtime_result("update check", beaucold::updates::check),
         move |result| Msg::UpdatesChecked(auto, result),
     )
 }
@@ -2550,6 +2630,88 @@ mod tests {
         let _ = app.update(Msg::Toggle(Switch::Monitoring, true));
         assert!(app.active());
         assert!(Config::load(&app.p).unwrap().monitoring);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn shutdown_does_not_wait_for_session_watch_or_off_runtime_tasks() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        rt.spawn(async move {
+            let _ = off_runtime("slow test", move || {
+                let _ = started_tx.send(());
+                std::thread::sleep(Duration::from_secs(30));
+            })
+            .await;
+        });
+        let (sess_tx, sess_rx) = std::sync::mpsc::channel();
+        rt.spawn(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let _watcher = crate::sessions::watch(move |result| {
+                let _ = tx.send(result);
+            })
+            .unwrap();
+            let _ = rx.recv().await;
+            let _ = sess_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        sess_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let start = Instant::now();
+        drop(rt);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn banner_decoding_crops_rounds_top_corners_and_rejects_garbage() {
+        assert!(render_banner_rgba(b"not a png").is_none());
+        let src = image::RgbaImage::from_pixel(64, 32, image::Rgba([10, 132, 255, 255]));
+        let mut encoded = Vec::new();
+        image::DynamicImage::ImageRgba8(src)
+            .write_to(
+                &mut std::io::Cursor::new(&mut encoded),
+                image::ImageOutputFormat::Png,
+            )
+            .unwrap();
+        let rgba = render_banner_rgba(&encoded).unwrap();
+        assert_eq!(rgba.len(), (BANNER_WIDTH * BANNER_HEIGHT * 4) as usize);
+        let alpha_at = |x: u32, y: u32| rgba[((y * BANNER_WIDTH + x) * 4 + 3) as usize];
+        // Top corners are masked transparent; center and bottom corners stay opaque.
+        assert_eq!(alpha_at(0, 0), 0);
+        assert_eq!(alpha_at(BANNER_WIDTH - 1, 0), 0);
+        assert_eq!(alpha_at(BANNER_WIDTH / 2, BANNER_HEIGHT / 2), 255);
+        assert_eq!(alpha_at(0, BANNER_HEIGHT - 1), 255);
+        assert_eq!(alpha_at(BANNER_WIDTH - 1, BANNER_HEIGHT - 1), 255);
+    }
+
+    #[test]
+    fn forget_face_asks_for_password_when_folders_are_unlocked_and_stays_on_error() {
+        let home = std::env::temp_dir().join(format!(
+            "sg-forget-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir(&home).unwrap();
+        let paths = AppPaths::from_home(home.clone());
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Settings));
+        // Simulate an unlocked encrypted folder: 0 locked, 1 unlocked.
+        app.count = Ok(0);
+        app.open_dirs.insert(home.join("Private"));
+        assert!(app.has_encrypted_folders());
+        app.open(Modal::ForgetFace);
+        // Empty password stays on ForgetFace with an error instead of calling forget_face.
+        let _ = app.update(Msg::Confirm);
+        assert!(!app.busy && matches!(app.modal, Some(Modal::ForgetFace)));
+        assert!(!app.error.is_empty());
+        // A wrong-password error also stays on ForgetFace so the user can retry.
+        app.busy = true;
+        let _ = app.update(Msg::FaceProfileChanged(Err("Wrong password".into())));
+        assert!(!app.busy && matches!(app.modal, Some(Modal::ForgetFace)));
+        assert_eq!(app.error, "Wrong password");
+        // Success returns cleanly to FaceSettings.
+        app.busy = true;
+        let _ = app.update(Msg::FaceProfileChanged(Ok(())));
+        assert!(!app.busy && matches!(app.modal, Some(Modal::FaceSettings)));
         std::fs::remove_dir_all(home).unwrap();
     }
 }

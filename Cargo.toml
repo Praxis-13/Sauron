@@ -1,6 +1,6 @@
 [package]
 name = "beaucold"
-version = "0.4.5-alpha"
+version = "0.4.6-alpha"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"
@@ -11,7 +11,10 @@ path = "src/main.rs"
 
 [dependencies]
 # Use only the tiny-skia software renderer.
-iced = { version = "0.12.1", default-features = false, features = ["fira-sans", "tokio", "advanced", "canvas"] }
+iced = { version = "0.12.1", default-features = false, features = ["fira-sans", "tokio", "advanced", "canvas", "image"] }
+# Decodes, center-crops, and rounds the top corners of verified release banners.
+# Already pulled in by iced's image feature, so it adds no new crates.
+image = { version = "=0.24.9", default-features = false, features = ["png", "jpeg", "webp"] }
 tokio = { version = "=1.53.3", default-features = false, features = ["rt", "rt-multi-thread", "time", "sync"] }
 sha2 = "0.10.9"
 libc = "0.2"

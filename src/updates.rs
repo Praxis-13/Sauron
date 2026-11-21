@@ -20,9 +20,12 @@ pub struct Release {
     pub build: u64,
     pub commit: String,
     pub version: String,
-    /// What changed in this release, one entry per line. Empty until the
-    /// release channel publishes notes.
+    /// What changed in this release, one entry per line. Empty when no notes
+    /// were published with the release.
     pub notes: Vec<String>,
+    /// Optional release banner image bytes (PNG, JPEG, or WebP), verified
+    /// against the signed `META.v1` record.
+    pub banner: Option<Vec<u8>>,
 }
 /// The version people see. The build number stays internal: it only orders releases.
 pub fn installed() -> &'static str {
@@ -45,6 +48,7 @@ fn parse(text: &str) -> Result<Release> {
         commit: fields[1].into(),
         version: fields[2].into(),
         notes: Vec::new(),
+        banner: None,
     })
 }
 fn fetch(url: &str, output: File, limit: u64) -> Result<()> {
@@ -115,6 +119,11 @@ fn released_build() -> Result<u64> {
 const UPDATE_KEY: Option<&str> = option_env!("BEAUCOLD_UPDATE_KEY");
 const RECORD: &str = "RELEASE.v2";
 const SIGNATURE: &str = "RELEASE.v2.sig";
+const META_RECORD: &str = "META.v1";
+const META_SIGNATURE: &str = "META.v1.sig";
+const MAX_NOTES_BYTES: u64 = 16 * 1024;
+const MAX_BANNER_BYTES: u64 = 1024 * 1024;
+const MAX_NOTE_LINES: usize = 64;
 
 /// The signed description of one build. Signing the build number as well as the
 /// archive hash stops an attacker from offering an older signed build as new.
@@ -223,6 +232,152 @@ fn update_key() -> Result<&'static str> {
     })
 }
 
+/// Optional signed metadata for a release: release notes and a hero banner.
+/// Signed separately from `RELEASE.v2` so older updaters keep working.
+#[derive(Debug, PartialEq, Eq)]
+struct SignedMeta {
+    build: u64,
+    commit: String,
+    notes_sha256: Option<String>,
+    banner: Option<(String, String)>,
+}
+
+fn parse_meta(text: &str) -> Result<SignedMeta> {
+    let invalid = || "Invalid signed release metadata".to_string();
+    let mut lines = text.lines();
+    if lines.next() != Some("beaucold-meta 1") {
+        return Err(invalid());
+    }
+    let build = lines
+        .next()
+        .and_then(|l| l.strip_prefix("build "))
+        .and_then(|v| v.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let commit = lines
+        .next()
+        .and_then(|l| l.strip_prefix("commit "))
+        .filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(invalid)?
+        .to_owned();
+    let mut notes_sha256 = None;
+    let mut banner = None;
+    for line in lines {
+        let mut parts = line.split(' ');
+        let (Some(kind), Some(hash), Some(name), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(invalid());
+        };
+        if unhex::<32>(hash).is_none() {
+            return Err(invalid());
+        }
+        let hash = hash.to_ascii_lowercase();
+        match kind {
+            "notes" if notes_sha256.is_none() && name == "notes.txt" => {
+                notes_sha256 = Some(hash);
+            }
+            "banner"
+                if banner.is_none()
+                    && matches!(name, "banner.png" | "banner.jpg" | "banner.webp") =>
+            {
+                banner = Some((hash, name.to_owned()));
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(SignedMeta {
+        build,
+        commit,
+        notes_sha256,
+        banner,
+    })
+}
+
+fn clean_note(line: &str) -> String {
+    line.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Clean release-note lines: skip blanks and `#` comments, drop leading bullet
+/// markers and control characters, and cap the list length.
+pub fn parse_notes(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            line.strip_prefix("- ")
+                .or_else(|| line.strip_prefix("* "))
+                .or_else(|| line.strip_prefix("• "))
+                .unwrap_or(line)
+                .trim()
+        })
+        .map(clean_note)
+        .filter(|line| !line.is_empty())
+        .take(MAX_NOTE_LINES)
+        .collect()
+}
+
+/// Best-effort fetch of signed release notes and banner. Missing or invalid
+/// metadata never blocks a verified update, and unsigned content is ignored.
+fn fetch_meta(key: &str, release: &mut Release, temp: &Work) {
+    let base = format!("{BASE}/builds/{}", release.commit);
+    let (record, signature) = (temp.0.join(META_RECORD), temp.0.join(META_SIGNATURE));
+    let Ok(record_file) = file(&record) else {
+        return;
+    };
+    let Ok(sig_file) = file(&signature) else {
+        return;
+    };
+    if fetch(&format!("{base}/{META_RECORD}"), record_file, 4096).is_err()
+        || fetch(&format!("{base}/{META_SIGNATURE}"), sig_file, 4096).is_err()
+    {
+        return;
+    }
+    let Ok(message) = fs::read(&record) else {
+        return;
+    };
+    let Ok(sig_text) = fs::read_to_string(&signature) else {
+        return;
+    };
+    if verify_signature(key, &message, &sig_text).is_err() {
+        return;
+    }
+    let Ok(text) = std::str::from_utf8(&message) else {
+        return;
+    };
+    let Ok(meta) = parse_meta(text) else {
+        return;
+    };
+    if meta.build != release.build || meta.commit != release.commit {
+        return;
+    }
+    if let Some(expected) = meta.notes_sha256 {
+        let notes_path = temp.0.join("notes.txt");
+        if let Ok(out) = file(&notes_path) {
+            let url = format!("{base}/notes.txt");
+            if fetch(&url, out, MAX_NOTES_BYTES).is_ok()
+                && sha256_file(&notes_path).ok().as_deref() == Some(expected.as_str())
+            {
+                if let Ok(raw) = fs::read_to_string(&notes_path) {
+                    release.notes = parse_notes(&raw);
+                }
+            }
+        }
+    }
+    if let Some((expected, name)) = meta.banner {
+        let banner_path = temp.0.join(&name);
+        if let Ok(out) = file(&banner_path) {
+            let url = format!("{base}/{name}");
+            if fetch(&url, out, MAX_BANNER_BYTES).is_ok()
+                && sha256_file(&banner_path).ok().as_deref() == Some(expected.as_str())
+            {
+                if let Ok(bytes) = fs::read(&banner_path) {
+                    release.banner = Some(bytes);
+                }
+            }
+        }
+    }
+}
+
 pub fn check() -> Result<Option<Release>> {
     if std::env::consts::ARCH != "x86_64" {
         return Err("Updates currently support Linux x86_64.".into());
@@ -232,12 +387,13 @@ pub fn check() -> Result<Option<Release>> {
     let temp = work(&std::env::temp_dir())?;
     let path = temp.0.join("latest");
     fetch(&format!("{BASE}/latest.txt"), file(&path)?, 4096)?;
-    let release = parse(&fs::read_to_string(path).map_err(|e| e.to_string())?)?;
+    let mut release = parse(&fs::read_to_string(path).map_err(|e| e.to_string())?)?;
     if release.build <= current {
         return Ok(None);
     }
     // Only offer releases whose signature checks out.
     signed_release(key, &release, &temp)?;
+    fetch_meta(key, &mut release, &temp);
     Ok(Some(release))
 }
 
@@ -549,6 +705,7 @@ mod tests {
             commit: "a".repeat(40),
             version: "0.1.0".into(),
             notes: Vec::new(),
+            banner: None,
         };
         matches_channel(&signed, &channel).unwrap();
         // An old signed build cannot be passed off under a newer build number.
@@ -565,5 +722,49 @@ mod tests {
         );
         assert!(parse_signed(&record(5).replace(ARCHIVE, "other.tar.gz")).is_err());
         assert!(parse_signed(&format!("{}extra\n", record(5))).is_err());
+    }
+
+    #[test]
+    fn signed_meta_parses_notes_and_banner_and_rejects_bad_entries() {
+        let sha = "a".repeat(40);
+        let h1 = "b".repeat(64);
+        let h2 = "C".repeat(64);
+        let full = format!(
+            "beaucold-meta 1\nbuild 19\ncommit {sha}\nnotes {h1} notes.txt\nbanner {h2} banner.png\n"
+        );
+        let parsed = parse_meta(&full).unwrap();
+        assert_eq!(parsed.build, 19);
+        assert_eq!(parsed.commit, sha);
+        assert_eq!(parsed.notes_sha256.as_deref(), Some(h1.as_str()));
+        assert_eq!(
+            parsed.banner,
+            Some(("c".repeat(64), "banner.png".to_owned()))
+        );
+        // Notes-only, banner-only, and JPEG/WebP banners are valid.
+        let notes_only = format!("beaucold-meta 1\nbuild 19\ncommit {sha}\nnotes {h1} notes.txt\n");
+        assert!(parse_meta(&notes_only).unwrap().banner.is_none());
+        let webp = format!("beaucold-meta 1\nbuild 19\ncommit {sha}\nbanner {h1} banner.webp\n");
+        assert_eq!(
+            parse_meta(&webp).unwrap().banner,
+            Some((h1.clone(), "banner.webp".to_owned()))
+        );
+        // Reject wrong version, unsafe names, duplicates, and unknown fields.
+        assert!(parse_meta(&full.replace("beaucold-meta 1", "beaucold-meta 2")).is_err());
+        assert!(parse_meta(&full.replace("banner.png", "../evil.png")).is_err());
+        assert!(parse_meta(&full.replace("banner.png", "banner.svg")).is_err());
+        assert!(parse_meta(&full.replace("notes.txt", "other.txt")).is_err());
+        assert!(parse_meta(&format!("{full}notes {h1} notes.txt\n")).is_err());
+        assert!(parse_meta(&format!("{full}extra {h1} notes.txt\n")).is_err());
+    }
+
+    #[test]
+    fn release_notes_strip_comments_bullets_and_control_chars() {
+        let raw = "# comment\n\n- Camera alerts\n* Faster scans\n• Safer\x07 unlock\nplain\n   \n";
+        assert_eq!(
+            parse_notes(raw),
+            vec!["Camera alerts", "Faster scans", "Safer unlock", "plain"]
+        );
+        let many = (0..100).map(|i| format!("item {i}\n")).collect::<String>();
+        assert_eq!(parse_notes(&many).len(), MAX_NOTE_LINES);
     }
 }

@@ -21,8 +21,8 @@ use iced::{
     font::Weight,
     mouse, theme,
     widget::{
-        button, column, container, mouse_area, progress_bar, row, scrollable, text, text_input,
-        toggler, Column, Row, Space,
+        button, column, container, image, mouse_area, progress_bar, row, scrollable, text,
+        text_input, toggler, Column, Row, Space,
     },
     Alignment, Color, Element, Length,
 };
@@ -1388,6 +1388,7 @@ impl App {
 
     fn sheet(&self, k: Colors, m: &Modal) -> El<'_> {
         let alert = Self::is_alert(Some(m));
+        let update = matches!(m, Modal::Update);
         let body = match m {
             Modal::Threat(..)
             | Modal::Session(_)
@@ -1398,11 +1399,25 @@ impl App {
                 let (title, detail) = self.alert_text(m).unwrap_or_default();
                 self.alert_body(k, &title, detail, Self::alert_button(m))
             }
+            Modal::Update => self.update_sheet(k),
             _ => self.form(k, m),
         };
-        let width = if alert { 320 } else { 460 };
+        let width = if alert {
+            320
+        } else if update {
+            440
+        } else {
+            460
+        };
+        let pad = if alert {
+            20
+        } else if update {
+            0
+        } else {
+            22
+        };
         let panel = container(scrollable(body).style(theme::Scrollable::Custom(Box::new(Rail(k)))))
-            .padding(if alert { 20 } else { 22 })
+            .padding(pad)
             .max_width(width)
             .style(boxed(
                 k.group,
@@ -1604,7 +1619,7 @@ impl App {
                 };
                 body = body.push(actions(primary));
             }
-            Setup::Password if self.count == Ok(0) => {
+            Setup::Password if !self.has_encrypted_folders() => {
                 body = body
                     .push(title("Set up encrypted folders first"))
                     .push(para("Your face is saved. Face unlock opens encrypted folders, and none are set up yet. Set up folders in Settings, then choose Face unlock › Manage… to turn it on."))
@@ -1866,7 +1881,7 @@ impl App {
                 body = body
                     .push(title("Forget your enrolled face?"))
                     .push(para("This deletes your face profile and clears the saved face-unlock password from your keyring. Use your folder password until you set face unlock up again."));
-                if self.count != Ok(0) {
+                if self.has_encrypted_folders() {
                     // Only you may remove your face: otherwise someone at your
                     // unlocked desk could swap in theirs.
                     body = body
@@ -1876,11 +1891,16 @@ impl App {
                 if !self.error.is_empty() {
                     body = body.push(label(&self.error, 12, k.danger));
                 }
+                let confirm = if self.busy {
+                    "Forgetting…"
+                } else {
+                    "Forget face"
+                };
                 return body
                     .push(self.buttons(
                         k,
                         ("Cancel", Msg::FaceSettings),
-                        ("Forget face", Btn::Destructive, Msg::Confirm),
+                        (confirm, Btn::Destructive, Msg::Confirm),
                     ))
                     .into();
             }
@@ -2169,82 +2189,9 @@ impl App {
                     )
                     .into();
             }
-            Modal::Update => {
-                let (version, notes) = self
-                    .update_release
-                    .as_ref()
-                    .map(|r| (r.version.as_str(), r.notes.as_slice()))
-                    .unwrap_or_default();
-                body = body
-                    .push(row![icon(Icon::Download, 22).style(k.accent), title("Update available")]
-                        .spacing(8)
-                        .align_items(Alignment::Center))
-                    .push(para(&format!(
-                        "BeauCold {version} is ready to install. You have {}. The download is checked against the release signature before anything changes.",
-                        beaucold::updates::installed()
-                    )))
-                    .push(hline(k))
-                    .push(strong("What's new", 13, k.text));
-                let mut changes = Column::new().spacing(6);
-                if notes.is_empty() {
-                    changes = changes.push(para("No release notes for this version yet."));
-                }
-                for note in notes {
-                    changes = changes.push(
-                        row![label("•", 12, k.secondary), label(note, 12, k.text)].spacing(6),
-                    );
-                }
-                body = body.push(
-                    container(changes)
-                        .width(Length::Fill)
-                        .padding([10, 12])
-                        .style(boxed(k.window, k.separator, 0.5, 8.)),
-                );
-                if self.update_busy {
-                    body = body.push(
-                        row![
-                            container(self.working_bar(k)).width(Length::Fill),
-                            label(&self.update_status, 12, k.secondary),
-                        ]
-                        .spacing(10)
-                        .align_items(Alignment::Center),
-                    );
-                } else if self.update_release.is_some()
-                    && !self.update_status.starts_with("Version ")
-                {
-                    // The last install attempt failed; say why.
-                    body = body.push(label(&self.update_status, 12, k.danger));
-                }
-                let idle = !self.busy && !self.installing_helper && !self.update_busy;
-                return body
-                    .push(
-                        row![
-                            fill_w(),
-                            btn(
-                                k,
-                                Btn::Push,
-                                None,
-                                "Later",
-                                idle.then_some(Msg::UpdateLater)
-                            ),
-                            btn(
-                                k,
-                                Btn::Primary,
-                                Some(Icon::Download),
-                                if self.update_busy {
-                                    "Installing…"
-                                } else {
-                                    "Install and restart"
-                                },
-                                idle.then_some(Msg::DownloadUpdate)
-                            ),
-                        ]
-                        .spacing(8),
-                    )
-                    .into();
-            }
             Modal::FaceSetup(step) => return self.face_setup(k, *step),
-            Modal::Threat(..)
+            Modal::Update
+            | Modal::Threat(..)
             | Modal::Session(_)
             | Modal::Program(_)
             | Modal::Screenshot(_)
@@ -2255,5 +2202,175 @@ impl App {
             body = body.push(label(&self.error, 12, k.danger));
         }
         body.into()
+    }
+
+    /// Style A update popup: full-bleed hero banner from R2 when available,
+    /// falling back to a centered Snowflake hero, above a grouped changelog.
+    fn update_sheet(&self, k: Colors) -> El<'_> {
+        let (version, build, notes) = self
+            .update_release
+            .as_ref()
+            .map(|r| (r.version.as_str(), r.build, r.notes.as_slice()))
+            .unwrap_or_default();
+        let installed = beaucold::updates::installed();
+        let version_pill = container(
+            row![
+                mono(installed, k.secondary).size(11),
+                label("→", 11, k.accent),
+                mono(version, k.text).size(11),
+            ]
+            .spacing(6)
+            .align_items(Alignment::Center),
+        )
+        .padding([3, 10])
+        .style(boxed(k.window, k.separator, 0.5, 999.));
+        let signed_pill = |text_label: &str| {
+            container(
+                row![
+                    icon(Icon::Verified, 12).style(k.success),
+                    label(text_label, 11, k.success).font(ui_font(Weight::Medium)),
+                ]
+                .spacing(4)
+                .align_items(Alignment::Center),
+            )
+            .padding([3, 9])
+            .style(fill(k.tint(k.success), 999.))
+        };
+
+        let mut root = Column::new().width(Length::Fill);
+        let mut content = Column::new().spacing(14).width(Length::Fill);
+
+        if let Some(handle) = &self.update_banner {
+            let hero = image(handle.clone())
+                .width(Length::Fill)
+                .height(Length::Fixed(126.))
+                .content_fit(iced::ContentFit::Cover);
+            root = root.push(hero).push(hline(k));
+            let header = row![
+                row![
+                    strong(format!("BeauCold {version}"), 16, k.text),
+                    signed_pill("Signed"),
+                ]
+                .spacing(8)
+                .align_items(Alignment::Center),
+                fill_w(),
+                version_pill,
+            ]
+            .spacing(8)
+            .align_items(Alignment::Center);
+            content = content.push(header);
+        } else {
+            let emblem = container(icon(Icon::Snowflake, 26).style(k.accent))
+                .width(50)
+                .height(50)
+                .center_x()
+                .center_y()
+                .style(boxed(k.tint(k.accent), alpha(k.accent, 0.35), 0.75, 14.));
+            let badges = row![version_pill, signed_pill("Signed release")]
+                .spacing(8)
+                .align_items(Alignment::Center);
+            let fallback_hero = column![
+                emblem,
+                strong(format!("BeauCold {version}"), 16, k.text),
+                badges,
+            ]
+            .spacing(8)
+            .width(Length::Fill)
+            .align_items(Alignment::Center);
+            content = content.push(container(fallback_hero).padding([6, 0, 2, 0]));
+        }
+
+        let mut changes = Column::new().spacing(7).width(Length::Fill);
+        if notes.is_empty() {
+            let empty = "Signed release ready to install. No release notes for this build.";
+            changes = changes.push(
+                label(empty, 12, k.secondary)
+                    .width(Length::Fill)
+                    .horizontal_alignment(alignment::Horizontal::Center),
+            );
+        } else {
+            for note in notes {
+                changes = changes.push(
+                    row![label("•", 13, k.accent), label(note, 12, k.text)]
+                        .spacing(8)
+                        .align_items(Alignment::Start),
+                );
+            }
+        }
+        let notes_header = row![
+            strong("What's new", 12, k.secondary),
+            fill_w(),
+            mono(format!("build #{build}"), k.tertiary).size(11),
+        ]
+        .align_items(Alignment::Center);
+        let notes_list = container(
+            scrollable(container(changes).padding([10, 12]))
+                .style(theme::Scrollable::Custom(Box::new(Rail(k)))),
+        )
+        .max_height(170.);
+        let notes_card = container(column![
+            container(notes_header).padding([8, 12]),
+            hline(k),
+            notes_list,
+        ])
+        .width(Length::Fill)
+        .style(boxed(k.window, k.separator, 0.5, 10.));
+        content = content.push(notes_card);
+
+        if self.update_busy {
+            let progress = container(
+                column![label(&self.update_status, 12, k.text), self.working_bar(k)].spacing(8),
+            )
+            .width(Length::Fill)
+            .padding([10, 12])
+            .style(boxed(k.window, k.separator, 0.5, 8.));
+            content = content.push(progress);
+        } else if self.update_release.is_some()
+            && !self.update_status.is_empty()
+            && !self.update_status.starts_with("Version ")
+        {
+            let err_box = container(
+                row![
+                    icon(Icon::AlertTriangle, 14).style(k.danger),
+                    label(&self.update_status, 12, k.danger),
+                ]
+                .spacing(8)
+                .align_items(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([8, 12])
+            .style(fill(k.tint(k.danger), 8.));
+            content = content.push(err_box);
+        }
+
+        let idle = !self.busy && !self.installing_helper && !self.update_busy;
+        let install_label = if self.update_busy {
+            "Installing…"
+        } else {
+            "Install and restart"
+        };
+        let actions = row![
+            fill_w(),
+            btn(
+                k,
+                Btn::Push,
+                None,
+                "Later",
+                idle.then_some(Msg::UpdateLater),
+            ),
+            btn(
+                k,
+                Btn::Primary,
+                Some(Icon::Download),
+                install_label,
+                idle.then_some(Msg::DownloadUpdate),
+            ),
+        ]
+        .spacing(8)
+        .align_items(Alignment::Center);
+        content = content.push(actions);
+
+        root.push(container(content).padding([16, 22, 20, 22]))
+            .into()
     }
 }

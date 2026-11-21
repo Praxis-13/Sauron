@@ -18,7 +18,7 @@
 Built by the community, for the community: privacy you can trust today,
 and the everyday tools we're missing, starting with sending files straight to another workstation.
 
-🐧 **Linux only** · 🔓 No admin rights needed · Made with ❤️ by the BeauCold community
+🐧 **Linux only** · 🔓 No admin rights needed · Maintained with ❤️ by the community and [Praxis Club](https://github.com/Praxis-13)
 
 [![Build](https://github.com/Praxis-13/BeauCold/actions/workflows/publish.yml/badge.svg)](https://github.com/Praxis-13/BeauCold/actions/workflows/publish.yml)
 [![Release](https://img.shields.io/github/v/release/Praxis-13/BeauCold?include_prereleases&label=release)](https://github.com/Praxis-13/BeauCold/releases)
@@ -45,7 +45,7 @@ Everything in BeauCold follows the same rules:
 - **Runs as a normal user.** No `sudo`, no root, no admin password. If you can log in, you can use it.
 - **Your data stays yours.** Encrypted with a password only you know, never uploaded anywhere, no tracking or telemetry.
 - **Never tampers.** It reads what your account is already allowed to read and tells you what it sees. It doesn't block, kill or change anyone else's tools.
-- **Open and community-driven.** MIT licensed, and what gets built next is decided with the people who use it.
+- **Open and community-driven.** MIT licensed, maintained by the community and [Praxis Club](https://github.com/Praxis-13), and what gets built next is decided with the people who use it.
 
 ---
 
@@ -58,6 +58,7 @@ Everything in BeauCold follows the same rules:
 | 🙂 **Face unlock** | Opens your folders with your face, using the infrared camera | ✅ Available |
 | 🔄 **Signed updates** | Updates itself safely; only releases signed by the project are installed | ✅ Available |
 | 📤 **Direct file transfer** | Sends files from your workstation straight to another one, at local-network speed | 🚧 Planned, next up |
+| 💡 **Your idea here** | Tell us what you need ([see the roadmap](#roadmap)) | 💬 Open |
 
 ---
 
@@ -304,6 +305,6 @@ You're free to use, modify, and share the code, in any project, as long as you *
 
 *Stay cold. Stay aware.* 🧊
 
-Made with ❤️ by the BeauCold community, for the community.
+Maintained with ❤️ by the community and [Praxis Club](https://github.com/Praxis-13).
 
 </div>

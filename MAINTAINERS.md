@@ -1,0 +1,169 @@
+# Maintainer Guide — Releases, Changelogs & Update Banners
+
+This guide explains how BeauCold releases are built, signed, published to Cloudflare R2, and shown in the in-app **Update available** popup and GitHub Releases.
+
+---
+
+## 1. Quick Release Checklist
+
+Every push to `main` automatically builds, tests, signs, and publishes a new release via [`.github/workflows/publish.yml`](.github/workflows/publish.yml).
+
+Before pushing a release to `main`:
+
+1. **Bump the version** in `Cargo.toml` (e.g. `0.4.6-alpha`) and refresh `Cargo.lock` if dependencies changed (`cargo check`).
+2. **Write the changelog** in `release/notes.txt` (see [Writing "What's new"](#2-writing-whats-new-releasenotestxt)).
+3. **Add, update, or remove the banner** at `release/banner.png` (see [Update Popup Banners](#3-update-popup-banners-releasebannerpng)).
+4. **Format & test locally**:
+   ```bash
+   cargo fmt --check
+   cargo test --locked
+   ```
+   > `fmt` gates the publish workflow in CI, so always run `cargo fmt` before pushing.
+5. **Commit and push to `main`**:
+   ```bash
+   git add Cargo.toml Cargo.lock release/ ...
+   git commit -m "BeauCold 0.4.6-alpha: short summary"
+   git push origin main
+   ```
+
+CI will then run `fmt`, `clippy`, `build --release --locked`, `test --release --locked`, package and Ed25519-sign the release, upload it to Cloudflare R2, update `latest.txt`, and create a GitHub Release tagged `build-<run_number>`.
+
+---
+
+## 2. Writing "What's new" (`release/notes.txt`)
+
+Put user-facing release highlights in **`release/notes.txt`**. The same file powers **both**:
+- The **"What's new"** card inside BeauCold's in-app update popup.
+- The **`## What's new`** section at the top of the GitHub Release (above the per-commit changelog).
+
+### Format rules
+- **One bullet per line.** Leading `- `, `* `, or `• ` prefixes are optional and stripped automatically.
+- **Comments and blank lines** (lines starting with `#`) are ignored.
+- **Limits:** max **16 KB** total; BeauCold displays up to **64 lines** in the scrollable popup box.
+- Keep lines short and user-facing (describe what changed for the person at the keyboard, not internal refactors).
+
+### Example `release/notes.txt`
+```text
+# BeauCold 0.4.6-alpha
+- Instant Quit: exiting no longer waits on background session watchers
+- Redesigned update popup with full-bleed hero banner and signed release notes
+- Improved camera and microphone alerts
+```
+
+### Automatic fallback (when `release/notes.txt` is empty or commented out)
+If you push a quick fix without updating `release/notes.txt` (or after clearing it back to comments):
+- CI automatically collects the commit subjects since the previous `build-*` tag and publishes those as `dist/notes.txt`.
+- **Tip:** Remember to clear or replace old entries in `release/notes.txt` before the next release so previous release notes are not carried forward by mistake.
+
+---
+
+## 3. Update Popup Banners (`release/banner.png`)
+
+BeauCold's update popup uses a **full-bleed hero banner** across the top of the `440 px` sheet (`440 × 126` logical px).
+
+### How to add or replace a banner
+Place **one** image file in `release/`:
+- `release/banner.png` *(recommended)*
+- `release/banner.jpg` (or `.jpeg` — normalized to `banner.jpg` in R2)
+- `release/banner.webp`
+
+> Only keep **one** banner file in `release/` at a time. CI fails fast if multiple `release/banner.*` files exist so the wrong image is never shipped accidentally.
+
+### Image guidelines
+- **Recommended size:** **`880 × 252` px** (exact 2× HiDPI aspect ratio `3.49 : 1` for sharp rendering on scaled displays).
+- **Center-crop safe area:** BeauCold scales and center-crops (`cover`) any uploaded dimensions up to `4096 × 4096` px and rounds the top-left and top-right corners (`12 px` logical / `24 px` at 2×) automatically. Keep key logos or text away from the top 24 px corners and outer edges.
+- **Maximum file size:** **1 MiB** (`1,048,576` bytes). CI rejects larger files.
+
+### How to ship a release *without* a banner
+Delete `release/banner.*` (e.g. `git rm release/banner.png`) before pushing. When no banner is published, BeauCold automatically falls back to the centered **Snowflake** hero header.
+
+---
+
+## 4. How Cloudflare R2 & Ed25519 Signing Work
+
+BeauCold never trusts unsigned files from R2—even if someone gained write access to the bucket, they could not swap the executable or inject a spoofed banner or phishing text into users' update popups.
+
+### Files published to R2 per build
+Every publish run uploads `dist/` to `s3://${R2_BUCKET}/builds/${GITHUB_SHA}/` and then updates `latest.txt`:
+
+```text
+s3://${R2_BUCKET}/
+├── latest.txt                                # "<build> <commit> <version>" (Cache-Control: no-store)
+├── models/<sha256>/<model>.onnx              # Mirrored YuNet/SFace models (immutable)
+└── builds/<commit>/
+    ├── beaucold-linux-x86_64.tar.gz          # Current release archive
+    ├── beaucold-linux-x86_64.tar.gz.sha256
+    ├── RELEASE.v2                            # Signed release record (format 2, 5 fixed lines)
+    ├── RELEASE.v2.sig                        # Ed25519 signature over RELEASE.v2
+    ├── META.v1                               # Signed metadata record (notes + optional banner hashes)
+    ├── META.v1.sig                           # Ed25519 signature over META.v1
+    ├── notes.txt                             # Cleaned release notes (SHA-256 pinned in META.v1)
+    ├── banner.{png,jpg,webp}                 # Optional banner image (SHA-256 pinned in META.v1)
+    ├── screenguard-linux-x86_64.tar.gz       # Legacy pre-rename archive
+    ├── SHA256SUMS                            # Legacy checksum
+    ├── RELEASE                               # Legacy format 1 record
+    └── RELEASE.sig                           # Legacy signature
+```
+
+### Why `META.v1` is separate from `RELEASE.v2`
+Installed copies before `0.4.6-alpha` strictly expect `RELEASE.v2` to have **exactly 5 lines**. Keeping `RELEASE.v2` untouched and placing notes/banner hashes in `META.v1` + `META.v1.sig` guarantees:
+1. Older BeauCold installations continue updating cleanly without errors.
+2. Newer installations verify `RELEASE.v2` first, then verify `META.v1.sig` with the same baked-in Ed25519 public key, check that `META.v1`'s `build` and `commit` match, and verify the SHA-256 of `notes.txt` and `banner.*` before displaying them.
+3. Missing or invalid `META.v1` degrades gracefully (the update is still offered with empty notes and the fallback hero).
+
+### Format of `META.v1`
+```text
+beaucold-meta 1
+build 19
+commit <40-char git sha>
+notes <64-char sha256> notes.txt
+banner <64-char sha256> banner.png
+```
+(`notes` and `banner` lines are each optional.)
+
+---
+
+## 5. GitHub Actions Secrets & Variables
+
+Configure these under **Settings → Secrets and variables → Actions**:
+
+| Name | Kind | Purpose |
+| --- | --- | --- |
+| `BEAUCOLD_UPDATE_SIGNING_KEY` | Secret | Full contents of the Ed25519 private key (`beaucold-update.pem`) |
+| `BEAUCOLD_UPDATE_PUBLIC_KEY` | Variable | 64-character lowercase hex Ed25519 public key baked into every release build |
+| `R2_ACCESS_KEY_ID` | Secret | Cloudflare R2 S3 API access key ID |
+| `R2_SECRET_ACCESS_KEY` | Secret | Cloudflare R2 S3 API secret access key |
+| `R2_ENDPOINT` | Variable | Cloudflare R2 S3 endpoint URL (`https://<account>.r2.cloudflarestorage.com`) |
+| `R2_BUCKET` | Variable | Cloudflare R2 bucket name |
+
+> **Keep an offline backup of `beaucold-update.pem`.** CI verifies on every run that the private secret matches `BEAUCOLD_UPDATE_PUBLIC_KEY`. If the private key is lost, already-installed copies cannot verify future updates and users must reinstall manually.
+
+### Generating a signing keypair (one-time setup)
+```bash
+openssl genpkey -algorithm ed25519 -out beaucold-update.pem
+openssl pkey -in beaucold-update.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n'; echo
+```
+
+---
+
+## 6. Testing Updates Locally
+
+- **Unit & integration tests (offline):**
+  ```bash
+  cargo test --locked
+  ```
+- **Verify a real CI `dist/` artifact locally** (checks `RELEASE.v2`, signature, SHA-256, unpack, and `--version` probe):
+  ```bash
+  BEAUCOLD_DIST=./dist BEAUCOLD_TEST_KEY=<64-hex-public-key> \
+    cargo test --lib accepts_publish_workflow_output -- --ignored --nocapture
+  ```
+- **Note on local builds:** Builds compiled without `SCREENGUARD_BUILD` and `BEAUCOLD_UPDATE_KEY` refuse to self-update on purpose, so a published release never overwrites your development build.
+
+---
+
+## 7. Rolling Back a Bad Release
+
+Because releases are strictly ordered by monotonically increasing GitHub Actions `run_number` (`release.build > current`):
+
+- **Recommended rollback:** Revert the bad commit(s) on `main`, update `release/notes.txt`, and push to `main`. CI publishes a newer build number signed with the same key, so users who already updated receive the fix automatically.
+- **Emergency stop (before users update):** In Cloudflare R2, overwrite `latest.txt` with the previous good `<build> <commit> <version>` line (with `Cache-Control: no-store`). Users still on older builds will stop seeing the bad release immediately. *(Note: users who already upgraded to the higher build number will only move forward once a higher build number is published via `main`.)*

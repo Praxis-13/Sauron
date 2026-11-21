@@ -48,6 +48,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -110,6 +112,53 @@ jobs:
           sha256sum beaucold-linux-x86_64.tar.gz > beaucold-linux-x86_64.tar.gz.sha256
           # Older updaters accept exactly one line here, for the old file name.
           sha256sum screenguard-linux-x86_64.tar.gz > SHA256SUMS
+      - name: Prepare release notes and banner
+        run: |
+          set -euo pipefail
+          # 1. Release notes: prefer release/notes.txt (ignoring # comments and blanks);
+          #    otherwise collect commit subjects since the previous build-* tag.
+          cleaned="$RUNNER_TEMP/notes.txt"
+          : > "$cleaned"
+          if [[ -f release/notes.txt ]]; then
+            sed 's/\r$//' release/notes.txt | grep -v '^[[:space:]]*$' | grep -v '^[[:space:]]*#' > "$cleaned" || true
+          fi
+          if [[ ! -s "$cleaned" ]]; then
+            previous=$(git tag --merged "$GITHUB_SHA" --list 'build-[0-9]*' --sort=-version:refname | awk -F- -v build="$GITHUB_RUN_NUMBER" '$2 ~ /^[0-9]+$/ && $2+0 < build+0 {print; exit}')
+            if [[ -n "$previous" && "$(git rev-parse "$previous^{commit}")" != "$GITHUB_SHA" ]]; then
+              git log --no-merges --format='%s' "$previous..$GITHUB_SHA" > "$cleaned"
+            else
+              git log --no-merges --max-count=10 --format='%s' "$GITHUB_SHA" > "$cleaned"
+            fi
+          fi
+          if [[ -s "$cleaned" ]]; then
+            size=$(stat -c %s "$cleaned")
+            if [[ "$size" -gt 16384 ]]; then
+              echo "::error::release/notes.txt is $size bytes (maximum is 16384 bytes)."
+              exit 1
+            fi
+            cp "$cleaned" dist/notes.txt
+          fi
+
+          # 2. Optional banner image: release/banner.{png,jpg,jpeg,webp} (max 1 MiB).
+          shopt -s nullglob
+          banners=(release/banner.png release/banner.jpg release/banner.jpeg release/banner.webp)
+          if [[ "${#banners[@]}" -gt 1 ]]; then
+            echo "::error::Found multiple release banners (${banners[*]}). Keep only one."
+            exit 1
+          fi
+          if [[ "${#banners[@]}" -eq 1 ]]; then
+            src="${banners[0]}"
+            size=$(stat -c %s "$src")
+            if [[ "$size" -gt 1048576 ]]; then
+              echo "::error::$src is $size bytes (maximum is 1048576 bytes / 1 MiB)."
+              exit 1
+            fi
+            case "$src" in
+              *.png)        cp "$src" dist/banner.png ;;
+              *.jpg|*.jpeg) cp "$src" dist/banner.jpg ;;
+              *.webp)       cp "$src" dist/banner.webp ;;
+            esac
+          fi
       - name: Sign release
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.BEAUCOLD_UPDATE_SIGNING_KEY }}
@@ -126,6 +175,22 @@ jobs:
           }
           record 2 beaucold-linux-x86_64.tar.gz RELEASE.v2
           record 1 screenguard-linux-x86_64.tar.gz RELEASE
+          # META.v1 signs optional release notes and banner without touching
+          # RELEASE.v2, so older updaters keep verifying and installing cleanly.
+          {
+            printf 'beaucold-meta 1\nbuild %s\ncommit %s\n' "$GITHUB_RUN_NUMBER" "$GITHUB_SHA"
+            if [[ -f dist/notes.txt ]]; then
+              hash=$(sha256sum dist/notes.txt | cut -d' ' -f1)
+              printf 'notes %s notes.txt\n' "$hash"
+            fi
+            for name in banner.png banner.jpg banner.webp; do
+              if [[ -f "dist/$name" ]]; then
+                hash=$(sha256sum "dist/$name" | cut -d' ' -f1)
+                printf 'banner %s %s\n' "$hash" "$name"
+                break
+              fi
+            done
+          } > dist/META.v1
           key="$RUNNER_TEMP/update-signing.pem"
           trap 'rm -f "$key" "$RUNNER_TEMP/sig.bin"' EXIT
           (umask 077; printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key")
@@ -135,7 +200,7 @@ jobs:
             echo "::error::BEAUCOLD_UPDATE_SIGNING_KEY does not match BEAUCOLD_UPDATE_PUBLIC_KEY."
             exit 1
           fi
-          for name in RELEASE.v2 RELEASE; do
+          for name in RELEASE.v2 RELEASE META.v1; do
             openssl pkeyutl -sign -inkey "$key" -rawin -in "dist/$name" -out "$RUNNER_TEMP/sig.bin"
             od -An -v -tx1 "$RUNNER_TEMP/sig.bin" | tr -d ' \n' > "dist/$name.sig"
             test "$(wc -c < "dist/$name.sig")" -eq 128
@@ -212,6 +277,20 @@ jobs:
           fi
           notes="$RUNNER_TEMP/release-notes.md"
           {
+            if [[ -f release/notes.txt ]]; then
+              curated=$(sed 's/\r$//' release/notes.txt | grep -v '^[[:space:]]*$' | grep -v '^[[:space:]]*#' || true)
+              if [[ -n "$curated" ]]; then
+                echo "## What's new"
+                echo
+                while IFS= read -r line; do
+                  line="${line#- }"
+                  line="${line#\* }"
+                  line="${line#• }"
+                  echo "- $line"
+                done <<< "$curated"
+                echo
+              fi
+            fi
             echo "## Changes $since"
             echo
             if [[ -n "$previous" && $(git rev-parse "$previous^{commit}") == "$GITHUB_SHA" ]]; then
