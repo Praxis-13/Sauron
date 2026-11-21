@@ -55,6 +55,7 @@ pub enum Detector {
     Rdp,
     Custom,
     Screenshots,
+    Devices,
 }
 
 impl Detector {
@@ -578,7 +579,7 @@ impl App {
     }
 
     fn tiles(&self, k: Colors) -> El<'_> {
-        let tcp_down = self.watch.unavailable.contains(&true);
+        let tcp_down = self.tcp_unavailable();
         let custom = match self.c.custom_ports.len() {
             0 => "None yet".to_string(),
             1 => "1 port".to_string(),
@@ -644,6 +645,19 @@ impl App {
                 custom,
                 None,
                 tcp_down,
+            ),
+            (
+                Detector::Devices,
+                Icon::Headset,
+                "Camera & mic",
+                match (self.camera_in_use, self.microphone_in_use) {
+                    (true, true) => "Both on now".into(),
+                    (true, false) => "Camera on now".into(),
+                    (false, true) => "Microphone on now".into(),
+                    (false, false) => "Off".into(),
+                },
+                Some((self.c.device_alerts, Switch::Devices)),
+                false,
             ),
             (
                 Detector::Screenshots,
@@ -1115,6 +1129,14 @@ impl App {
                 ),
                 setting(
                     k,
+                    "Camera and microphone alerts",
+                    Some("Warn when the camera or microphone turns on, even if its light stays off. You can leave it running.".into()),
+                    switch(k, self.c.device_alerts, 18, |v| {
+                        Msg::Toggle(Switch::Devices, v)
+                    }),
+                ),
+                setting(
+                    k,
                     "Screenshot alerts",
                     Some(if self.screenshots_unavailable {
                         "Not available on this desktop (needs X11 with RECORD).".into()
@@ -1367,9 +1389,14 @@ impl App {
     fn sheet(&self, k: Colors, m: &Modal) -> El<'_> {
         let alert = Self::is_alert(Some(m));
         let body = match m {
-            Modal::Threat(..) | Modal::Session(_) | Modal::Program(_) | Modal::Screenshot(_) => {
+            Modal::Threat(..)
+            | Modal::Session(_)
+            | Modal::Program(_)
+            | Modal::Screenshot(_)
+            | Modal::Device(..)
+            | Modal::Recording(_) => {
                 let (title, detail) = self.alert_text(m).unwrap_or_default();
-                self.alert_body(k, &title, detail)
+                self.alert_body(k, &title, detail, Self::alert_button(m))
             }
             _ => self.form(k, m),
         };
@@ -1745,7 +1772,7 @@ impl App {
         .into()
     }
 
-    fn alert_body<'a>(&self, k: Colors, title: &str, detail: String) -> El<'a> {
+    fn alert_body<'a>(&self, k: Colors, title: &str, detail: String, button: &str) -> El<'a> {
         // Centred text needs the full width, or it is laid out past the left
         // edge; iced only centres single lines, so the text is wrapped here.
         let mut lines = Column::new().spacing(2);
@@ -1768,7 +1795,7 @@ impl App {
             icon(Icon::AlertTriangle, 34).style(k.danger),
             lines,
             Space::with_height(4),
-            btn(k, Btn::Primary, None, "OK", Some(Msg::Close)).width(Length::Fill),
+            btn(k, Btn::Primary, None, button, Some(Msg::Close)).width(Length::Fill),
             btn(
                 k,
                 Btn::Push,
@@ -1838,8 +1865,24 @@ impl App {
             Modal::ForgetFace => {
                 body = body
                     .push(title("Forget your enrolled face?"))
-                    .push(para("This deletes your face profile and clears the saved face-unlock password from your keyring. Use your folder password until you set face unlock up again."))
-                    .push(self.buttons(k, ("Cancel", Msg::FaceSettings), ("Forget face", Btn::Destructive, Msg::Confirm)));
+                    .push(para("This deletes your face profile and clears the saved face-unlock password from your keyring. Use your folder password until you set face unlock up again."));
+                if self.count != Ok(0) {
+                    // Only you may remove your face: otherwise someone at your
+                    // unlocked desk could swap in theirs.
+                    body = body
+                        .push(para("Enter your folder password to confirm it's you."))
+                        .push(self.secret(k, "Folder password", &self.pass, Msg::Pass));
+                }
+                if !self.error.is_empty() {
+                    body = body.push(label(&self.error, 12, k.danger));
+                }
+                return body
+                    .push(self.buttons(
+                        k,
+                        ("Cancel", Msg::FaceSettings),
+                        ("Forget face", Btn::Destructive, Msg::Confirm),
+                    ))
+                    .into();
             }
             Modal::FaceSettings => {
                 body = body
@@ -1923,7 +1966,16 @@ impl App {
                         body = body.push(self.camera_warning(k));
                     }
                     // While the camera looks, the ring says it all.
-                    if !self.busy || self.halo.is_none() {
+                    if self.error == vault::face::PASSWORD_NOT_SAVED {
+                        // Retrying can't help; finishing setup can.
+                        body = body.push(btn(
+                            k,
+                            Btn::Primary,
+                            Some(Icon::FaceId),
+                            "Finish setup",
+                            (!self.busy).then_some(Msg::FinishFaceSetup),
+                        ));
+                    } else if !self.busy || self.halo.is_none() {
                         let again = matches!(self.halo, Some((halo::Kind::Failed, ..)));
                         body = body.push(btn(
                             k,
@@ -2192,7 +2244,12 @@ impl App {
                     .into();
             }
             Modal::FaceSetup(step) => return self.face_setup(k, *step),
-            Modal::Threat(..) | Modal::Session(_) | Modal::Program(_) | Modal::Screenshot(_) => {}
+            Modal::Threat(..)
+            | Modal::Session(_)
+            | Modal::Program(_)
+            | Modal::Screenshot(_)
+            | Modal::Device(..)
+            | Modal::Recording(_) => {}
         }
         if !self.error.is_empty() && self.halo.is_none() {
             body = body.push(label(&self.error, 12, k.danger));

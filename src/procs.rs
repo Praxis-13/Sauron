@@ -173,6 +173,83 @@ pub fn scan() -> Result<Scan, ()> {
     Ok(scan)
 }
 
+/// How often [`Scanner`] re-reads every process, not just new ones: a
+/// running process can start a different program.
+const FULL: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long [`Scanner`] keeps the screen sizes before asking X again.
+const SCREENS: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Scans again and again, cheaply enough to run every fraction of a second:
+/// each pass lists the process numbers and reads only processes it hasn't
+/// seen; every [`FULL`] it re-reads them all. The screen sizes are asked of
+/// the X server only every [`SCREENS`].
+pub struct Scanner {
+    known: std::collections::HashMap<u32, Option<Sharer>>,
+    next_full: std::time::Instant,
+    frames: Vec<u64>,
+    next_screens: std::time::Instant,
+    hidden: bool,
+}
+
+impl Default for Scanner {
+    fn default() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            known: Default::default(),
+            next_full: now,
+            frames: Vec::new(),
+            next_screens: now,
+            hidden: false,
+        }
+    }
+}
+
+impl Scanner {
+    // The only failure is /proc being unreadable; callers only need to know that.
+    #[allow(clippy::result_unit_err)]
+    pub fn scan(&mut self) -> Result<Scan, ()> {
+        self.scan_root(
+            Path::new("/proc"),
+            "/proc/self/mountinfo",
+            "/proc/sysvipc/shm",
+        )
+    }
+
+    fn scan_root(&mut self, root: &Path, mountinfo: &str, shm: &str) -> Result<Scan, ()> {
+        let now = std::time::Instant::now();
+        let full = now >= self.next_full;
+        if full {
+            self.next_full = now + FULL;
+            self.hidden = hides_pids(&fs::read_to_string(mountinfo).unwrap_or_default());
+        }
+        let current = pids(root)?;
+        let alive: std::collections::HashSet<u32> = current.iter().copied().collect();
+        self.known.retain(|pid, _| alive.contains(pid));
+        for pid in current {
+            if full || !self.known.contains_key(&pid) {
+                self.known.insert(pid, sharer_at(root, pid));
+            }
+        }
+        if now >= self.next_screens {
+            self.next_screens = now + SCREENS;
+            self.frames = frame_sizes(&screen_sizes());
+        }
+        let table = fs::read_to_string(shm).unwrap_or_default();
+        let mut found: Vec<Sharer> = self.known.values().flatten().cloned().collect();
+        found.extend(captures(&table, &self.frames, std::process::id(), |pid| {
+            fs::read_to_string(root.join(pid.to_string()).join("comm"))
+                .ok()
+                .map(|c| c.trim_end().to_owned())
+        }));
+        found.sort();
+        found.dedup();
+        Ok(Scan {
+            found,
+            hidden: self.hidden,
+        })
+    }
+}
+
 const CAPTURE: &str = "Screen capture";
 
 /// X servers that attach to a capturing program's buffer.
@@ -272,34 +349,36 @@ fn captures(
     found
 }
 
+/// The process numbers in a /proc tree.
+fn pids(root: &Path) -> Result<Vec<u32>, ()> {
+    Ok(fs::read_dir(root)
+        .map_err(|_| ())?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse().ok()))
+        .collect())
+}
+
+/// What the process `pid` is, if it shares or watches the screen. Processes
+/// can exit between listing and reading; those are skipped quietly.
+fn sharer_at(root: &Path, pid: u32) -> Option<Sharer> {
+    let dir = root.join(pid.to_string());
+    let meta = fs::metadata(&dir).ok()?;
+    let cmdline = fs::read(dir.join("cmdline")).unwrap_or_default();
+    let comm = fs::read_to_string(dir.join("comm")).unwrap_or_default();
+    identify(&cmdline, &comm).map(|(program, tool)| Sharer {
+        pid,
+        uid: meta.uid(),
+        program,
+        tool,
+    })
+}
+
 #[allow(clippy::result_unit_err)]
 pub fn scan_root(root: &Path, mountinfo: &str) -> Result<Scan, ()> {
-    let mut found = Vec::new();
-    for entry in fs::read_dir(root).map_err(|_| ())? {
-        let Ok(entry) = entry else { continue };
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        // Processes can exit between listing and reading; skip them quietly.
-        let dir = entry.path();
-        let Ok(meta) = fs::metadata(&dir) else {
-            continue;
-        };
-        let cmdline = fs::read(dir.join("cmdline")).unwrap_or_default();
-        let comm = fs::read_to_string(dir.join("comm")).unwrap_or_default();
-        if let Some((program, tool)) = identify(&cmdline, &comm) {
-            found.push(Sharer {
-                pid,
-                uid: meta.uid(),
-                program,
-                tool,
-            });
-        }
-    }
+    let mut found: Vec<Sharer> = pids(root)?
+        .into_iter()
+        .filter_map(|pid| sharer_at(root, pid))
+        .collect();
     found.sort();
     Ok(Scan {
         found,
@@ -467,6 +546,40 @@ mod tests {
         .is_empty());
     }
 
+    /// How long one full scan takes on this machine:
+    /// `cargo test --release --lib scan_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measures this machine"]
+    fn scan_cost() {
+        let start = std::time::Instant::now();
+        for _ in 0..50 {
+            scan().unwrap();
+        }
+        println!(
+            "one scan: {:.1} ms",
+            start.elapsed().as_secs_f64() * 1000. / 50.
+        );
+        let start = std::time::Instant::now();
+        for _ in 0..50 {
+            scan_root(Path::new("/proc"), "").unwrap();
+        }
+        println!(
+            "process part: {:.1} ms",
+            start.elapsed().as_secs_f64() * 1000. / 50.
+        );
+        println!("processes: {}", fs::read_dir("/proc").unwrap().count());
+        let mut scanner = Scanner::default();
+        scanner.scan().unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..200 {
+            scanner.scan().unwrap();
+        }
+        println!(
+            "fast pass (mostly quick, a full one every 2 s): {:.2} ms",
+            start.elapsed().as_secs_f64() * 1000. / 200.
+        );
+    }
+
     /// Run while sharing the screen to check detection on real hardware:
     /// `cargo test live_capture_scan -- --ignored --nocapture`
     #[test]
@@ -476,6 +589,33 @@ mod tests {
         for sharer in scan().unwrap().found {
             println!("{}", sharer.detail());
         }
+    }
+
+    #[test]
+    fn the_fast_scanner_sees_new_programs_and_programs_that_change() {
+        let root = std::env::temp_dir().join(format!("bc-scanner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write = |pid: &str, cmd: &str, comm: &str| {
+            fs::create_dir_all(root.join(pid)).unwrap();
+            fs::write(root.join(pid).join("cmdline"), cmd).unwrap();
+            fs::write(root.join(pid).join("comm"), comm).unwrap();
+        };
+        write("41", "/usr/bin/bash\0", "bash\n");
+        let mut scanner = Scanner::default();
+        let scan = |s: &mut Scanner| s.scan_root(&root, "/nonexistent", "/nonexistent").unwrap();
+        assert!(scan(&mut scanner).found.is_empty());
+        // A new process is read straight away.
+        write("42", "/usr/bin/x11vnc\0", "x11vnc\n");
+        assert_eq!(scan(&mut scanner).found[0].pid, 42);
+        // One that turns into a screen sharer is found on the next full pass.
+        write("41", "/usr/bin/anydesk\0", "anydesk\n");
+        assert_eq!(scan(&mut scanner).found.len(), 1, "not re-read yet");
+        scanner.next_full = std::time::Instant::now();
+        assert_eq!(scan(&mut scanner).found.len(), 2);
+        // Gone processes are dropped.
+        fs::remove_dir_all(root.join("42")).unwrap();
+        assert_eq!(scan(&mut scanner).found[0].pid, 41);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

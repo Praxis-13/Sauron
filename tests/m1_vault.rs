@@ -512,8 +512,28 @@ fn face_unlock_keyring_roundtrip() {
     };
     lock("test password");
 
+    // Enrolled but the password step not done yet: say so, without the camera.
+    let e = vault::face::unlock_with(&p, None, &stranger).unwrap_err();
+    assert_eq!(e, vault::face::PASSWORD_NOT_SAVED);
+
     assert!(vault::face::enable_with(&p, "incorrect", &seen).is_err());
     vault::face::enable_with(&p, "test password", &seen).unwrap();
+
+    // A password saved before the rename (under the old vault path) is found,
+    // moved to the current key, and works.
+    let current = p.vault_dir.to_str().unwrap().to_owned();
+    let old = p.home_dir.join(".local/share/screenguard/vault");
+    let old = old.to_str().unwrap();
+    let saved = beaucold::face::keyring::read(&current).unwrap();
+    beaucold::face::keyring::forget(&current).unwrap();
+    beaucold::face::keyring::store(old, &saved).unwrap();
+    assert!(vault::face::unlock_with(&p, None, &seen).unwrap().decrypted);
+    assert_eq!(*beaucold::face::keyring::read(&current).unwrap(), *saved);
+    assert!(
+        beaucold::face::keyring::read(old).is_err(),
+        "old entry removed"
+    );
+    lock("");
     assert!(vault::face::unlock_with(&p, None, &stranger).is_err());
     assert_eq!(vault::count(&p), Ok(1));
     // A different (valid) profile no longer matches the saved binding.
@@ -526,10 +546,19 @@ fn face_unlock_keyring_roundtrip() {
     assert!(vault::face::unlock_with(&p, None, &seen).unwrap().decrypted);
     assert_eq!(fs::read(dir.join("document")).unwrap(), b"latest");
     lock("");
-    vault::face::forget(&p).unwrap();
+    // Someone at the unlocked desk without the folder password can't turn
+    // face unlock off, or remove the face to enroll their own.
+    for guess in ["", "wrong password"] {
+        assert!(vault::face::forget(&p, guess).is_err());
+        assert!(vault::face::forget_face(&p, guess).is_err());
+    }
+    assert!(vault::face::enrolled(&p));
+    assert!(vault::face::unlock_with(&p, None, &seen).unwrap().decrypted);
+    lock("");
+    vault::face::forget(&p, "test password").unwrap();
     assert!(vault::face::unlock_with(&p, None, &seen).is_err());
     vault::face::enable_with(&p, "test password", &seen).unwrap();
-    vault::face::forget_face(&p).unwrap();
+    vault::face::forget_face(&p, "test password").unwrap();
     assert!(!vault::face::enrolled(&p));
     assert!(vault::face::unlock_with(&p, None, &seen).is_err());
     vault::face::enroll_with(&p, &seen).unwrap();
@@ -560,7 +589,8 @@ fn an_old_face_profile_moves_into_the_real_keyring() {
     assert!(!p.face_dir.join("face.npy").exists());
     let key = p.vault_dir.to_str().unwrap();
     assert_eq!(*beaucold::face::keyring::read_profile(key).unwrap(), old);
-    vault::face::forget_face(&p).unwrap();
+    // No encrypted folders in this home: nothing to protect, no password.
+    vault::face::forget_face(&p, "").unwrap();
     assert!(!vault::face::enrolled(&p));
     assert!(beaucold::face::keyring::read_profile(key).is_err());
 }

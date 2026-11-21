@@ -32,6 +32,7 @@ pub enum Switch {
     Alerts,
     Motion,
     Screenshots,
+    Devices,
 }
 #[derive(Clone)]
 pub enum Msg {
@@ -108,6 +109,14 @@ pub enum Msg {
     ShowActivity,
     /// News from the screenshot watcher.
     Screenshot(beaucold::screenshots::Event),
+    /// The camera or microphone turned on or off.
+    Devices(beaucold::devices::Event),
+    /// New remote connections, or a connection table became (un)readable;
+    /// `previous` is the tables' readability before this check.
+    Network {
+        previous: [bool; 2],
+        peers: Vec<Peer>,
+    },
     /// The alert window closed: whether to show the activity feed, or why it
     /// could not open.
     AlertClosed(Result<bool, String>),
@@ -117,6 +126,8 @@ pub enum Msg {
     FaceSetup,
     /// Go on to the next setup step (or retry the current one).
     SetupNext,
+    /// Continue an unfinished face setup at the first step not yet done.
+    FinishFaceSetup,
     /// The face models finished downloading, or failed to.
     ModelsReady(Result<(), String>),
     /// An unencrypted face profile from an earlier version was moved into
@@ -166,6 +177,10 @@ enum Modal {
     Program(String),
     /// A program took a picture of the screen.
     Screenshot(String),
+    /// The camera or microphone turned on.
+    Device(beaucold::devices::Device, String),
+    /// GNOME started recording the screen.
+    Recording(String),
     Pass(Mode),
     RemoveAll,
     EraseVault,
@@ -178,7 +193,8 @@ pub struct App {
     p: AppPaths,
     c: Config,
     tab: Tab,
-    watch: Watch,
+    /// The connection watcher's state, shared with its background task.
+    watch: std::sync::Arc<std::sync::Mutex<Watch>>,
     sessions: BTreeSet<String>,
     session_generation: u64,
     sessions_unavailable: bool,
@@ -221,6 +237,13 @@ pub struct App {
     camera_hidden: bool,
     /// The screenshot watcher can't run here (no X11 or no RECORD).
     screenshots_unavailable: bool,
+    /// The camera and microphone, on or off, settled over a few seconds.
+    /// The camera or microphone is in use right now (by anyone).
+    camera_in_use: bool,
+    microphone_in_use: bool,
+    /// The camera turned on only for BeauCold's own face check: no alert,
+    /// and no "turned off" either.
+    own_camera_use: bool,
     /// Programs that just set off a screenshot alert, so the running-program
     /// scan doesn't alert about the same capture again.
     recent_shots: HashMap<u32, Instant>,
@@ -421,8 +444,22 @@ impl App {
     fn is_alert(m: Option<&Modal>) -> bool {
         matches!(
             m,
-            Some(Modal::Threat(..) | Modal::Session(_) | Modal::Program(_) | Modal::Screenshot(_))
+            Some(
+                Modal::Threat(..)
+                    | Modal::Session(_)
+                    | Modal::Program(_)
+                    | Modal::Screenshot(_)
+                    | Modal::Device(..)
+                    | Modal::Recording(_)
+            )
         )
+    }
+    /// The alert's main button: a device that turned on can be left running.
+    fn alert_button(m: &Modal) -> &'static str {
+        match m {
+            Modal::Device(..) => "Leave it running",
+            _ => "OK",
+        }
     }
     /// Title and details of an alert, for its window or the in-app sheet.
     fn alert_text(&self, m: &Modal) -> Option<(String, String)> {
@@ -465,6 +502,13 @@ impl App {
                 "A program took a picture of your screen".into(),
                 detail.clone(),
             ),
+            Modal::Recording(detail) => ("Your screen is being recorded".into(), detail.clone()),
+            Modal::Device(device, detail) => (
+                format!("Your {} turned on", device.name()),
+                format!(
+                    "{detail}\nYou can leave it running. BeauCold will tell you when it turns off."
+                ),
+            ),
             _ => return None,
         })
     }
@@ -491,13 +535,14 @@ impl App {
         let Some((title, detail)) = self.alert_text(&m) else {
             return Command::none();
         };
+        let button = Self::alert_button(&m);
         self.alert = Some(m);
         let dark = Colors::new(self.appearance()).dark;
         Command::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let program = std::env::current_exe().map_err(|e| e.to_string())?;
-                    crate::popup::show(&program, dark, &title, &detail)
+                    crate::popup::show(&program, dark, &title, &detail, button)
                 })
                 .await
                 .map_err(|e| e.to_string())?
@@ -597,6 +642,18 @@ impl App {
     fn active(&self) -> bool {
         self.c.monitoring && (self.c.watch_sessions || self.c.watch_processes || self.tcp_enabled())
     }
+    /// Start the connection watcher afresh (every connection counts as new).
+    fn reset_watch(&mut self) {
+        *self.watch.lock().unwrap_or_else(|e| e.into_inner()) = Watch::default();
+    }
+    /// A connection table can't be read right now.
+    fn tcp_unavailable(&self) -> bool {
+        self.watch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unavailable
+            .contains(&true)
+    }
     fn tcp_enabled(&self) -> bool {
         self.c.watch_vnc
             || self.c.watch_ssh
@@ -605,7 +662,7 @@ impl App {
             || !self.c.custom_ports.is_empty()
     }
     fn limited_coverage(&self) -> bool {
-        (self.tcp_enabled() && self.watch.unavailable.contains(&true))
+        (self.tcp_enabled() && self.tcp_unavailable())
             || self.sessions_unavailable
             || (self.c.watch_processes && (self.processes_unavailable || self.processes_hidden))
             || (self.c.screenshot_alerts && self.screenshots_unavailable)
@@ -660,6 +717,9 @@ impl Application for App {
             choosing_folder: false,
             camera_hidden: false,
             screenshots_unavailable: false,
+            camera_in_use: false,
+            microphone_in_use: false,
+            own_camera_use: false,
             recent_shots: HashMap::new(),
             halo: None,
             current_password: Zeroizing::default(),
@@ -671,7 +731,7 @@ impl Application for App {
             modal,
             count,
             audit,
-            watch: Watch::default(),
+            watch: Default::default(),
             sessions: BTreeSet::new(),
             session_generation: 0,
             sessions_unavailable: false,
@@ -763,17 +823,26 @@ impl Application for App {
         Subscription::batch([
             if self.c.monitoring && self.c.watch_sessions {
                 let generation = self.session_generation;
+                // Checked the moment logind adds or removes a session file,
+                // and every 30 s in case a change was missed.
                 iced::subscription::unfold(
                     ("remote sessions", generation),
-                    false,
-                    move |started| async move {
-                        if started {
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                        }
-                        let result = tokio::task::spawn_blocking(crate::sessions::snapshot)
-                            .await
-                            .unwrap_or(Err(()));
-                        (Msg::Sessions(generation, result), true)
+                    (false, None::<crate::sessions::SessionFiles>),
+                    move |(started, files)| async move {
+                        let joined = tokio::task::spawn_blocking(move || {
+                            let files = files.or_else(crate::sessions::SessionFiles::new);
+                            if started {
+                                match &files {
+                                    Some(f) => f.wait(Duration::from_secs(30)),
+                                    None => std::thread::sleep(Duration::from_secs(5)),
+                                }
+                            }
+                            let result = crate::sessions::snapshot();
+                            (files, result)
+                        })
+                        .await;
+                        let (files, result) = joined.unwrap_or((None, Err(())));
+                        (Msg::Sessions(generation, result), (true, files))
                     },
                 )
             } else {
@@ -781,24 +850,47 @@ impl Application for App {
             },
             if self.c.monitoring && self.c.watch_processes {
                 let generation = self.process_generation;
+                // A fast scan every 150 ms (about 0.2 ms each, a full one
+                // every 2 s); the app hears only about changes.
                 iced::subscription::unfold(
                     ("screen-sharing programs", generation),
-                    false,
-                    move |started| async move {
-                        if started {
-                            tokio::time::sleep(Duration::from_secs(3)).await;
+                    (
+                        beaucold::procs::Scanner::default(),
+                        None::<Result<Scan, ()>>,
+                    ),
+                    move |(mut scanner, mut last)| async move {
+                        loop {
+                            let joined = tokio::task::spawn_blocking(move || {
+                                let result = scanner.scan();
+                                (scanner, result)
+                            })
+                            .await;
+                            let result;
+                            (scanner, result) =
+                                joined.unwrap_or_else(|_| (Default::default(), Err(())));
+                            if last.as_ref() != Some(&result) {
+                                last = Some(result.clone());
+                                return (Msg::Processes(generation, result), (scanner, last));
+                            }
+                            tokio::time::sleep(Duration::from_millis(150)).await;
                         }
-                        let result = tokio::task::spawn_blocking(beaucold::procs::scan)
-                            .await
-                            .unwrap_or(Err(()));
-                        (Msg::Processes(generation, result), true)
                     },
                 )
             } else {
                 Subscription::none()
             },
             if self.c.monitoring && self.c.screenshot_alerts {
-                screenshot_watch()
+                screenshot_watch(self.p.home_dir.clone())
+            } else {
+                Subscription::none()
+            },
+            if self.c.monitoring && self.c.device_alerts {
+                device_watch()
+            } else {
+                Subscription::none()
+            },
+            if self.c.monitoring && self.tcp_enabled() {
+                network_watch(std::sync::Arc::clone(&self.watch), self.c.clone())
             } else {
                 Subscription::none()
             },
@@ -1029,7 +1121,7 @@ impl Application for App {
                     Switch::Sessions => self.c.watch_sessions = v,
                     Switch::Monitoring => {
                         self.c.monitoring = v;
-                        self.watch = Watch::default();
+                        self.reset_watch();
                         self.pending.clear();
                         self.save();
                         return Command::none();
@@ -1044,6 +1136,12 @@ impl Application for App {
                     Switch::Screenshots => {
                         self.c.screenshot_alerts = v;
                         self.screenshots_unavailable = false;
+                    }
+                    Switch::Devices => {
+                        self.c.device_alerts = v;
+                        self.camera_in_use = false;
+                        self.microphone_in_use = false;
+                        self.own_camera_use = false;
                     }
                 };
                 self.c.sync_preset_from_toggles();
@@ -1068,7 +1166,7 @@ impl Application for App {
                 }
                 if self.c.vnc_log.as_path() != std::path::Path::new(log) {
                     self.c.vnc_log = PathBuf::from(log);
-                    self.watch = Watch::default();
+                    self.reset_watch();
                 }
                 self.save()
             }
@@ -1296,19 +1394,24 @@ impl Application for App {
                 {
                     self.flash = None;
                 }
+                if self.c.monitoring && self.tcp_enabled() {
+                    // Watched continuously in the background.
+                    self.last_check = Some(Instant::now());
+                }
+            }
+            Msg::Network { previous, peers } => {
                 if !self.c.monitoring || !self.tcp_enabled() {
                     return Command::none();
                 }
                 self.last_check = Some(Instant::now());
-                let previous = self.watch.unavailable;
-                let peers = self.watch.poll(&self.c);
+                let now = self
+                    .watch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .unavailable;
                 for (i, family) in ["IPv4", "IPv6"].iter().enumerate() {
-                    if previous[i] != self.watch.unavailable[i] {
-                        let state = if self.watch.unavailable[i] {
-                            "unavailable"
-                        } else {
-                            "restored"
-                        };
+                    if previous[i] != now[i] {
+                        let state = if now[i] { "unavailable" } else { "restored" };
                         let detail = format!("{family} TCP monitoring {state}");
                         self.entry(detail.clone());
                         self.log("monitor_status", &detail);
@@ -1378,6 +1481,31 @@ impl Application for App {
                         self.entry(note.clone());
                         self.log("monitor_status", &note);
                     }
+                    Event::Saved(saved) => {
+                        let detail = saved.detail();
+                        self.alert(detail.clone(), Detector::Screenshots);
+                        self.log(
+                            if saved.recording {
+                                "screen_recording"
+                            } else {
+                                "screenshot"
+                            },
+                            &detail,
+                        );
+                        if self.c.auto_alert_modal {
+                            let note = if self.focused {
+                                Command::none()
+                            } else {
+                                notify(vec![detail.clone()])
+                            };
+                            let alert = if saved.recording {
+                                Modal::Recording(detail)
+                            } else {
+                                Modal::Screenshot(detail)
+                            };
+                            return Command::batch([note, self.raise(alert)]);
+                        }
+                    }
                     Event::Unavailable(why) => {
                         if !self.screenshots_unavailable {
                             self.screenshots_unavailable = true;
@@ -1411,6 +1539,74 @@ impl Application for App {
                             };
                             return Command::batch([note, self.raise(Modal::Screenshot(detail))]);
                         }
+                    }
+                }
+            }
+            Msg::Devices(event) => {
+                use beaucold::devices::{Device, Event, User};
+                if !self.c.monitoring || !self.c.device_alerts {
+                    return Command::none();
+                }
+                let own = std::process::id();
+                match event {
+                    Event::On {
+                        device,
+                        users,
+                        stopped,
+                    } => {
+                        match device {
+                            Device::Camera => self.camera_in_use = !stopped,
+                            Device::Microphone => self.microphone_in_use = !stopped,
+                        }
+                        let others: Vec<&User> = users.iter().filter(|u| u.pid != own).collect();
+                        // BeauCold's own face check is not news.
+                        if device == Device::Camera && others.is_empty() && !users.is_empty() {
+                            self.own_camera_use = true;
+                            return Command::none();
+                        }
+                        let what = device.name();
+                        let who = match (others.is_empty(), stopped) {
+                            (true, true) => format!(
+                                "A program used your {what} for a moment and stopped before BeauCold could name it."
+                            ),
+                            (true, false) => format!(
+                                "A program you can't see (perhaps run as root) is using your {what}."
+                            ),
+                            (false, _) => {
+                                let names: Vec<String> = others
+                                    .iter()
+                                    .map(|u| match u.uid {
+                                        Some(uid) => {
+                                            format!("{} (pid {}, uid {uid})", u.program, u.pid)
+                                        }
+                                        None => format!("{} (pid {})", u.program, u.pid),
+                                    })
+                                    .collect();
+                                format!("{} is using your {what}.", names.join(", "))
+                            }
+                        };
+                        self.alert(who.clone(), Detector::Devices);
+                        self.log("device_on", &who);
+                        if self.c.auto_alert_modal {
+                            let note = if self.focused {
+                                Command::none()
+                            } else {
+                                notify(vec![who.clone()])
+                            };
+                            return Command::batch([note, self.raise(Modal::Device(device, who))]);
+                        }
+                    }
+                    Event::Off(device) => {
+                        match device {
+                            Device::Camera => self.camera_in_use = false,
+                            Device::Microphone => self.microphone_in_use = false,
+                        }
+                        if device == Device::Camera && std::mem::take(&mut self.own_camera_use) {
+                            return Command::none();
+                        }
+                        let note = format!("Your {} turned off.", device.name());
+                        self.entry(note.clone());
+                        self.log("device_off", &note);
                     }
                 }
             }
@@ -1502,6 +1698,12 @@ impl Application for App {
             Msg::FaceSetup => {
                 if !self.busy {
                     return self.setup_step(Setup::Intro);
+                }
+            }
+            Msg::FinishFaceSetup => {
+                if !self.busy {
+                    self.halo = None;
+                    return self.setup_step(self.setup_after(Setup::Intro));
                 }
             }
             Msg::SetupNext => {
@@ -1632,13 +1834,20 @@ impl Application for App {
                 if self.busy || !matches!(self.modal, Some(Modal::FaceSettings)) {
                     return Command::none();
                 }
+                // Only you may turn face unlock off: the folder password, from
+                // the field on this sheet.
+                if self.count != Ok(0) && self.pass.is_empty() {
+                    self.error =
+                        "Enter your folder password below to forget the saved password.".into();
+                    return Command::none();
+                }
                 self.busy = true;
-                self.pass.zeroize();
+                let pass = std::mem::take(&mut self.pass);
                 self.error.clear();
                 let paths = self.p.clone();
                 return Command::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || vault::face::forget(&paths))
+                        tokio::task::spawn_blocking(move || vault::face::forget(&paths, &pass))
                             .await
                             .map_err(|e| e.to_string())?
                             .map(|_| "Saved face-unlock password cleared.".into())
@@ -1747,13 +1956,20 @@ impl Application for App {
                     );
                 }
                 if matches!(self.modal, Some(Modal::ForgetFace)) && !self.busy {
+                    if self.count != Ok(0) && self.pass.is_empty() {
+                        self.error = "Enter your folder password to forget your face.".into();
+                        return Command::none();
+                    }
                     self.busy = true;
+                    let pass = std::mem::take(&mut self.pass);
                     let paths = self.p.clone();
                     return Command::perform(
                         async move {
-                            tokio::task::spawn_blocking(move || vault::face::forget_face(&paths))
-                                .await
-                                .map_err(|e| e.to_string())?
+                            tokio::task::spawn_blocking(move || {
+                                vault::face::forget_face(&paths, &pass)
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?
                         },
                         Msg::FaceProfileChanged,
                     );
@@ -1907,7 +2123,7 @@ impl Application for App {
 /// Screenshot alerts while subscribed: the X watcher on its own thread, and
 /// the D-Bus watcher (screenshots GNOME takes for a program) as a task. Both
 /// stop when the subscription ends (setting or monitoring turned off).
-fn screenshot_watch() -> Subscription<Msg> {
+fn screenshot_watch(home: PathBuf) -> Subscription<Msg> {
     use beaucold::screenshots::{self, Event};
     use iced::futures::SinkExt;
     /// Stops the D-Bus task with the subscription.
@@ -1923,6 +2139,11 @@ fn screenshot_watch() -> Subscription<Msg> {
         let _dbus = AbortOnDrop(tokio::spawn(screenshots::watch_dbus(move |event| {
             let _ = bus.send(event);
         })));
+        // GNOME's own screenshots and recordings, seen as their files appear.
+        let files = tx.clone();
+        let _saved = screenshots::watch_saved(&home, move |event| {
+            let _ = files.send(event);
+        });
         let _watcher = match screenshots::watch(move |event| {
             let _ = tx.send(event);
         }) {
@@ -1938,6 +2159,67 @@ fn screenshot_watch() -> Subscription<Msg> {
                     let _ = output.send(Msg::Screenshot(event)).await;
                 }
                 // The watcher ended; stay subscribed without spinning.
+                None => std::future::pending::<()>().await,
+            }
+        }
+    })
+}
+
+/// Remote connections, checked every 150 ms in the background (reading two
+/// small kernel tables); the app hears only about new connections and the
+/// tables becoming unreadable or readable. Restarts when the watched ports
+/// or log change.
+fn network_watch(
+    watch: std::sync::Arc<std::sync::Mutex<Watch>>,
+    config: Config,
+) -> Subscription<Msg> {
+    let key = (
+        config.watch_vnc,
+        config.watch_ssh,
+        config.watch_rdp,
+        config.watch_tools,
+        config.custom_ports.clone(),
+        config.vnc_log.clone(),
+    );
+    iced::subscription::unfold(("remote connections", key), (), move |()| {
+        let (watch, config) = (std::sync::Arc::clone(&watch), config.clone());
+        async move {
+            loop {
+                let (watch, config) = (std::sync::Arc::clone(&watch), config.clone());
+                let found = tokio::task::spawn_blocking(move || {
+                    let mut watch = watch.lock().unwrap_or_else(|e| e.into_inner());
+                    let previous = watch.unavailable;
+                    let peers = watch.poll(&config);
+                    (previous != watch.unavailable || !peers.is_empty())
+                        .then_some((previous, peers))
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some((previous, peers)) = found {
+                    return (Msg::Network { previous, peers }, ());
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+    })
+}
+
+/// Camera and microphone changes while subscribed, from the watcher's own
+/// thread; it stops when the subscription ends (setting or monitoring off).
+fn device_watch() -> Subscription<Msg> {
+    use iced::futures::SinkExt;
+    iced::subscription::channel("camera and microphone", 64, |mut output| async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _watcher = beaucold::devices::watch(move |event| {
+            let _ = tx.send(event);
+        });
+        loop {
+            match rx.recv().await {
+                Some(event) => {
+                    let _ = output.send(Msg::Devices(event)).await;
+                }
+                // The watcher couldn't start or ended; stay without spinning.
                 None => std::future::pending::<()>().await,
             }
         }
@@ -1976,6 +2258,63 @@ mod tests {
         let _ = app.update(Msg::InstallGocryptfs);
         assert!(!app.installing_helper);
         assert!(matches!(app.modal, Some(Modal::Pass(Mode::Encrypt))));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn camera_and_microphone_alerts_can_be_left_running() {
+        use beaucold::devices::{Device, Event, User};
+        let home = std::env::temp_dir().join(format!("sg-devices-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = AppPaths::from_home(home.clone());
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Monitor));
+        let user = |pid, program: &str| User {
+            pid,
+            uid: Some(1000),
+            program: program.into(),
+        };
+        let on = |device, users, stopped| {
+            Msg::Devices(Event::On {
+                device,
+                users,
+                stopped,
+            })
+        };
+        // BeauCold's own face check is not news, on or off.
+        let _ = app.update(on(
+            Device::Camera,
+            vec![user(std::process::id(), "beaucold")],
+            false,
+        ));
+        assert!(app.alert.is_none() && app.camera_in_use);
+        let _ = app.update(Msg::Devices(Event::Off(Device::Camera)));
+        assert!(app.feed.is_empty() && !app.camera_in_use);
+        // A recorder turning the microphone on raises an alert.
+        let _ = app.update(on(Device::Microphone, vec![user(42, "parec")], false));
+        let Some(alert) = &app.alert else {
+            panic!("no alert")
+        };
+        assert_eq!(App::alert_button(alert), "Leave it running");
+        let (title, detail) = app.alert_text(alert).unwrap();
+        assert_eq!(title, "Your microphone turned on");
+        assert!(detail.contains("parec (pid 42, uid 1000) is using your microphone"));
+        assert!(detail.contains("You can leave it running"));
+        assert!(app.microphone_in_use);
+        let _ = app.update(Msg::Devices(Event::Off(Device::Microphone)));
+        assert!(app.feed[0].text.contains("microphone turned off"));
+        // Nobody visible, and a use too short to name: both still reported.
+        let _ = app.update(Msg::AlertClosed(Ok(false)));
+        let _ = app.update(on(Device::Camera, vec![], false));
+        assert!(matches!(&app.alert, Some(Modal::Device(_, d)) if d.contains("can't see")));
+        let _ = app.update(Msg::AlertClosed(Ok(false)));
+        let _ = app.update(on(Device::Microphone, vec![], true));
+        assert!(matches!(&app.alert, Some(Modal::Device(_, d)) if d.contains("for a moment")));
+        // Switched off: no more alerts, and the choice is saved.
+        let _ = app.update(Msg::AlertClosed(Ok(false)));
+        let _ = app.update(Msg::Toggle(Switch::Devices, false));
+        let _ = app.update(on(Device::Microphone, vec![user(43, "arecord")], false));
+        assert!(app.alert.is_none());
+        assert!(!Config::load(&app.p).unwrap().device_alerts);
         std::fs::remove_dir_all(home).unwrap();
     }
 

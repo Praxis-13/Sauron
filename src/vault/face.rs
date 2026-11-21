@@ -219,8 +219,51 @@ pub fn enroll_with(p: &AppPaths, eyes: &Eyes) -> Result<()> {
     save_profile(p, &template)
 }
 
-pub fn forget_face(p: &AppPaths) -> Result<()> {
+/// Check a folder password against every encrypted folder, without
+/// changing them: each folder's key is re-wrapped in a throwaway copy, which
+/// only works with the right password. This even checks unlocked folders.
+fn check_password(p: &AppPaths, dirs: &[PathBuf], pass: &str) -> Result<()> {
+    if pass.is_empty() || pass.len() > 1023 || pass.bytes().any(|c| matches!(c, 0 | 10 | 13)) {
+        return Err("Enter your current directory password.".into());
+    }
+    let program = gocryptfs_path(p)?;
+    for path in dirs {
+        let work = Temp::new(&p.vault_dir)?;
+        overlay::rewrap_copy(p, path, &program, &work.0, pass, pass)?;
+    }
+    Ok(())
+}
+
+/// Removing face unlock needs the folder password, so someone at your
+/// unlocked desk can't remove your face (and later get theirs accepted).
+/// With no encrypted folders there is nothing to protect yet.
+fn authorize(p: &AppPaths, pass: &str) -> Result<()> {
+    let folders = if p.vault_dir.try_exists().map_err(err)? {
+        overlay::registered(p)?
+    } else {
+        Vec::new()
+    };
+    if folders.is_empty() {
+        return Ok(());
+    }
+    check_password(p, &directories(p)?, pass).map_err(|e| {
+        if e.contains("password") || e.contains("Password") {
+            e
+        } else {
+            format!("Your folder password is needed to change face unlock. {e}")
+        }
+    })
+}
+
+/// Forget the enrolled face and the saved password. Needs the folder
+/// password when encrypted folders exist.
+pub fn forget_face(p: &AppPaths, pass: &str) -> Result<()> {
     let _lock = operation_lock(p)?;
+    authorize(p, pass)?;
+    forget_face_unchecked(p)
+}
+
+fn forget_face_unchecked(p: &AppPaths) -> Result<()> {
     wipe(&legacy_profile(p)).map_err(|e| format!("Could not remove the face profile: {e}"))?;
     keyring::forget_profile(vault_key(p)?)
         .map_err(|e| format!("Could not remove the face profile from the keyring: {e}"))?;
@@ -269,8 +312,36 @@ fn vault_key(p: &AppPaths) -> Result<&str> {
         .ok_or_else(|| "The vault folder name is not valid text.".to_string())
 }
 
+/// Shown when the face is enrolled but setup stopped before the folder
+/// password was saved, so there is nothing for face unlock to hand over.
+pub const PASSWORD_NOT_SAVED: &str = "Your face is enrolled, but face unlock isn't on yet: your folder password hasn't been saved. Choose Finish setup and enter it once.";
+
+/// The keyring key used before the rename (`~/.local/share/screenguard/vault`),
+/// when it differs from the current one.
+fn legacy_vault_key(p: &AppPaths) -> Option<String> {
+    let old = p.home_dir.join(".local/share/screenguard/vault");
+    (old != p.vault_dir)
+        .then(|| old.to_str().map(str::to_owned))
+        .flatten()
+}
+
+/// The saved password, moving one saved before the rename to the current key.
 fn keyring_read(p: &AppPaths) -> Result<Zeroizing<String>> {
-    let mut bytes = keyring::read(vault_key(p)?)?;
+    let vault = vault_key(p)?;
+    let mut bytes = match keyring::read(vault) {
+        Err(e) if e == keyring::NOT_SET_UP => {
+            let Some(old) = legacy_vault_key(p) else {
+                return Err(e);
+            };
+            let Ok(found) = keyring::read(&old) else {
+                return Err(e);
+            };
+            keyring::store(vault, &found)?;
+            let _ = keyring::forget(&old);
+            found
+        }
+        other => other?,
+    };
     String::from_utf8(std::mem::take(&mut *bytes))
         .map(Zeroizing::new)
         .map_err(|e| {
@@ -280,7 +351,11 @@ fn keyring_read(p: &AppPaths) -> Result<Zeroizing<String>> {
 }
 
 fn keyring_forget(p: &AppPaths) -> Result<()> {
-    keyring::forget(vault_key(p)?)
+    keyring::forget(vault_key(p)?)?;
+    if let Some(old) = legacy_vault_key(p) {
+        keyring::forget(&old)?;
+    }
+    Ok(())
 }
 
 pub fn enable(p: &AppPaths, pass: &str) -> Result<()> {
@@ -293,12 +368,7 @@ pub fn enable_with(p: &AppPaths, pass: &str, eyes: &Eyes) -> Result<()> {
     if pass.is_empty() || pass.len() > 1023 || pass.bytes().any(|c| matches!(c, 0 | 10 | 13)) {
         return Err("Enter your current directory password.".into());
     }
-    let program = gocryptfs_path(p)?;
-    for path in &dirs {
-        let work = Temp::new(&p.vault_dir)?;
-        // Rewrap only a disposable copy. This authenticates even mounted folders.
-        overlay::rewrap_copy(p, path, &program, &work.0, pass, pass)?;
-    }
+    check_password(p, &dirs, pass)?;
     let bound = binding(p, &dirs)?;
     (eyes.verify)(p, &reference(p)?)?;
     if binding(p, &dirs)? != bound {
@@ -310,7 +380,17 @@ pub fn enable_with(p: &AppPaths, pass: &str, eyes: &Eyes) -> Result<()> {
     keyring::store(vault_key(p)?, value.as_bytes())
 }
 
-pub fn forget(p: &AppPaths) -> Result<()> {
+/// Forget the saved password (face unlock stops working). Needs the folder
+/// password when encrypted folders exist.
+pub fn forget(p: &AppPaths, pass: &str) -> Result<()> {
+    let _lock = operation_lock(p)?;
+    authorize(p, pass)?;
+    keyring_forget(p)
+}
+
+/// Clear face unlock's saved password without asking: for erasing or
+/// removing the vault, where the folders it opens are gone anyway.
+pub(crate) fn forget_unchecked(p: &AppPaths) -> Result<()> {
     let _lock = operation_lock(p)?;
     keyring_forget(p)
 }
@@ -323,8 +403,15 @@ pub fn unlock_with(p: &AppPaths, audit: Option<&AuditLogger>, eyes: &Eyes) -> Re
     let _lock = operation_lock(p)?;
     let dirs = directories(p)?;
     let bound = binding(p, &dirs)?;
+    // Check a password is saved before asking anyone to look at the camera.
+    let value = keyring_read(p).map_err(|e| {
+        if e == keyring::NOT_SET_UP {
+            PASSWORD_NOT_SAVED.to_string()
+        } else {
+            e
+        }
+    })?;
     (eyes.verify)(p, &reference(p)?)?;
-    let value = keyring_read(p)?;
     let (saved, pass) = value
         .split_once('\n')
         .ok_or("Set up face unlock again in Settings.")?;
@@ -379,7 +466,7 @@ mod tests {
         let e = save_profile(&p, &unit(4)).unwrap_err();
         assert!(e.contains("already enrolled"), "{e}");
         assert_eq!(reference(&p).unwrap(), unit(3));
-        forget_face(&p).unwrap();
+        forget_face(&p, "").unwrap(); // no encrypted folders: nothing to protect
         assert!(!enrolled(&p));
         assert!(reference(&p).is_err());
         assert!(keyring::read_profile(vault_key(&p).unwrap()).is_err());

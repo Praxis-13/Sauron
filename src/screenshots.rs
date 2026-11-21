@@ -20,7 +20,9 @@
 //! bus for such requests and names the program that sent them.
 use std::{
     collections::HashMap,
+    fs,
     os::unix::fs::MetadataExt,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -66,6 +68,36 @@ pub enum Event {
     Unavailable(String),
     /// Part of the watching can't run; worth a line in the activity feed.
     Notice(String),
+    /// GNOME saved a screenshot or started saving a screen recording.
+    Saved(Saved),
+}
+
+/// A screenshot or screen recording GNOME Shell made itself (the PrintScreen
+/// key, or a program pressing it), which never reaches the X server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Saved {
+    pub path: std::path::PathBuf,
+    /// A screen recording rather than a screenshot.
+    pub recording: bool,
+}
+
+impl Saved {
+    pub fn detail(&self) -> String {
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (what, how) = if self.recording {
+            (
+                "GNOME is recording your screen",
+                "GNOME's screen recorder (Ctrl+Shift+Alt+R)",
+            )
+        } else {
+            ("GNOME took a screenshot", "the PrintScreen key")
+        };
+        format!("{what}, saved as {name}. That is {how}, or a program pressing it for you.")
+    }
 }
 
 /// `GetImage` in the core protocol.
@@ -380,6 +412,151 @@ pub async fn watch_dbus(send: impl Fn(Event)) {
     }
 }
 
+/// Whether a new file is one of GNOME's screenshots or screen recordings,
+/// and which. GNOME names them "Screenshot from …" and "Screencast from …"
+/// (and in older versions "Screenshot …").
+pub fn gnome_capture(name: &str) -> Option<bool> {
+    if name.starts_with('.') {
+        return None;
+    }
+    if name.starts_with("Screencast") {
+        Some(true)
+    } else if name.starts_with("Screenshot") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The folders GNOME saves screenshots and recordings in: the Pictures and
+/// Videos folders (from `user-dirs.dirs`) and their `Screenshots` and
+/// `Screencasts` subfolders.
+fn capture_folders(home: &Path) -> Vec<std::path::PathBuf> {
+    let dirs = fs::read_to_string(home.join(".config/user-dirs.dirs")).unwrap_or_default();
+    let dir = |key: &str, fallback: &str| {
+        dirs.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+            .map(|v| {
+                v.trim()
+                    .trim_matches('"')
+                    .replace("$HOME", &home.to_string_lossy())
+            })
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.join(fallback))
+    };
+    let pictures = dir("XDG_PICTURES_DIR", "Pictures");
+    let videos = dir("XDG_VIDEOS_DIR", "Videos");
+    vec![
+        pictures.join("Screenshots"),
+        pictures,
+        videos.join("Screencasts"),
+        videos,
+    ]
+}
+
+/// Stops [`watch_saved`] when dropped.
+pub struct SavedWatcher {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for SavedWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Report GNOME's own screenshots and screen recordings the moment their
+/// files appear, until the returned watcher is dropped.
+pub fn watch_saved(
+    home: &Path,
+    send: impl Fn(Event) + Send + 'static,
+) -> Result<SavedWatcher, String> {
+    // SAFETY: plain system call; the descriptor is closed when the thread ends.
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    let home = home.to_path_buf();
+    std::thread::Builder::new()
+        .name("screenshot files".into())
+        .spawn(move || {
+            let mut watched: HashMap<i32, std::path::PathBuf> = HashMap::new();
+            let mut next_refresh = Instant::now();
+            let mut buffer = [0u8; 4096];
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                // The subfolders appear with the first screenshot or recording.
+                if Instant::now() >= next_refresh {
+                    next_refresh = Instant::now() + Duration::from_secs(5);
+                    for folder in capture_folders(&home) {
+                        if watched.values().any(|w| *w == folder) || !folder.is_dir() {
+                            continue;
+                        }
+                        let Ok(c) = std::ffi::CString::new(folder.as_os_str().as_encoded_bytes())
+                        else {
+                            continue;
+                        };
+                        // SAFETY: valid descriptor and NUL-terminated path.
+                        let wd = unsafe {
+                            libc::inotify_add_watch(
+                                fd,
+                                c.as_ptr(),
+                                libc::IN_CREATE | libc::IN_MOVED_TO,
+                            )
+                        };
+                        if wd >= 0 {
+                            watched.insert(wd, folder);
+                        }
+                    }
+                }
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one valid pollfd.
+                unsafe { libc::poll(&mut pfd, 1, 500) };
+                loop {
+                    // SAFETY: reads into a buffer of the given length.
+                    let n = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+                    if n <= 0 {
+                        break;
+                    }
+                    let mut at = 0;
+                    while at + 16 <= n as usize {
+                        let word = |i: usize| {
+                            u32::from_ne_bytes(
+                                buffer[at + i..at + i + 4].try_into().expect("4 bytes"),
+                            )
+                        };
+                        let (wd, mask, len) = (word(0) as i32, word(4), word(12) as usize);
+                        let name = &buffer[at + 16..(at + 16 + len).min(n as usize)];
+                        let name = String::from_utf8_lossy(name);
+                        let name = name.trim_end_matches('\0');
+                        if mask & libc::IN_IGNORED != 0 {
+                            watched.remove(&wd);
+                        } else if mask & libc::IN_ISDIR == 0 {
+                            if let (Some(folder), Some(recording)) =
+                                (watched.get(&wd), gnome_capture(name))
+                            {
+                                send(Event::Saved(Saved {
+                                    path: folder.join(name),
+                                    recording,
+                                }));
+                            }
+                        }
+                        at += 16 + len;
+                    }
+                }
+            }
+            // SAFETY: closing the descriptor this thread owns.
+            unsafe { libc::close(fd) };
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(SavedWatcher { stop })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,6 +678,62 @@ mod tests {
             )
             .await;
         });
+    }
+
+    /// Take a screenshot with PrintScreen while this runs:
+    /// `cargo test --lib live_saved_watch -- --ignored --nocapture`
+    #[test]
+    #[ignore = "watches this account's Pictures and Videos folders"]
+    fn live_saved_watch() {
+        let secs: u64 = std::env::var("BC_WATCH_SECS").map_or(30, |s| s.parse().unwrap());
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let start = Instant::now();
+        let watcher = watch_saved(&home, move |event| {
+            println!("{:5.2}s {event:?}", start.elapsed().as_secs_f32())
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_secs(secs));
+        drop(watcher);
+    }
+
+    #[test]
+    fn recognises_gnomes_screenshots_and_recordings() {
+        assert_eq!(
+            gnome_capture("Screenshot from 2026-11-21 20-10-03.png"),
+            Some(false)
+        );
+        assert_eq!(gnome_capture("Screenshot_20261121_201003.png"), Some(false));
+        assert_eq!(
+            gnome_capture("Screencast from 2026-11-21 20-10-03.webm"),
+            Some(true)
+        );
+        assert_eq!(gnome_capture("holiday.jpg"), None);
+        assert_eq!(gnome_capture(".Screenshot-tmp"), None);
+        let home = std::env::temp_dir().join(format!("bc-dirs-{}", std::process::id()));
+        fs::create_dir_all(home.join(".config")).unwrap();
+        fs::write(
+            home.join(".config/user-dirs.dirs"),
+            "XDG_PICTURES_DIR=\"$HOME/Bilder\"\n",
+        )
+        .unwrap();
+        let folders = capture_folders(&home);
+        assert_eq!(folders[0], home.join("Bilder/Screenshots"));
+        assert_eq!(folders[2], home.join("Videos/Screencasts"), "fallback");
+        fs::remove_dir_all(&home).unwrap();
+        let saved = Saved {
+            path: "/h/Pictures/Screenshots/Screenshot from x.png".into(),
+            recording: false,
+        };
+        assert!(saved
+            .detail()
+            .contains("saved as Screenshot from x.png. That is the PrintScreen key"));
+        let recording = Saved {
+            path: "/h/Videos/Screencasts/Screencast from x.webm".into(),
+            recording: true,
+        };
+        assert!(recording
+            .detail()
+            .contains("screen recorder (Ctrl+Shift+Alt+R)"));
     }
 
     #[test]

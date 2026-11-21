@@ -542,7 +542,7 @@ pub fn erase(p: &AppPaths) -> Result<String> {
 
 /// A saved face-unlock password is useless once the vault is gone.
 fn clear_face_password(p: &AppPaths, message: String) -> String {
-    match face::forget(p) {
+    match face::forget_unchecked(p) {
         Err(e) if face::enrolled(p) => {
             format!("{message} The saved face-unlock password could not be cleared: {e}")
         }

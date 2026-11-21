@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod cli;
 pub mod config;
+pub mod devices;
 pub mod face;
 pub mod net_watch;
 pub mod procs;

@@ -14,10 +14,10 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     // Internal: the always-on-top alert window the running app opens.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let [flag, mode] = &args[..] {
-        if flag == "--alert" {
-            return popup::run(mode);
-        }
+    match &args[..] {
+        [flag, mode] if flag == "--alert" => return popup::run(mode, "OK"),
+        [flag, mode, button] if flag == "--alert" => return popup::run(mode, button),
+        _ => (),
     }
     match parse_cli_args(args) {
         Ok(CliAction::PrintVersion) => {

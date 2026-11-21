@@ -244,9 +244,21 @@ impl HazeWatch {
     }
 }
 
-/// Whether an infrared camera is connected and switched on.
+/// The infrared camera found last time, so later checks needn't open it.
+static KNOWN_CAMERA: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Whether an infrared camera is connected and switched on. Finding the
+/// camera means opening every video device, which powers the camera up for
+/// a moment; so once found, only its device entry is checked (a camera
+/// switched off with its key or switch disappears), and it is searched for
+/// again only when that entry is gone.
 pub fn camera_present() -> bool {
-    !camera::discover().is_empty()
+    let mut known = KNOWN_CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+    if known.as_ref().is_some_and(|path| path.exists()) {
+        return true;
+    }
+    *known = camera::discover().into_iter().next();
+    known.is_some()
 }
 
 /// The single infrared camera, as the earlier Python version required.

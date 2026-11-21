@@ -46,6 +46,8 @@ struct Popup {
     k: Colors,
     title: String,
     detail: String,
+    /// The main button's text ("OK", or "Leave it running").
+    button: String,
     opened: Instant,
 }
 
@@ -100,13 +102,14 @@ impl Application for Popup {
     type Executor = executor::Default;
     type Message = Msg;
     type Theme = Theme;
-    type Flags = (ThemeMode, String, String);
+    type Flags = (ThemeMode, String, String, String);
 
-    fn new((mode, title, detail): Self::Flags) -> (Self, Command<Msg>) {
+    fn new((mode, title, detail, button): Self::Flags) -> (Self, Command<Msg>) {
         let popup = Self {
             k: Colors::new(mode),
             title,
             detail,
+            button,
             opened: Instant::now(),
         };
         // The level given at creation is lost on some window managers (GNOME
@@ -218,7 +221,7 @@ impl Application for Popup {
             badge,
             lines,
             Space::with_height(4),
-            action(Btn::Primary, None, "OK", Msg::Dismiss),
+            action(Btn::Primary, None, &self.button, Msg::Dismiss),
             action(Btn::Push, Some(Icon::List), "Show activity", Msg::Activity),
         ]
         .spacing(8)
@@ -280,7 +283,7 @@ fn height(title: &str, detail: &str) -> f32 {
 }
 
 /// Entry point for `beaucold --alert <dark|light>`.
-pub fn run(mode: &str) -> ExitCode {
+pub fn run(mode: &str, button: &str) -> ExitCode {
     let mode = if mode == "dark" {
         ThemeMode::Dark
     } else {
@@ -299,7 +302,12 @@ pub fn run(mode: &str) -> ExitCode {
     if title.is_empty() {
         return ExitCode::FAILURE;
     }
-    let mut settings = iced::Settings::with_flags((mode, title.clone(), detail.clone()));
+    let button: String = button
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect();
+    let mut settings = iced::Settings::with_flags((mode, title.clone(), detail.clone(), button));
     settings.window.size = Size::new(380., height(&title, &detail));
     settings.window.resizable = false;
     settings.window.decorations = false;
@@ -329,9 +337,15 @@ pub fn run(mode: &str) -> ExitCode {
 
 /// Show an alert window from the main app and wait for it to close.
 /// Returns whether the person asked to see the activity feed.
-pub fn show(program: &Path, dark: bool, title: &str, detail: &str) -> Result<bool, String> {
+pub fn show(
+    program: &Path,
+    dark: bool,
+    title: &str,
+    detail: &str,
+    button: &str,
+) -> Result<bool, String> {
     let mut child = Process::new(program)
-        .args(["--alert", if dark { "dark" } else { "light" }])
+        .args(["--alert", if dark { "dark" } else { "light" }, button])
         .env_remove("SCREENGUARD_LOGIN")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -407,7 +421,7 @@ mod tests {
         let run = |code: i32| {
             let path = fake(code);
             for _ in 0..100 {
-                match show(&path, true, "Title", "Details") {
+                match show(&path, true, "Title", "Details", "OK") {
                     Err(e) if e.contains("Text file busy") => {
                         std::thread::sleep(std::time::Duration::from_millis(10))
                     }
@@ -421,6 +435,6 @@ mod tests {
         }
         assert!(run(1).is_err_and(|e| e.contains("failed")));
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(show(&dir.join("missing"), true, "Title", "Details").is_err());
+        assert!(show(&dir.join("missing"), true, "Title", "Details", "OK").is_err());
     }
 }

@@ -13,13 +13,15 @@
 **B.E.A.U. — Cold**
 *Background Environment Audit Utility (Cold-State Edition)*
 
-Know when someone is watching your screen. Keep your private folders encrypted.
-No admin rights required.
+**The community app for people who share computers.**
 
-🐧 **Linux only** · Made by the BeauCold community, for the community, made with ❤️
+Built by the community, for the community: privacy you can trust today,
+and the everyday tools we're missing, starting with sending files straight to another workstation.
 
-[![Build](https://github.com/SolarianDuck/NoTrustDefender/actions/workflows/publish.yml/badge.svg)](https://github.com/SolarianDuck/NoTrustDefender/actions/workflows/publish.yml)
-[![Release](https://img.shields.io/github/v/release/SolarianDuck/NoTrustDefender?include_prereleases&label=release)](https://github.com/SolarianDuck/NoTrustDefender/releases)
+🐧 **Linux only** · 🔓 No admin rights needed · Made with ❤️ by the BeauCold community
+
+[![Build](https://github.com/Praxis-13/BeauCold/actions/workflows/publish.yml/badge.svg)](https://github.com/Praxis-13/BeauCold/actions/workflows/publish.yml)
+[![Release](https://img.shields.io/github/v/release/Praxis-13/BeauCold?include_prereleases&label=release)](https://github.com/Praxis-13/BeauCold/releases)
 ![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-informational)
 ![Rust](https://img.shields.io/badge/rust-1.75%2B-orange)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -28,19 +30,34 @@ No admin rights required.
 
 ---
 
-## ❓ Why does this software exist?
+## ❓ Why does BeauCold exist?
 
-Because **you deserve to know when you're being watched.**
+In school labs, coding campuses, libraries and offices, a lot of us work on computers we don't own. Someone else installed the software and holds the keys, and the basics we need every day are missing:
 
-On a lot of machines (school labs, shared workstations, company laptops) you are not the administrator. Someone else installed the software, someone else holds the keys, and someone else can quietly open a VNC, SSH, or RDP session and look at your screen without you ever noticing.
+- **Privacy.** Someone can quietly open a session and watch your screen, and you'd never know.
+- **Your own files.** The next person at the machine, or anyone looking in remotely, can browse what you leave behind.
+- **Working together.** Moving a file to the workstation next to you still means a USB stick, an email to yourself, or a slow cloud upload.
 
-BeauCold exists for the person sitting in front of that screen. Whatever the administrator prefers, **the user has a right to some privacy, and at the very least a right to know when they are being observed.**
+BeauCold is one app that fills these gaps, and it grows with what the community asks for. Whatever the administrator prefers, **the person at the keyboard deserves some privacy, and at the very least the right to know when they're being observed.**
 
-That's why BeauCold:
+Everything in BeauCold follows the same rules:
 
-- **Runs as a normal user.** No `sudo`, no root, no admin password. If you can log in, you can run it.
-- **Only watches, never tampers.** It reads what your account is already allowed to read and tells you what it sees. It doesn't block, kill, or modify anyone else's tools.
-- **Keeps your own files yours.** Folders you choose get encrypted with a password only you know, so a remote viewer or the next person at the machine can't just browse them.
+- **Runs as a normal user.** No `sudo`, no root, no admin password. If you can log in, you can use it.
+- **Your data stays yours.** Encrypted with a password only you know, never uploaded anywhere, no tracking or telemetry.
+- **Never tampers.** It reads what your account is already allowed to read and tells you what it sees. It doesn't block, kill or change anyone else's tools.
+- **Open and community-driven.** MIT licensed, and what gets built next is decided with the people who use it.
+
+---
+
+## 🧭 What's inside
+
+| | What it does | Status |
+| --- | --- | --- |
+| 👁️ **Privacy watch** | Alerts when someone views your screen remotely, takes a screenshot, or captures your screen | ✅ Available |
+| 🔐 **Encrypted folders** | Keeps chosen folders encrypted at their usual place, unlocked only with your password | ✅ Available |
+| 🙂 **Face unlock** | Opens your folders with your face, using the infrared camera | ✅ Available |
+| 🔄 **Signed updates** | Updates itself safely; only releases signed by the project are installed | ✅ Available |
+| 📤 **Direct file transfer** | Sends files from your workstation straight to another one, at local-network speed | 🚧 Planned, next up |
 
 ---
 
@@ -54,17 +71,19 @@ And yes, the name doesn't make much sense. That's the fun part. 😄
 
 ---
 
-## ✨ Features
+## ✨ Available today
 
-### 👁️ Remote-access alerts
+### 👁️ Privacy watch
 BeauCold has no "trusted" list on purpose. Every new sign of being watched gets an alert, every time.
 
 - **Screen-sharing programs:** spots running VNC servers (x11vnc, TigerVNC, wayvnc), GNOME and KDE screen sharing, xrdp, classroom tools (**Veyon**, **Epoptes**, iTALC) and remote-support tools (**TeamViewer**, **AnyDesk**, **RustDesk**, **NoMachine**, Chrome Remote Desktop), even when they were started by root or another account.
 - **Incoming connections** on **VNC** (5900–5999), **SSH** (22), **RDP** (3389), **Veyon** (11100), **NoMachine** (4000), and any **custom ports** you add.
 - **Outgoing connections** that push your screen to someone else: reverse VNC (5500), **Epoptes** (789), **TeamViewer** (5938), **AnyDesk** (7070) and **RustDesk** (21115–21119).
+- **Screenshots:** on X11, alerts every time a program takes a picture of your whole screen and names it, whether it's a screenshot tool, a script or screen sharing, even when root started it on your display. Screenshots requested through GNOME's screenshot service or the desktop portal are caught too.
+- **Screen capture:** spots programs that keep capturing your screen (video calls, recorders, browsers sharing a tab, `ffmpeg`, `x11vnc`) by how they read the screen rather than by name, plus tools that read straight from the graphics hardware (`fbgrab`, `kmsvnc`, `gpu-screen-recorder` and similar).
 - Reads the **x11vnc log** to catch viewers and match them to connections. You can change its location in Settings.
 - Detects **remote login sessions** on your own account via `loginctl`.
-- Pops up an alert and a desktop notification the moment something new shows up, and notes in the feed when a sharing program stops.
+- Pops up an alert in its own small window, on top of everything even while BeauCold is minimised, plus a desktop notification. The activity feed notes when a sharing program stops.
 - Pick a security level: **Relaxed**, **Normal**, **Strict**, or **Custom**.
 
 ### 🔐 Encrypted folders
@@ -93,6 +112,38 @@ BeauCold has no "trusted" list on purpose. Every new sign of being watched gets 
 
 ---
 
+<a id="roadmap"></a>
+
+## 🗺️ Roadmap
+
+BeauCold is meant to grow into the toolbox our community needs, one module at a time. Nothing below is in the app yet; these are goals, not promises.
+
+### 📤 Direct file transfer (next up)
+
+Send a file or a whole folder from your workstation straight to someone else's, with no USB stick, no email to yourself and no cloud upload in between.
+
+What we're aiming for:
+
+- **Straight across the local network,** workstation to workstation, so it's as fast as the network allows instead of waiting on an upload and a download.
+- **Encrypted from end to end.** Only the person you send to can read it.
+- **Nothing arrives uninvited.** The receiver sees who is sending what, and accepts first.
+- **Picks up where it left off** if a transfer is interrupted.
+- **No admin rights,** like everything else in BeauCold.
+
+### 💡 Ideas we're considering
+
+Ideas, not plans yet. Tell us which ones matter to you:
+
+- Send a quick message or link to another workstation.
+- Share a project folder with teammates for the length of a project.
+- Carry your BeauCold setup and encrypted folders with you when you change workstations.
+
+### 🤝 Shape what comes next
+
+[Open an issue](https://github.com/Praxis-13/BeauCold/issues) with the tool you're missing, or add a 👍 to an idea you want. Pull requests are welcome too.
+
+---
+
 ## 📦 Install
 
 > **Coming from ScreenGuard?** Copies installed before the rename keep updating themselves; each release still publishes the old `screenguard-linux-x86_64.tar.gz` for them. Your settings, encrypted storage and face profile move to their new folders automatically the next time BeauCold starts with your folders locked. Running `install-user.py` again moves the app itself to `~/.local/share/beaucold-app/`.
@@ -107,7 +158,7 @@ BeauCold has no "trusted" list on purpose. Every new sign of being watched gets 
 - For face unlock: an infrared camera and a desktop keyring (Secret Service). Nothing else to install; the recognition models (about 38 MB) are downloaded once and checked against checksums built into BeauCold
 
 ### Option 1: download a release
-Grab the latest `beaucold-linux-x86_64.tar.gz` and its `beaucold-linux-x86_64.tar.gz.sha256` from the [Releases page](https://github.com/SolarianDuck/NoTrustDefender/releases), then:
+Grab the latest `beaucold-linux-x86_64.tar.gz` and its `beaucold-linux-x86_64.tar.gz.sha256` from the [Releases page](https://github.com/Praxis-13/BeauCold/releases), then:
 
 ```bash
 sha256sum -c beaucold-linux-x86_64.tar.gz.sha256
@@ -125,7 +176,7 @@ tar -xzf beaucold-linux-x86_64.tar.gz
 You need Rust 1.75 or newer.
 
 ```bash
-git clone https://github.com/SolarianDuck/NoTrustDefender.git && cd NoTrustDefender
+git clone https://github.com/Praxis-13/BeauCold.git && cd BeauCold
 ```
 
 ```bash
