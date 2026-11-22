@@ -6,10 +6,10 @@ mod popup;
 mod sessions;
 mod theme;
 use beaucold::audit::AuditLogger;
-use beaucold::cli::{parse_cli_args, version_text, CliAction};
+use beaucold::cli::{parse_cli_args, version_text, CliAction, Tab};
 use beaucold::config::{AppPaths, Config};
 use iced::Application;
-use std::process::ExitCode;
+use std::{process::ExitCode, time::Duration};
 
 fn main() -> ExitCode {
     // Folder passwords pass through this process: no core dumps or crash
@@ -30,6 +30,27 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(CliAction::RunGui { initial_tab }) => {
+            // One BeauCold per account. After an update, the new copy starts
+            // (with --settings) while the old one is still closing: wait for
+            // it. At login, leave a running copy alone; otherwise show it.
+            let restarting =
+                std::env::var_os("BEAUCOLD_RESTART").is_some() || initial_tab == Tab::Settings;
+            let login =
+                std::env::var_os("SCREENGUARD_LOGIN").as_deref() == Some(std::ffi::OsStr::new("1"));
+            let wait = Duration::from_secs(if restarting { 15 } else { 0 });
+            match beaucold::instance::claim(wait, !login) {
+                Ok(beaucold::instance::Start::First) => (),
+                Ok(beaucold::instance::Start::Running { asked_to_show }) => {
+                    if asked_to_show {
+                        eprintln!("BeauCold is already running; its window was brought forward.");
+                    } else {
+                        eprintln!("BeauCold is already running.");
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                // Running matters more than being the only copy.
+                Err(e) => eprintln!("Warning: {e}; not checking for other running copies"),
+            }
             let (paths, moved) = match AppPaths::from_env() {
                 Ok(p) => p.migrate_legacy(),
                 Err(e) => {
@@ -37,6 +58,14 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            // Show BeauCold's icon for its program file in Files; off the
+            // main thread, since it starts a program and may write a file.
+            {
+                let home = paths.home_dir.clone();
+                let _ = std::thread::Builder::new()
+                    .name("file icon".into())
+                    .spawn(move || beaucold::desktop::show_icon_in_files(&home));
+            }
             for note in &moved {
                 eprintln!("{note}");
                 let _ =

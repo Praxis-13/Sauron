@@ -66,6 +66,8 @@ pub enum Msg {
     BackupOpened(Result<(), String>),
     EncryptionRemoved(PathBuf, Result<String, String>),
     Background,
+    /// Another launch of BeauCold asked this copy to show its window.
+    ShowWindow,
     WindowFocus(bool),
     NotificationFailed(bool),
     RulePort(String),
@@ -866,6 +868,14 @@ impl Application for App {
     }
     fn subscription(&self) -> Subscription<Msg> {
         Subscription::batch([
+            // Another launch of BeauCold asking this copy to show itself.
+            iced::subscription::unfold("other copies", (), |()| async {
+                match tokio::task::spawn_blocking(beaucold::instance::wait_for_show).await {
+                    Ok(Some(())) => (Msg::ShowWindow, ()),
+                    // Not listening: never produce anything.
+                    _ => std::future::pending().await,
+                }
+            }),
             if self.c.monitoring && self.c.watch_sessions {
                 session_watch(self.session_generation)
             } else {
@@ -1240,6 +1250,13 @@ impl Application for App {
                     "Desktop notification delivery failed. Check the connection feed.".into()
             }
             Msg::NotificationFailed(false) => (),
+            Msg::ShowWindow => {
+                self.focused = true;
+                return Command::batch([
+                    iced::window::minimize(iced::window::Id::MAIN, false),
+                    iced::window::gain_focus(iced::window::Id::MAIN),
+                ]);
+            }
             Msg::Background => {
                 self.focused = false;
                 return iced::window::minimize(iced::window::Id::MAIN, true);

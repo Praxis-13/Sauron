@@ -1,13 +1,8 @@
-# User-facing "What's new" lines for BeauCold 0.5.0-alpha.
+# User-facing "What's new" lines for BeauCold 0.5.1-alpha.
 # Blank lines and "#" comments are ignored; see MAINTAINERS.md for details.
 
-- Remote login alerts now cover every account: an administrator signing in over SSH (as root or as themselves) is reported, with where they came from
-- Microphone alerts catch programs that hide who they are; they can no longer slip past by leaving out or faking their process ID
-- A recorder can't hide by calling itself "pulseaudio" or "pipewire": sound servers are recognized by their real program file
-- Screenshots requested through GNOME can't be hidden by imitating the screenshot portal
-- Microphone alerts keep working after the audio server restarts, instead of using a full CPU core
-- Checking for updates never blocks locking, unlocking or quitting
-- Alert windows keep working after BeauCold is reinstalled or updated while running
-- Face unlock pauses after 5 failed tries until you use your folder password, logs failed tries, and reads your saved password only after your face matches
-- Erasing the vault can no longer race an unlock, and other people's encrypted folders on the same computer are ignored
-- Hardening: downloads are capped in size, started programs use only system folders, passwords are wiped from memory and kept out of crash reports, the audit log can't hold terminal tricks, and gocryptfs older than 1.8.0 is never installed
+- New app icon, Community Orbit: BeauCold is now a community campus tool for 1337, maintained by the Praxis Project Incubator Club
+- BeauCold shows its icon for its own program in the Files app too, and puts it back by itself after updates
+- Only one BeauCold runs at a time: opening it again brings the running window to the front instead of starting a second copy
+- Signing in no longer starts a second copy when BeauCold is already running
+- Updates restart cleanly: the new version waits for the old one to close before taking over

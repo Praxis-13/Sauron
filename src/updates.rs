@@ -483,6 +483,8 @@ fn replace_and_start(target: &Path, staged: &Path, running: &fs::Metadata) -> Re
         Command::new(target)
             .arg("--settings")
             .env_remove("SCREENGUARD_LOGIN")
+            // Wait for this copy to close rather than see it as a second one.
+            .env("BEAUCOLD_RESTART", "1")
             .spawn()
     }) {
         fs::rename(&backup, target)
