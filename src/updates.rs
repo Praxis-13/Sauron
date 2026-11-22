@@ -51,34 +51,28 @@ fn parse(text: &str) -> Result<Release> {
         banner: None,
     })
 }
-fn fetch(url: &str, output: File, limit: u64) -> Result<()> {
-    let result = Command::new(crate::tools::path("curl"))
-        .args([
-            "--disable",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--proto",
-            "=https",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "180",
-            "--max-filesize",
-        ])
-        .arg(limit.to_string())
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(output)
-        .output()
-        .map_err(|e| format!("Download requires curl: {e}"))?;
-    if !result.status.success() {
-        return Err(format!(
-            "Download failed: {}",
-            String::from_utf8_lossy(&result.stderr).trim()
-        ));
-    }
-    Ok(())
+fn fetch(url: &str, mut output: File, limit: u64) -> Result<()> {
+    crate::tools::download_capped(
+        crate::tools::command("curl")
+            .args([
+                "--disable",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--proto",
+                "=https",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                "180",
+                "--max-filesize",
+            ])
+            .arg(limit.to_string())
+            .arg(url),
+        &mut output,
+        limit,
+    )
+    .map_err(|e| format!("Download failed: {e}"))
 }
 struct Work(PathBuf);
 impl Drop for Work {
@@ -429,7 +423,7 @@ fn unpack(archive: &Path, destination: &Path) -> Result<()> {
     // Extract only the named member's bytes. Archive paths and permissions
     // never control filesystem writes.
     let mut output = file(destination)?;
-    let mut tar = Command::new(crate::tools::path("tar"))
+    let mut tar = crate::tools::command("tar")
         .env_remove("TAR_OPTIONS")
         .arg("-xzOf")
         .arg(archive)
@@ -474,7 +468,7 @@ fn replace_and_start(target: &Path, staged: &Path, running: &fs::Metadata) -> Re
     {
         return Err("The installation has changed or belongs to another user.".into());
     }
-    let probe = while_busy(|| Command::new(staged).arg("--version").output())
+    let probe = while_busy(|| crate::tools::hardened(staged).arg("--version").output())
         .map_err(|e| format!("Update cannot run: {e}"))?;
     // The test copy is named `next`, so a current build answers "screenguard"
     // (see `cli::program_name`); either name is accepted.

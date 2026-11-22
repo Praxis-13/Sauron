@@ -12,6 +12,11 @@ use iced::Application;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // Folder passwords pass through this process: no core dumps or crash
+    // reports of its memory, and other programs of this account can't attach
+    // to read it. Started programs (gocryptfs, the alert window) reset this.
+    // SAFETY: plain system call with constant arguments.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     // Internal: the always-on-top alert window the running app opens.
     let args: Vec<String> = std::env::args().skip(1).collect();
     match &args[..] {

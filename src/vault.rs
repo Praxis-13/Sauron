@@ -92,7 +92,7 @@ fn validate(p: &AppPaths, path: &Path, exists: bool) -> Result<PathBuf> {
             _ => return Err(format!("Not a folder: {}", base.display())),
         }
     }
-    for reserved in [&p.config_dir, &p.data_dir] {
+    for reserved in [&p.config_dir, &p.data_dir, &p.face_dir] {
         if base.starts_with(reserved) || reserved.starts_with(&base) {
             return Err("BeauCold storage and its parent directories are reserved.".into());
         }
@@ -233,7 +233,7 @@ fn run(cmd: &mut Command) -> Result<()> {
 }
 
 fn tar() -> Command {
-    let mut cmd = Command::new(crate::tools::path("tar"));
+    let mut cmd = crate::tools::command("tar");
     cmd.env_remove("TAR_OPTIONS");
     cmd
 }
@@ -274,7 +274,7 @@ fn cipher(input: &mut File, output: &mut File, pass: &str) -> Result<()> {
         .map_err(err)?;
     drop(writer);
     let fd = reader.as_raw_fd();
-    let mut cmd = Command::new(crate::tools::path("openssl"));
+    let mut cmd = crate::tools::command("openssl");
     cmd.args([
         "enc",
         "-aes-256-cbc",
@@ -621,6 +621,8 @@ pub fn execute(
     }
     if mode.decrypting() {
         overlay::unlock(p, &pass)?;
+        // The password worked: face unlock may be tried again.
+        face::reset_failures(p);
         outcome.decrypted = true;
         audit_best_effort(audit, &mut outcome, "VAULT_UNLOCKED", "Vault mounts opened");
     } else {

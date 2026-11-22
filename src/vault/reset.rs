@@ -2,20 +2,26 @@
 //! encrypted storage when the password is lost.
 use super::*;
 
-/// Every gocryptfs view BeauCold mounted (source tagged `sg-…`): (mount point, tag).
+/// Every gocryptfs view BeauCold mounted for this account (source tagged
+/// `sg-…`): (mount point, tag).
 fn our_mounts() -> Result<Vec<(PathBuf, String)>> {
     let table = fs::read_to_string("/proc/self/mountinfo").map_err(err)?;
-    Ok(parse_mounts(&table))
+    Ok(parse_mounts(&table, unsafe { libc::geteuid() }))
 }
 
-fn parse_mounts(table: &str) -> Vec<(PathBuf, String)> {
+/// Mounts are shared by every account on the computer, so only FUSE mounts
+/// made by `uid` (`user_id=` in their options) count: another person's
+/// folders neither block erasing nor have their paths shown here.
+fn parse_mounts(table: &str, uid: u32) -> Vec<(PathBuf, String)> {
+    let owner = format!("user_id={uid}");
     table
         .lines()
         .filter_map(|line| {
             let point = line.split_whitespace().nth(4)?;
             let mut tail = line.split_once(" - ")?.1.split_whitespace();
-            let (kind, source) = (tail.next()?, tail.next()?);
-            (kind == "fuse.gocryptfs" && source.starts_with("sg-")).then(|| {
+            let (kind, source, options) = (tail.next()?, tail.next()?, tail.next()?);
+            let ours = options.split(',').any(|o| o == owner);
+            (kind == "fuse.gocryptfs" && source.starts_with("sg-") && ours).then(|| {
                 let point = point
                     .replace("\\040", " ")
                     .replace("\\011", "\t")
@@ -69,11 +75,13 @@ pub fn remove_all(p: &AppPaths, pass: &str) -> Result<String> {
 /// Refuses while any folder is unlocked: its files are readable right now and
 /// erasing would destroy them. Original backups from setup are left alone.
 pub fn erase(p: &AppPaths) -> Result<String> {
-    erase_with(p, &our_mounts()?)?;
+    erase_with(p, our_mounts)?;
     Ok("Vault erased. Folders that were encrypted are now empty; any original backups from setup are still in place.".into())
 }
 
-fn erase_with(p: &AppPaths, mounts: &[(PathBuf, String)]) -> Result<()> {
+/// `mounts` is asked only once the vault lock is held, so a folder unlocked
+/// at the same moment can't slip past the check.
+fn erase_with(p: &AppPaths, mounts: impl FnOnce() -> Result<Vec<(PathBuf, String)>>) -> Result<()> {
     let vault = &p.vault_dir;
     let m = match fs::symlink_metadata(vault) {
         Ok(m) => m,
@@ -85,6 +93,9 @@ fn erase_with(p: &AppPaths, mounts: &[(PathBuf, String)]) -> Result<()> {
         return Err(format!("Unsafe vault storage at {}.", vault.display()));
     }
     let real = vault.canonicalize().map_err(err)?;
+    let lock = File::open(vault).map_err(err)?;
+    exclusive(&lock)?;
+    let mounts = mounts()?;
     let (internal, open): (Vec<_>, Vec<_>) = mounts
         .iter()
         .partition(|(point, _)| point.starts_with(&real));
@@ -96,18 +107,16 @@ fn erase_with(p: &AppPaths, mounts: &[(PathBuf, String)]) -> Result<()> {
             if names.len() == 1 { "is" } else { "are" }
         ));
     }
-    let lock = File::open(vault).map_err(err)?;
-    exclusive(&lock)?;
     for (point, tag) in internal {
         overlay::unmount(point, tag)?;
     }
     removable_tree(vault)?;
     // Move the whole store aside first, so an interruption never leaves a half-deleted vault.
     let doomed = p.data_dir.join(format!(".vault-erased-{}", unique()));
-    fs::rename(vault, &doomed).map_err(err)?;
+    move_new(vault, &doomed)?;
     sync_dir(&p.data_dir)?;
-    drop(lock);
     forget_folders(p)?;
+    drop(lock);
     remove_staged_tree(&doomed).map_err(|e| {
         format!(
             "Vault erased, but {} could not be fully deleted: {e}",
@@ -129,12 +138,13 @@ mod tests {
     #[test]
     fn finds_only_beaucold_gocryptfs_mounts() {
         let table = "\
-36 25 0:31 / /home/u/Private rw - fuse.gocryptfs sg-ab12 rw
-37 25 0:32 / /home/u/My\\040Files rw - fuse.gocryptfs sg-cd34 rw
-38 25 0:33 / /home/u/Other rw - fuse.gocryptfs someone-else rw
-39 25 0:34 / /mnt rw - ext4 /dev/sda1 rw";
+36 25 0:31 / /home/u/Private rw - fuse.gocryptfs sg-ab12 rw,user_id=1000,group_id=1000
+37 25 0:32 / /home/u/My\\040Files rw - fuse.gocryptfs sg-cd34 rw,user_id=1000,group_id=1000
+38 25 0:33 / /home/u/Other rw - fuse.gocryptfs someone-else rw,user_id=1000,group_id=1000
+39 25 0:34 / /home/v/Theirs rw - fuse.gocryptfs sg-ef56 rw,user_id=1001,group_id=1001
+40 25 0:35 / /mnt rw - ext4 /dev/sda1 rw";
         assert_eq!(
-            parse_mounts(table),
+            parse_mounts(table, 1000),
             vec![
                 (PathBuf::from("/home/u/Private"), "sg-ab12".into()),
                 (PathBuf::from("/home/u/My Files"), "sg-cd34".into()),
@@ -158,7 +168,7 @@ mod tests {
         };
         config.save_atomic(&p).unwrap();
 
-        erase_with(&p, &[]).unwrap();
+        erase_with(&p, || Ok(Vec::new())).unwrap();
 
         assert!(!p.vault_dir.exists());
         assert!(folder.is_dir(), "the folder itself stays");
@@ -174,7 +184,7 @@ mod tests {
             .to_string_lossy()
             .starts_with(".vault-erased")));
         // Erasing again, with nothing left, only clears the folder list.
-        erase_with(&p, &[]).unwrap();
+        erase_with(&p, || Ok(Vec::new())).unwrap();
         fs::remove_dir_all(&p.home_dir).unwrap();
     }
 
@@ -183,8 +193,8 @@ mod tests {
         let p = home("open");
         private_tree(&p).unwrap();
         fs::write(p.vault_dir.join("keep"), b"x").unwrap();
-        let open = [(p.home_dir.join("Private"), "sg-1".to_string())];
-        let e = erase_with(&p, &open).unwrap_err();
+        let open = vec![(p.home_dir.join("Private"), "sg-1".to_string())];
+        let e = erase_with(&p, || Ok(open)).unwrap_err();
         assert!(e.contains("Lock your folders first"), "{e}");
         assert!(p.vault_dir.join("keep").exists());
         fs::remove_dir_all(&p.home_dir).unwrap();
@@ -198,7 +208,7 @@ mod tests {
         fs::write(elsewhere.join("precious"), b"x").unwrap();
         fs::create_dir_all(&p.data_dir).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &p.vault_dir).unwrap();
-        assert!(erase_with(&p, &[]).is_err());
+        assert!(erase_with(&p, || Ok(Vec::new())).is_err());
         assert!(elsewhere.join("precious").exists());
         fs::remove_dir_all(&p.home_dir).unwrap();
     }

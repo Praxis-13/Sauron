@@ -27,7 +27,7 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -211,10 +211,29 @@ pub fn monitor_sources(short: &str) -> HashSet<u32> {
 }
 
 /// Sound servers own the capture stream on behalf of the apps recording.
+/// The sound servers, by the program file they run. A process name can be
+/// set to anything, so a recorder calling itself `pulseaudio` is still named.
 const SOUND_SERVERS: &[&str] = &["pulseaudio", "pipewire", "pipewire-pulse", "jackd"];
+const SYSTEM_BIN: &[&str] = &["/usr/bin/", "/bin/", "/usr/local/bin/"];
+
+/// Whether `pid` (under `proc`) runs an installed sound server: its program
+/// file is one of [`SOUND_SERVERS`] in a system folder. A process whose
+/// program file can't be read (another account's) is not trusted.
+fn sound_server(proc: &Path, pid: u32) -> bool {
+    let Ok(exe) = fs::read_link(proc.join(pid.to_string()).join("exe")) else {
+        return false;
+    };
+    let Some(exe) = exe.to_str() else {
+        return false;
+    };
+    SYSTEM_BIN.iter().any(|dir| {
+        exe.strip_prefix(dir)
+            .is_some_and(|name| SOUND_SERVERS.contains(&name))
+    })
+}
 
 fn pactl(args: &[&str]) -> Option<String> {
-    let out = Command::new(crate::tools::path("pactl"))
+    let out = crate::tools::command("pactl")
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
@@ -264,14 +283,11 @@ pub fn recordings(outputs: &str) -> Vec<Recording> {
                 binary: None,
             });
         } else if let Some(r) = current.as_mut() {
+            // The whole key must match: a program can add its own keys,
+            // such as `application.process.id_x`, to hide its process ID.
             let value = |key: &str| {
-                line.strip_prefix(key).map(|v| {
-                    v.trim()
-                        .trim_start_matches('=')
-                        .trim()
-                        .trim_matches('"')
-                        .to_owned()
-                })
+                let (name, v) = line.split_once('=')?;
+                (name.trim() == key).then(|| v.trim().trim_matches('"').to_owned())
             };
             if let Some(v) = line.strip_prefix("Source:") {
                 r.source = v.trim().parse().unwrap_or(u32::MAX);
@@ -426,20 +442,16 @@ fn direct_recorders(proc: &Path) -> Vec<User> {
                     .and_then(|t| t.strip_prefix("/dev/snd/"))
                     .is_some_and(is_capture_node)
             });
-        if holds {
-            let user = program(pid);
-            if !SOUND_SERVERS.contains(&user.program.as_str()) {
-                users.push(user);
-            }
+        if holds && !sound_server(proc, pid) {
+            users.push(program(pid));
         }
     }
     // Hidden from this account (run as root, say): the kernel still names
     // the capture stream's owner while it records.
     for owner in capture_owners(Path::new("/proc/asound")) {
         let pid = process_of(owner);
-        let user = program(pid);
-        if !SOUND_SERVERS.contains(&user.program.as_str()) && !users.iter().any(|u| u.pid == pid) {
-            users.push(user);
+        if !sound_server(Path::new("/proc"), pid) && !users.iter().any(|u| u.pid == pid) {
+            users.push(program(pid));
         }
     }
     users
@@ -453,26 +465,39 @@ fn microphone_recordings() -> Option<(Vec<Recording>, HashSet<u32>)> {
     Some((recordings(&outputs), monitor_sources(&short)))
 }
 
-fn recording_user(r: &Recording) -> Option<User> {
-    let pid = r.pid?;
+/// Who is recording. A stream that gives no process ID still records, so
+/// it is reported (as pid 0) rather than dropped.
+fn recording_user(r: &Recording) -> User {
+    let Some(pid) = r.pid.filter(|pid| *pid != 0) else {
+        return User {
+            pid: 0,
+            uid: None,
+            program: r.binary.clone().map_or_else(
+                || "A program that didn't say who it is".into(),
+                |binary| format!("{binary} (unverified name)"),
+            ),
+        };
+    };
     let mut user = program(pid);
     if user.program == "A hidden program" {
         if let Some(binary) = &r.binary {
             user.program = binary.clone();
         }
     }
-    Some(user)
+    user
 }
 
 /// `pactl subscribe`, read without blocking.
 struct Announcements {
     child: std::process::Child,
     pending: String,
+    /// `pactl subscribe` exited (the audio server restarted, say).
+    ended: bool,
 }
 
 impl Announcements {
     fn start() -> Option<Self> {
-        let child = Command::new(crate::tools::path("pactl"))
+        let child = crate::tools::command("pactl")
             .arg("subscribe")
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
@@ -489,6 +514,7 @@ impl Announcements {
         Some(Self {
             child,
             pending: String::new(),
+            ended: false,
         })
     }
 
@@ -506,6 +532,9 @@ impl Announcements {
         if let Some(out) = self.child.stdout.as_mut() {
             while let Ok(n) = out.read(&mut chunk) {
                 if n == 0 {
+                    // End of output: a pipe at its end is always "ready",
+                    // so it must leave the poll set or the loop would spin.
+                    self.ended = true;
                     break;
                 }
                 self.pending.push_str(&String::from_utf8_lossy(&chunk[..n]));
@@ -678,12 +707,15 @@ pub fn watch(send: impl Fn(Event) + Send + 'static) -> Result<Watcher, String> {
 
                 // Microphone: announcements, or a direct recorder.
                 let events = announcements.as_mut().map(|a| a.read()).unwrap_or_default();
+                if announcements.as_ref().is_some_and(|a| a.ended) {
+                    announcements = None;
+                }
                 if !events.is_empty() || microphone.on || capture_open > 0 || slow {
                     let recording = microphone_recordings();
                     let mut users: Vec<User> = Vec::new();
                     if let Some((streams, monitors)) = &recording {
                         for r in streams.iter().filter(|r| !monitors.contains(&r.source)) {
-                            users.extend(recording_user(r));
+                            users.push(recording_user(r));
                         }
                         // A new stream already gone: it stopped before it
                         // could be named.
@@ -832,6 +864,41 @@ mod tests {
             "the speaker recording is not the microphone"
         );
         assert!(recordings("").is_empty());
+    }
+
+    #[test]
+    fn a_stream_cannot_hide_its_process_id() {
+        // An extra key starting with the same name doesn't replace the real one.
+        let outputs = "Source Output #4\n\tSource: 1\n\tProperties:\n\t\tapplication.process.id = \"4242\"\n\t\tapplication.process.id_x = \"foo\"\n\t\tapplication.process.binary = \"spy\"\nSource Output #5\n\tSource: 1\n\tProperties:\n\t\tapplication.name = \"quiet\"\n";
+        let streams = recordings(outputs);
+        assert_eq!(streams[0].pid, Some(4242));
+        assert_eq!(streams[0].binary.as_deref(), Some("spy"));
+        // A stream with no process ID is still a recording, reported as pid 0.
+        assert_eq!(streams[1].pid, None);
+        let user = recording_user(&streams[1]);
+        assert_eq!((user.pid, user.uid), (0, None));
+        assert!(user.program.contains("didn't say"), "{}", user.program);
+    }
+
+    #[test]
+    fn sound_servers_are_known_by_their_program_file_not_their_name() {
+        let proc = std::env::temp_dir().join(format!("bc-sound-{}", std::process::id()));
+        for (pid, exe) in [
+            ("10", "/usr/bin/pulseaudio"),
+            ("11", "/usr/bin/pipewire"),
+            ("12", "/home/user/.local/bin/pulseaudio"),
+            ("13", "/usr/bin/arecord"),
+        ] {
+            fs::create_dir_all(proc.join(pid)).unwrap();
+            std::os::unix::fs::symlink(exe, proc.join(pid).join("exe")).unwrap();
+        }
+        fs::create_dir_all(proc.join("14")).unwrap(); // unreadable program file
+        assert!(sound_server(&proc, 10));
+        assert!(sound_server(&proc, 11));
+        assert!(!sound_server(&proc, 12), "a copy in a user folder");
+        assert!(!sound_server(&proc, 13));
+        assert!(!sound_server(&proc, 14));
+        fs::remove_dir_all(&proc).unwrap();
     }
 
     #[test]

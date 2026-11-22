@@ -186,7 +186,7 @@ fn mounted(path: &Path, tag: &str) -> Result<bool> {
     Ok(false)
 }
 fn crypt(p: &AppPaths, cipher: &Path, target: Option<&Path>, tag: &str, pass: &str) -> Result<()> {
-    let mut cmd = Command::new(gocryptfs_path(p)?);
+    let mut cmd = crate::tools::hardened(gocryptfs_path(p)?);
     cmd.args(["-q", "-passfile", "/dev/stdin"]);
     if let Some(view) = target {
         if fs::read_dir(view).map_err(err)?.next().is_some() {
@@ -224,7 +224,7 @@ fn crypt(p: &AppPaths, cipher: &Path, target: Option<&Path>, tag: &str, pass: &s
 pub(super) fn unmount(path: &Path, tag: &str) -> Result<()> {
     if mounted(path, tag)? {
         run(
-            Command::new(crate::tools::first(&["fusermount3", "fusermount"]))
+            crate::tools::hardened(crate::tools::first(&["fusermount3", "fusermount"]))
                 .args(["-u", "--"])
                 .arg(path),
         )?;
@@ -235,7 +235,7 @@ pub(super) fn unmount(path: &Path, tag: &str) -> Result<()> {
     Ok(())
 }
 fn sync_contents(from: &Path, to: &Path, verify: bool) -> Result<()> {
-    let mut cmd = Command::new(crate::tools::path("rsync"));
+    let mut cmd = crate::tools::command("rsync");
     cmd.arg("-aHAXS").arg("--numeric-ids");
     if verify {
         cmd.args(["--dry-run", "--checksum", "--delete", "--itemize-changes"]);
@@ -679,7 +679,7 @@ pub(super) fn rewrap_copy(
 ) -> Result<PathBuf> {
     let config = work.join("gocryptfs.conf");
     fs::copy(store(p, path).join("cipher/gocryptfs.conf"), &config).map_err(err)?;
-    let mut child = Command::new(program)
+    let mut child = crate::tools::hardened(program)
         .args(["-q", "-passwd"])
         .arg(work)
         .stdin(Stdio::piped())

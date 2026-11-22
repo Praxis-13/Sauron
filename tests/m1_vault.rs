@@ -578,6 +578,26 @@ fn face_unlock_keyring_roundtrip() {
     vault::face::enable_with(&p, "test password", &seen).unwrap();
     assert!(vault::face::unlock_with(&p, None, &seen).unwrap().decrypted);
     lock("");
+    // Five failed face checks in a row pause face unlock, even for the right
+    // face, until the folder password is used once.
+    for _ in 0..vault::face::MAX_FAILURES {
+        assert!(vault::face::unlock_with(&p, None, &stranger).is_err());
+    }
+    assert_eq!(
+        vault::face::unlock_with(&p, None, &seen).unwrap_err(),
+        vault::face::PAUSED
+    );
+    vault::execute(
+        &p,
+        Mode::Decrypt,
+        &[],
+        Zeroizing::new("test password".into()),
+        None,
+    )
+    .unwrap();
+    lock("");
+    assert!(vault::face::unlock_with(&p, None, &seen).unwrap().decrypted);
+    lock("");
     assert_eq!(vault::count(&p), Ok(1));
 }
 

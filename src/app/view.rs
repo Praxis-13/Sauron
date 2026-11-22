@@ -1446,7 +1446,7 @@ impl App {
             Btn::Push,
             Some(Icon::Refresh),
             "Check",
-            (!self.update_busy).then_some(Msg::CheckUpdates),
+            (!self.update_busy && !self.update_checking).then_some(Msg::CheckUpdates),
         ));
         if self.update_release.is_some() {
             update_buttons = update_buttons.push(btn(
@@ -1454,7 +1454,10 @@ impl App {
                 Btn::Primary,
                 Some(Icon::Download),
                 "Install and restart",
-                (!self.busy && !self.installing_helper && !self.update_busy)
+                (!self.busy
+                    && !self.installing_helper
+                    && !self.update_busy
+                    && !self.update_checking)
                     .then_some(Msg::DownloadUpdate),
             ));
         }
@@ -1683,7 +1686,7 @@ impl App {
                     .push(fact(
                         Icon::InfoCircle,
                         "Good to know",
-                        "Face unlock is a convenience, not extra security. Programs running as you can read the keyring too. Your password keeps working.".into(),
+                        "Face unlock is a convenience, not extra security. Programs running as you can read the keyring too. After 5 failed face checks in a row it pauses until you unlock once with your password, which always keeps working.".into(),
                         None,
                     ))
                     .push(actions(next("Continue", true)));
@@ -2469,7 +2472,7 @@ impl App {
         .style(boxed(k.window, k.separator, 0.5, 10.));
         content = content.push(notes_card);
 
-        if self.update_busy {
+        if self.update_busy || self.update_checking {
             let progress = container(
                 column![label(&self.update_status, 12, k.text), self.working_bar(k)].spacing(8),
             )
@@ -2495,7 +2498,8 @@ impl App {
             content = content.push(err_box);
         }
 
-        let idle = !self.busy && !self.installing_helper && !self.update_busy;
+        let idle =
+            !self.busy && !self.installing_helper && !self.update_busy && !self.update_checking;
         let install_label = if self.update_busy {
             "Installing…"
         } else {

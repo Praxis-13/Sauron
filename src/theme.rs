@@ -12,7 +12,7 @@ static UI_FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new()
 pub fn choose_fonts() -> &'static str {
     UI_FAMILY.get_or_init(|| {
         let installed = |family: &str| {
-            std::process::Command::new(beaucold::tools::path("fc-list"))
+            beaucold::tools::command("fc-list")
                 .args(["-q", family])
                 .status()
                 .is_ok_and(|s| s.success())

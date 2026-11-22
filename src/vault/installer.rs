@@ -136,7 +136,7 @@ pub fn install_gocryptfs(p: &AppPaths) -> Result<String> {
     let bin = bin_dir(p);
     let work = Temp::new(&bin)?;
     checked(
-        Command::new(&apt).current_dir(&work.0).args([
+        crate::tools::hardened(&apt).current_dir(&work.0).args([
             "-o",
             "APT::Get::AllowUnauthenticated=false",
             "download",
@@ -154,7 +154,7 @@ pub fn install_gocryptfs(p: &AppPaths) -> Result<String> {
         .ok_or("APT did not produce a gocryptfs package")?;
     let unpacked = work.0.join("unpacked");
     checked(
-        Command::new(crate::tools::path("dpkg-deb"))
+        crate::tools::command("dpkg-deb")
             .arg("--extract")
             .arg(package)
             .arg(&unpacked),
@@ -165,7 +165,7 @@ pub fn install_gocryptfs(p: &AppPaths) -> Result<String> {
         return Err("The package has no regular gocryptfs executable".into());
     }
     fs::set_permissions(&staged, fs::Permissions::from_mode(0o700)).map_err(err)?;
-    let probe = Command::new(&staged)
+    let probe = crate::tools::hardened(&staged)
         .arg("-version")
         .stdin(Stdio::null())
         .output()
@@ -177,13 +177,22 @@ pub fn install_gocryptfs(p: &AppPaths) -> Result<String> {
             String::from_utf8_lossy(&probe.stderr).trim()
         ));
     }
-    let version = parse_gocryptfs_version(&String::from_utf8_lossy(&probe.stdout));
+    // Only a copy that says which version it is, and a supported one, may
+    // receive folder passwords.
+    let version = parse_gocryptfs_version(&String::from_utf8_lossy(&probe.stdout))
+        .ok_or("The downloaded gocryptfs didn't report its version. Nothing was installed.")?;
+    if !version.is_supported() {
+        let (a, b, c) = MIN_VERSION;
+        return Err(format!(
+            "Your package sources offer gocryptfs {version}, older than the {a}.{b}.{c} BeauCold needs. Nothing was installed."
+        ));
+    }
     let dest = bin.join("gocryptfs");
     fs::rename(staged, &dest).map_err(err)?;
-    Ok(match version {
-        Some(v) => format!("Installed gocryptfs {v} at {}", dest.display()),
-        None => format!("Installed {}", dest.display()),
-    })
+    Ok(format!(
+        "Installed gocryptfs {version} at {}",
+        dest.display()
+    ))
 }
 
 fn parse_semver(raw: &str) -> Option<GocryptfsVersion> {
@@ -239,7 +248,7 @@ pub fn parse_apt_candidate(policy: &str) -> Option<GocryptfsVersion> {
 fn probe_version(program: &Path) -> Result<GocryptfsVersion> {
     let mut tries = 0;
     let out = loop {
-        match Command::new(program)
+        match crate::tools::hardened(program)
             .arg("-version")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -269,7 +278,7 @@ fn apt_candidate() -> Option<GocryptfsVersion> {
     if !cache.is_file() {
         return None;
     }
-    let out = Command::new(cache)
+    let out = crate::tools::hardened(cache)
         .args(["policy", "gocryptfs"])
         .env("LC_ALL", "C")
         .stdin(Stdio::null())

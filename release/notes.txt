@@ -1,9 +1,13 @@
-# User-facing "What's new" lines for BeauCold 0.4.9-alpha.
+# User-facing "What's new" lines for BeauCold 0.5.0-alpha.
 # Blank lines and "#" comments are ignored; see MAINTAINERS.md for details.
 
-- Security update: fixes from a full review of the app
-- New Delete backup button removes the unencrypted copy kept from folder setup (needs your folder password)
-- Screenshot alerts now also catch programs grabbing a single window or capturing windows the way OBS does
-- Face unlock setup now warns that anyone using your unlocked session can read your saved folder password: lock with ft_lock when you step away
-- Change password now explains that your files keep the same encryption key, and when to set folders up again instead
-- Safer releases: updates are now signed on a machine that never compiles code
+- Remote login alerts now cover every account: an administrator signing in over SSH (as root or as themselves) is reported, with where they came from
+- Microphone alerts catch programs that hide who they are; they can no longer slip past by leaving out or faking their process ID
+- A recorder can't hide by calling itself "pulseaudio" or "pipewire": sound servers are recognized by their real program file
+- Screenshots requested through GNOME can't be hidden by imitating the screenshot portal
+- Microphone alerts keep working after the audio server restarts, instead of using a full CPU core
+- Checking for updates never blocks locking, unlocking or quitting
+- Alert windows keep working after BeauCold is reinstalled or updated while running
+- Face unlock pauses after 5 failed tries until you use your folder password, logs failed tries, and reads your saved password only after your face matches
+- Erasing the vault can no longer race an unlock, and other people's encrypted folders on the same computer are ignored
+- Hardening: downloads are capped in size, started programs use only system folders, passwords are wiped from memory and kept out of crash reports, the audit log can't hold terminal tricks, and gocryptfs older than 1.8.0 is never installed

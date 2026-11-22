@@ -113,6 +113,8 @@ jobs:
   # code from the repository's dependencies, and uses no cache.
   publish:
     needs: build
+    # "Run workflow" can start this on any branch; only main is ever signed.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -297,6 +299,7 @@ jobs:
   github-release:
     name: Publish GitHub Release
     needs: [build, publish]
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     permissions:
       contents: write

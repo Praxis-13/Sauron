@@ -11,7 +11,6 @@ use std::{
     fs::{self, OpenOptions},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
-    process::{Command, Stdio},
 };
 
 const LIST: &str = include_str!("../../assets/face-models.tsv");
@@ -109,39 +108,35 @@ fn verified(spec: &Spec, bytes: &[u8]) -> bool {
 
 /// Download `url` into a new private file at `out` with curl (HTTPS only).
 fn curl(url: &str, out: &Path, limit: u64) -> Result<(), String> {
-    let file = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(out)
         .map_err(|e| e.to_string())?;
-    let result = Command::new(crate::tools::path("curl"))
-        .args([
-            "--disable",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "600",
-            "--max-filesize",
-        ])
-        .arg(limit.to_string())
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(file)
-        .output()
-        .map_err(|e| format!("Downloading the face models needs curl: {e}"))?;
-    if !result.status.success() {
-        return Err(String::from_utf8_lossy(&result.stderr).trim().to_string());
-    }
-    Ok(())
+    crate::tools::download_capped(
+        crate::tools::command("curl")
+            .args([
+                "--disable",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--location",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                "600",
+                "--max-filesize",
+            ])
+            .arg(limit.to_string())
+            .arg(url),
+        &mut file,
+        limit,
+    )
 }
 
 /// Read a model, or fetch it from the first source that serves the right bytes.

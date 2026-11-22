@@ -254,12 +254,19 @@ impl AuditLogger {
     }
 }
 
+/// One line of plain text: control characters (line breaks, terminal escape
+/// codes) and text-direction overrides, which could hide or fake entries
+/// when the log is read in a terminal, become spaces.
 fn sanitize_field(input: &str) -> String {
     input
         .chars()
-        .map(|c| match c {
-            '\r' | '\n' | '\0' => ' ',
-            _ => c,
+        .map(|c| {
+            let bidi = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            if c.is_control() || bidi {
+                ' '
+            } else {
+                c
+            }
         })
         .collect()
 }
@@ -494,6 +501,7 @@ mod tests {
     #[test]
     fn unit_sanitize_field_replaces_cr_lf_nul() {
         assert_eq!(sanitize_field("a\r\nb\0c"), "a  b c");
+        assert_eq!(sanitize_field("x\x1b[2Jy\u{202e}z\u{9b}"), "x [2Jy z ");
     }
 
     #[test]

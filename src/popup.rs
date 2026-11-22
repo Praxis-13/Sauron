@@ -289,14 +289,16 @@ pub fn run(mode: &str, button: &str) -> ExitCode {
     } else {
         ThemeMode::Light
     };
-    let mut input = String::new();
+    let mut bytes = Vec::new();
     if std::io::stdin()
         .take(MAX_INPUT)
-        .read_to_string(&mut input)
+        .read_to_end(&mut bytes)
         .is_err()
     {
         return ExitCode::FAILURE;
     }
+    // A cut-off character at the end must not lose the whole alert.
+    let input = String::from_utf8_lossy(&bytes).into_owned();
     let (title, detail) = input.split_once('\n').unwrap_or((&input, ""));
     let (title, detail) = (title.trim().to_owned(), detail.trim().to_owned());
     if title.is_empty() {
@@ -352,7 +354,17 @@ pub fn show(
         .spawn()
         .map_err(|e| format!("Could not open the alert window: {e}"))?;
     // Passed on stdin, not the command line, so other accounts can't read it in ps.
-    let message = format!("{title}\n{detail}");
+    // Never more than the window reads: a longer message would fill the pipe
+    // and leave this waiting forever. Cut on a character boundary.
+    let mut message = format!("{title}\n{detail}");
+    if message.len() as u64 > MAX_INPUT {
+        let mut end = MAX_INPUT as usize - 3;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+        message.push('…');
+    }
     let written = child
         .stdin
         .take()

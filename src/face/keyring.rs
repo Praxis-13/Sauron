@@ -80,6 +80,8 @@ fn unavailable(e: Error) -> String {
 enum Action<'a> {
     Store(&'a [u8]),
     Read,
+    /// Whether exactly one secret is saved, without reading it.
+    Exists,
     Forget,
 }
 
@@ -272,6 +274,18 @@ async fn act_in(
             clear_old().await?;
             Ok(Some(secret))
         }
+        Action::Exists => {
+            let here = items_in(keyring, vault, kind).await?.len();
+            let before = match old {
+                Some(old) if here == 0 => items_in(old, vault, kind).await?.len(),
+                _ => 0,
+            };
+            if here == 1 || before == 1 {
+                Ok(Some(Zeroizing::new(Vec::new())))
+            } else {
+                Err(kind.missing().into())
+            }
+        }
         Action::Forget => {
             for item in items_in(keyring, vault, kind).await? {
                 item.delete().await.map_err(unavailable)?;
@@ -294,7 +308,7 @@ async fn act(
     let creating = matches!(action, Action::Store(_));
     let Some(login) = login_keyring(&service, creating).await? else {
         return match action {
-            Action::Read => Err(kind.missing().into()),
+            Action::Read | Action::Exists => Err(kind.missing().into()),
             _ => Ok(None),
         };
     };
@@ -373,6 +387,11 @@ pub fn read(vault: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     run(vault, Kind::Password, Action::Read)?.ok_or_else(|| NOT_SET_UP.into())
 }
 
+/// Whether a folder password is saved for this vault, without reading it.
+pub fn saved(vault: &str) -> Result<(), String> {
+    run(vault, Kind::Password, Action::Exists).map(|_| ())
+}
+
 /// Delete the saved folder password for this vault. Nothing saved is not an error.
 pub fn forget(vault: &str) -> Result<(), String> {
     run(vault, Kind::Password, Action::Forget).map(|_| ())
@@ -421,6 +440,10 @@ mod fake {
             Action::Read => items
                 .get(&key)
                 .map(|v| Some(Zeroizing::new(v.clone())))
+                .ok_or_else(|| kind.missing().into()),
+            Action::Exists => items
+                .get(&key)
+                .map(|_| Some(Zeroizing::new(Vec::new())))
                 .ok_or_else(|| kind.missing().into()),
             Action::Forget => {
                 items.remove(&key);

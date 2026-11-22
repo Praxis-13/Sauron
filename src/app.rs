@@ -237,7 +237,11 @@ pub struct App {
     /// The latest gocryptfs check; answers from older checks are ignored.
     helper_check: u64,
     update_status: String,
+    /// Installing an update: everything else waits.
     update_busy: bool,
+    /// Checking for an update: only further checks and installs wait, so a
+    /// slow network never holds up locking, unlocking or quitting.
+    update_checking: bool,
     update_release: Option<beaucold::updates::Release>,
     /// Decoded hero banner image for `update_release`, cached with rounded top corners.
     update_banner: Option<iced::widget::image::Handle>,
@@ -307,7 +311,7 @@ pub(crate) struct FeedItem {
 }
 fn system_theme() -> ThemeMode {
     let setting = |key: &str| {
-        std::process::Command::new(beaucold::tools::path("gsettings"))
+        beaucold::tools::command("gsettings")
             .args(["get", "org.gnome.desktop.interface", key])
             .output()
             .ok()
@@ -339,10 +343,15 @@ fn notify(notifications: Vec<String>) -> Command<Msg> {
     if notifications.is_empty() {
         return Command::none();
     }
-    let body = notifications.join("\n");
+    // GNOME reads notification text as markup: show names as written.
+    let body = notifications
+        .join("\n")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
     Command::perform(
         off_runtime("notification", move || {
-            std::process::Command::new(beaucold::tools::path("notify-send"))
+            beaucold::tools::command("notify-send")
                 .args(["--", "BeauCold", &body])
                 .status()
                 .map(|status| !status.success())
@@ -569,7 +578,9 @@ impl App {
         let dark = Colors::new(self.appearance()).dark;
         Command::perform(
             off_runtime_result("alert window", move || {
-                let program = std::env::current_exe().map_err(|e| e.to_string())?;
+                // The running program file, even after an update or reinstall
+                // replaced it on disk (its path then no longer leads to it).
+                let program = std::path::PathBuf::from("/proc/self/exe");
                 crate::popup::show(&program, dark, &title, &detail, button)
             }),
             Msg::AlertClosed,
@@ -593,6 +604,7 @@ impl App {
         quick
             || self.busy
             || self.update_busy
+            || self.update_checking
             || self
                 .halo
                 .is_some_and(|(_, since, _)| since.elapsed() < Duration::from_secs(1))
@@ -732,6 +744,7 @@ impl Application for App {
         let mut app = Self {
             update_status: String::new(),
             update_busy: false,
+            update_checking: false,
             update_release: None,
             update_banner: None,
             update_prompt: false,
@@ -957,10 +970,10 @@ impl Application for App {
             Msg::Focus(false) => return iced::widget::focus_next(),
             Msg::Frame => (),
             Msg::CheckUpdates => {
-                if self.update_busy {
+                if self.update_busy || self.update_checking {
                     return Command::none();
                 }
-                self.update_busy = true;
+                self.update_checking = true;
                 self.update_release = None;
                 self.update_banner = None;
                 self.update_status = "Checking for updates…".into();
@@ -968,14 +981,14 @@ impl Application for App {
             }
             Msg::AutoCheckUpdates => {
                 // Never interrupt a manual check or an install in progress.
-                if self.update_busy {
+                if self.update_busy || self.update_checking {
                     return Command::none();
                 }
-                self.update_busy = true;
+                self.update_checking = true;
                 return check_updates(true);
             }
             Msg::UpdatesChecked(auto, result) => {
-                self.update_busy = false;
+                self.update_checking = false;
                 match result {
                     Ok(Some(release)) => {
                         self.update_status = format!("Version {} is available", release.version);
@@ -1007,7 +1020,7 @@ impl Application for App {
                 }
             }
             Msg::DownloadUpdate => {
-                if self.busy || self.installing_helper || self.update_busy {
+                if self.busy || self.installing_helper || self.update_busy || self.update_checking {
                     return Command::none();
                 }
                 if let Some(release) = self.update_release.clone() {
@@ -1361,13 +1374,12 @@ impl Application for App {
                     return Command::perform(
                         async move {
                             tokio::task::spawn_blocking(move || {
-                                let status =
-                                    std::process::Command::new(beaucold::tools::path("xdg-open"))
-                                        .arg(&path)
-                                        .status()
-                                        .map_err(|e| {
-                                            format!("Could not open {}: {e}", path.display())
-                                        })?;
+                                let status = beaucold::tools::command("xdg-open")
+                                    .arg(&path)
+                                    .status()
+                                    .map_err(|e| {
+                                        format!("Could not open {}: {e}", path.display())
+                                    })?;
                                 if status.success() {
                                     Ok(())
                                 } else {
@@ -1441,7 +1453,8 @@ impl Application for App {
                     let mut notifications = Vec::new();
                     let mut windows = Vec::new();
                     for id in fresh {
-                        let detail = format!("logind reports an active remote session for your account (session {id}).");
+                        let detail =
+                            format!("Someone is signed in to this computer remotely: {id}.");
                         self.alert(detail.clone(), Detector::Sessions);
                         self.log("remote_session", &detail);
                         if self.c.auto_alert_modal {
@@ -1728,6 +1741,7 @@ impl Application for App {
                                 let names: Vec<String> = others
                                     .iter()
                                     .map(|u| match u.uid {
+                                        _ if u.pid == 0 => format!("{} (no process ID)", u.program),
                                         Some(uid) => {
                                             format!("{} (pid {}, uid {uid})", u.program, u.pid)
                                         }
@@ -1840,8 +1854,15 @@ impl Application for App {
                 self.save();
             }
             Msg::Open(m) => self.open(Modal::Pass(m)),
-            Msg::Pass(s) => *self.pass = s,
-            Msg::Again(s) => *self.again = s,
+            // Wipe each previous value: assigning drops the old text unwiped.
+            Msg::Pass(s) => {
+                self.pass.zeroize();
+                *self.pass = s;
+            }
+            Msg::Again(s) => {
+                self.again.zeroize();
+                *self.again = s;
+            }
             Msg::FaceSettings => {
                 if !self.busy {
                     self.open(Modal::FaceSettings);
@@ -2032,7 +2053,10 @@ impl Application for App {
                 }
             }
             Msg::ChangePassword => self.open(Modal::ChangePassword),
-            Msg::CurrentPassword(value) => *self.current_password = value,
+            Msg::CurrentPassword(value) => {
+                self.current_password.zeroize();
+                *self.current_password = value;
+            }
             Msg::PasswordChanged(result) => {
                 self.busy = false;
                 match result {
@@ -2745,6 +2769,26 @@ mod tests {
         let _ = app.update(Msg::Simulate);
         let _ = app.update(Msg::AlertClosed(Err("no display".into())));
         assert!(app.alert_window_failed && matches!(app.modal, Some(Modal::Threat(..))));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_background_update_check_never_blocks_locking_or_quitting() {
+        let home = std::env::temp_dir().join(format!("sg-update-check-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let paths = AppPaths::from_home(home.clone());
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Monitor));
+        let _ = app.update(Msg::AutoCheckUpdates);
+        assert!(app.update_checking && !app.update_busy);
+        // The unlock sheet still answers (here: asking for the passphrase).
+        app.modal = Some(Modal::Pass(Mode::Decrypt));
+        let _ = app.update(Msg::Confirm);
+        assert_eq!(app.error, "Enter a passphrase.");
+        // A second check waits for the first; its result ends the check.
+        let _ = app.update(Msg::CheckUpdates);
+        assert!(app.update_status.is_empty() || !app.update_status.starts_with("Checking"));
+        let _ = app.update(Msg::UpdatesChecked(true, Ok(None)));
+        assert!(!app.update_checking);
         std::fs::remove_dir_all(home).unwrap();
     }
 

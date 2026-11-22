@@ -2,10 +2,7 @@
 //!
 //! GNOME's chooser comes from `zenity`; KDE's from `kdialog`. Both are run from
 //! the fixed system directories only (see `beaucold::tools`).
-use std::{
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{path::Path, process::Stdio};
 
 /// Ask the person to choose a folder, starting in `start`. `Ok(None)` when
 /// they cancel.
@@ -15,7 +12,7 @@ pub fn choose_folder(start: &Path) -> Result<Option<String>, String> {
     let mut start = start.as_os_str().to_owned();
     start.push("/");
     let mut command = if zenity.is_file() {
-        let mut c = Command::new(zenity);
+        let mut c = beaucold::tools::hardened(zenity);
         c.args([
             "--file-selection",
             "--directory",
@@ -28,7 +25,7 @@ pub fn choose_folder(start: &Path) -> Result<Option<String>, String> {
         });
         c
     } else if kdialog.is_file() {
-        let mut c = Command::new(kdialog);
+        let mut c = beaucold::tools::hardened(kdialog);
         c.arg("--getexistingdirectory")
             .arg(&start)
             .arg("--title")

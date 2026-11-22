@@ -445,11 +445,21 @@ const SCREENSHOT_CALLS: [&str; 2] = [
     "type='method_call',interface='org.gnome.Shell.Screenshot'",
 ];
 
-/// Whether a request should alert. The portal's GNOME backend passes each
-/// portal request on to GNOME Shell; that relay is the same screenshot,
-/// already reported when the program asked the portal.
-pub fn reportable_caller(program: &str) -> bool {
-    !program.starts_with("xdg-desktop-por")
+/// The desktop portal's backends, which pass portal requests on to GNOME Shell.
+const PORTAL_BACKENDS: [&str; 2] = [
+    "/usr/libexec/xdg-desktop-portal-gnome",
+    "/usr/libexec/xdg-desktop-portal-gtk",
+];
+
+/// Whether a request should alert. The portal's backend passes each portal
+/// request on to GNOME Shell's own screenshot service; that relay is the same
+/// screenshot, already reported when the program asked the portal. The relay
+/// is recognized by its program file (`exe`, a link in `/proc`), never by its
+/// process name, which any program can set to anything.
+pub fn reportable_caller(exe: Option<&Path>, interface: Option<&str>) -> bool {
+    let relay = interface == Some("org.gnome.Shell.Screenshot")
+        && exe.is_some_and(|exe| PORTAL_BACKENDS.iter().any(|b| exe == Path::new(b)));
+    !relay
 }
 
 /// Watch the session bus for programs asking GNOME for a screenshot, until
@@ -497,7 +507,9 @@ pub async fn watch_dbus(send: impl Fn(Event)) {
             Some(pid) => program(pid),
             None => ("A program".into(), None),
         };
-        if pid == Some(std::process::id()) || !reportable_caller(&program) {
+        let exe = pid.and_then(|pid| fs::read_link(format!("/proc/{pid}/exe")).ok());
+        let interface = header.interface().map(|i| i.as_str());
+        if pid == Some(std::process::id()) || !reportable_caller(exe.as_deref(), interface) {
             continue;
         }
         send(Event::Shot(Shot {
@@ -820,9 +832,24 @@ mod tests {
 
     #[test]
     fn the_portal_relay_is_not_a_second_screenshot() {
-        assert!(!reportable_caller("xdg-desktop-por"));
-        assert!(reportable_caller("python3"));
-        assert!(reportable_caller("gnome-screenshot"));
+        let shell = Some("org.gnome.Shell.Screenshot");
+        let portal = Path::new("/usr/libexec/xdg-desktop-portal-gnome");
+        assert!(!reportable_caller(Some(portal), shell));
+        // A program that renamed itself is still a different program file.
+        assert!(reportable_caller(
+            Some(Path::new("/tmp/xdg-desktop-portal-gnome")),
+            shell
+        ));
+        assert!(reportable_caller(
+            Some(Path::new("/usr/bin/python3")),
+            shell
+        ));
+        assert!(reportable_caller(None, shell));
+        // Only its relay to GNOME Shell is skipped, not portal calls it makes.
+        assert!(reportable_caller(
+            Some(portal),
+            Some("org.freedesktop.portal.Screenshot")
+        ));
         for rule in SCREENSHOT_CALLS {
             assert!(zbus::MatchRule::try_from(rule).is_ok(), "{rule}");
         }

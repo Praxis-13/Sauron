@@ -76,6 +76,56 @@ fn marker(p: &AppPaths) -> PathBuf {
     p.face_dir.join("enrolled")
 }
 
+/// Failed face checks in a row before face unlock pauses. There is no
+/// liveness test, so this is what limits someone trying photos at your desk.
+pub const MAX_FAILURES: u32 = 5;
+pub const PAUSED: &str = "Face unlock is paused after 5 failed tries. Unlock with your folder password once to turn it back on.";
+
+/// The count of failed face checks in a row, kept on disk so quitting and
+/// restarting BeauCold doesn't reset it.
+fn failures_file(p: &AppPaths) -> PathBuf {
+    p.face_dir.join("failures")
+}
+
+fn failures(p: &AppPaths) -> u32 {
+    match fs::read_to_string(failures_file(p)) {
+        Ok(text) => text.trim().parse().unwrap_or(MAX_FAILURES),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        // Can't tell: stay paused rather than allow unlimited tries.
+        Err(_) => MAX_FAILURES,
+    }
+}
+
+fn set_failures(p: &AppPaths, n: u32) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&p.face_dir)
+        .map_err(err)?;
+    let temporary = p.face_dir.join(format!(".failures-{}", unique()));
+    let mut file = private_file(&temporary)?;
+    file.write_all(n.to_string().as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(err)?;
+    fs::rename(&temporary, failures_file(p)).map_err(err)
+}
+
+/// Your folder password was used: face unlock may be tried again.
+pub fn reset_failures(p: &AppPaths) {
+    let _ = fs::remove_file(failures_file(p));
+}
+
+/// A camera that is off or hidden isn't a failed face check.
+fn camera_problem(e: &str) -> bool {
+    [
+        session::CAMERA_OFF,
+        session::CAMERA_SILENT,
+        session::CAMERA_HIDDEN,
+        session::CAMERA_STILL_HIDDEN,
+    ]
+    .contains(&e)
+}
+
 pub fn enrolled(p: &AppPaths) -> bool {
     marker(p).is_file() || legacy_profile(p).is_file()
 }
@@ -350,6 +400,17 @@ fn keyring_read(p: &AppPaths) -> Result<Zeroizing<String>> {
         })
 }
 
+/// Whether a password is saved, under the current or the pre-rename key.
+fn keyring_saved(p: &AppPaths) -> Result<()> {
+    match keyring::saved(vault_key(p)?) {
+        Err(e) if e == keyring::NOT_SET_UP => match legacy_vault_key(p) {
+            Some(old) if keyring::saved(&old).is_ok() => Ok(()),
+            _ => Err(e),
+        },
+        other => other,
+    }
+}
+
 fn keyring_forget(p: &AppPaths) -> Result<()> {
     keyring::forget(vault_key(p)?)?;
     if let Some(old) = legacy_vault_key(p) {
@@ -401,17 +462,42 @@ pub fn unlock(p: &AppPaths, audit: Option<&AuditLogger>) -> Result<VaultOutcome>
 
 pub fn unlock_with(p: &AppPaths, audit: Option<&AuditLogger>, eyes: &Eyes) -> Result<VaultOutcome> {
     let _lock = operation_lock(p)?;
+    if failures(p) >= MAX_FAILURES {
+        return Err(PAUSED.into());
+    }
     let dirs = directories(p)?;
     let bound = binding(p, &dirs)?;
-    // Check a password is saved before asking anyone to look at the camera.
-    let value = keyring_read(p).map_err(|e| {
+    let not_saved = |e: String| {
         if e == keyring::NOT_SET_UP {
             PASSWORD_NOT_SAVED.to_string()
         } else {
             e
         }
-    })?;
-    (eyes.verify)(p, &reference(p)?)?;
+    };
+    // Check a password is saved before asking anyone to look at the camera,
+    // but read it only once the face matched.
+    keyring_saved(p).map_err(not_saved)?;
+    if let Err(e) = (eyes.verify)(p, &reference(p)?) {
+        if camera_problem(&e) {
+            return Err(e);
+        }
+        let n = failures(p).saturating_add(1);
+        let recorded = set_failures(p, n);
+        if let Some(logger) = audit {
+            let _ = logger.log_event(
+                "FACE_UNLOCK_FAILED",
+                &format!("Face check failed ({n} in a row): {e}"),
+            );
+        }
+        recorded?;
+        return Err(if n >= MAX_FAILURES {
+            format!("{e} {PAUSED}")
+        } else {
+            e
+        });
+    }
+    reset_failures(p);
+    let value = keyring_read(p).map_err(not_saved)?;
     let (saved, pass) = value
         .split_once('\n')
         .ok_or("Set up face unlock again in Settings.")?;

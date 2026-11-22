@@ -1,7 +1,6 @@
-//! Observe logind's remote user sessions for the current account.
+//! Observe logind's remote login sessions on this computer, for any account.
 use std::{
     collections::BTreeSet,
-    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -10,7 +9,7 @@ use std::{
 };
 
 fn loginctl(args: &[&str]) -> Result<String, ()> {
-    let output = Command::new(beaucold::tools::path("loginctl"))
+    let output = beaucold::tools::command("loginctl")
         .args(args)
         .output()
         .map_err(|_| ())?;
@@ -20,50 +19,78 @@ fn loginctl(args: &[&str]) -> Result<String, ()> {
     String::from_utf8(output.stdout).map_err(|_| ())
 }
 
+/// Every active remote login on this computer, to any account: an
+/// administrator signing in over SSH as root or as themselves counts too.
+/// Each is described in words, which also identify it between snapshots.
 fn snapshot() -> Result<BTreeSet<String>, ()> {
-    let uid = unsafe { libc::getuid() }.to_string();
-    let ids = loginctl(&["show-user", &uid, "--property=Sessions", "--value"])?;
+    let own = unsafe { libc::getuid() }.to_string();
+    let list = loginctl(&["list-sessions", "--no-legend"])?;
     let mut sessions = BTreeSet::new();
-    for id in ids.split_whitespace() {
-        let properties = loginctl(&[
+    for id in list
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+    {
+        // A session can end between the list and this question: skip it.
+        let Ok(properties) = loginctl(&[
             "show-session",
+            "-p",
+            "Id",
             "-p",
             "User",
             "-p",
+            "Name",
+            "-p",
             "Remote",
+            "-p",
+            "RemoteHost",
             "-p",
             "Class",
             "-p",
             "State",
-            "-p",
-            "Id",
             "--",
             id,
-        ])?;
-        if remote_user(&properties, &uid, id)? {
-            sessions.insert(id.to_owned());
-        }
+        ]) else {
+            continue;
+        };
+        sessions.extend(remote_session(&properties, &own, id));
     }
     Ok(sessions)
 }
 
-fn remote_user(properties: &str, uid: &str, id: &str) -> Result<bool, ()> {
+/// Words for a remote login, or `None` for anything else.
+fn remote_session(properties: &str, own_uid: &str, id: &str) -> Option<String> {
     let get = |key| {
         properties
             .lines()
             .filter_map(|line| line.split_once('='))
             .find(|(name, _)| *name == key)
             .map(|(_, value)| value)
-            .ok_or(())
     };
-    Ok(get("Id")? == id
-        && get("User")? == uid
+    let remote = get("Id")? == id
         && get("Remote")? == "yes"
         && matches!(
             get("Class")?,
             "user" | "user-early" | "user-light" | "user-early-light"
         )
-        && matches!(get("State")?, "active" | "online"))
+        && matches!(get("State")?, "active" | "online");
+    if !remote {
+        return None;
+    }
+    let uid = get("User")?;
+    let clean = |s: &str| -> String { s.chars().filter(|c| !c.is_control()).take(64).collect() };
+    let who = if uid == own_uid {
+        "your account".to_string()
+    } else {
+        format!(
+            "{} (uid {uid})",
+            clean(get("Name").unwrap_or("another account"))
+        )
+    };
+    let from = get("RemoteHost")
+        .filter(|h| !h.is_empty())
+        .map(|h| format!(" from {}", clean(h)))
+        .unwrap_or_default();
+    Some(format!("{who}{from}, session {}", clean(id)))
 }
 
 /// Logind keeps one file per session in this folder; watching it tells
@@ -262,18 +289,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remote_flag_account_and_session_class_are_required() {
-        let record = "Id=c1\nUser=1000\nClass=user\nState=online\nRemote=yes\nTTY=pts/4";
-        assert_eq!(remote_user(record, "1000", "c1"), Ok(true));
-        assert_eq!(remote_user(record, "1001", "c1"), Ok(false));
+    fn any_accounts_remote_login_counts() {
+        let record =
+            "Id=c1\nUser=1000\nName=me\nClass=user\nState=online\nRemote=yes\nRemoteHost=10.1.2.3";
+        assert_eq!(
+            remote_session(record, "1000", "c1").as_deref(),
+            Some("your account from 10.1.2.3, session c1")
+        );
+        // An administrator signing in as root is reported, by name.
+        let root = record
+            .replace("User=1000", "User=0")
+            .replace("Name=me", "Name=root");
+        assert_eq!(
+            remote_session(&root, "1000", "c1").as_deref(),
+            Some("root (uid 0) from 10.1.2.3, session c1")
+        );
         for (from, to) in [
             ("Remote=yes", "Remote=no"),
             ("online", "closing"),
             ("Class=user", "Class=greeter"),
+            ("Id=c1", "Id=c2"),
         ] {
             assert_eq!(
-                remote_user(&record.replace(from, to), "1000", "c1"),
-                Ok(false)
+                remote_session(&record.replace(from, to), "1000", "c1"),
+                None
             );
         }
     }
