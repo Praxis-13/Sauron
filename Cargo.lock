@@ -296,13 +296,14 @@ checksum = "8c3c1a368f70d6cf7302d78f8f7093da241fb8e8807c05cc9e51a125895a6d5b"
 
 [[package]]
 name = "beaucold"
-version = "0.5.1-alpha"
+version = "0.5.3-alpha"
 dependencies = [
  "aes",
  "cbc",
  "chrono",
  "ed25519-dalek",
  "hkdf",
+ "hmac",
  "iced",
  "image",
  "libc",

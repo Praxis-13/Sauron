@@ -92,8 +92,9 @@ fn config_load_missing_returns_normal_defaults() {
     assert_eq!(cfg.preset, SecurityPreset::Normal);
     assert_eq!(cfg.theme, ThemeMode::System);
     assert!(cfg.watch_vnc);
-    assert!(!cfg.watch_ssh);
-    assert!(!cfg.watch_rdp);
+    // SSH and RDP are watched from the start, like every connection.
+    assert!(cfg.watch_ssh);
+    assert!(cfg.watch_rdp);
     assert!(cfg.auto_alert_modal);
     assert!(cfg.encrypt_dirs.is_empty());
     assert!(!paths.config_dir.exists());
@@ -226,7 +227,7 @@ fn config_presets_and_sync_from_toggles() {
     assert_eq!(cfg.preset, SecurityPreset::Normal);
 
     cfg.apply_preset(SecurityPreset::Relaxed);
-    assert!(cfg.watch_vnc && !cfg.watch_ssh && !cfg.watch_rdp);
+    assert!(cfg.watch_vnc && cfg.watch_ssh && cfg.watch_rdp);
     assert!(!cfg.auto_alert_modal);
     cfg.sync_preset_from_toggles();
     assert_eq!(cfg.preset, SecurityPreset::Relaxed);
@@ -731,8 +732,9 @@ encrypt_dirs=/tmp/keep_one;/tmp/keep_two
     assert_eq!(cfg2.theme, ThemeMode::Light);
     assert!(cfg2.watch_vnc);
     assert!(cfg2.watch_ssh);
-    assert!(!cfg2.watch_rdp);
-    assert_eq!(cfg2.preset, SecurityPreset::Custom);
+    // RDP is on by default too, so these settings are Normal's.
+    assert!(cfg2.watch_rdp);
+    assert_eq!(cfg2.preset, SecurityPreset::Normal);
     assert_eq!(
         cfg2.encrypt_dirs,
         vec![

@@ -1,6 +1,6 @@
 [package]
 name = "beaucold"
-version = "0.5.1-alpha"
+version = "0.5.3-alpha"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"
@@ -35,6 +35,9 @@ zbus = { version = "=4.4.0", default-features = false, features = ["tokio"] }
 # D-Bus encrypted. All already used by secret-service; no new crates.
 num-bigint = "=0.4.8"
 hkdf = "=0.12.4"
+# Tags each line of the encrypted detailed log (manik.txt). Already used by
+# hkdf, so it adds no new crates.
+hmac = "=0.12.1"
 aes = "=0.8.4"
 cbc = { version = "=0.1.2", features = ["block-padding", "alloc"] }
 serde = "1"

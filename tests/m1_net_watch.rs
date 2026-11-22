@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use beaucold::config::Config;
-use beaucold::net_watch::{Peer, Watch};
+use beaucold::net_watch::Watch;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -84,7 +84,7 @@ fn write_proc(path: &Path, rows: &[String]) {
 }
 
 #[test]
-fn net_watch_warns_only_after_connection_is_established() {
+fn net_watch_reports_every_state_but_listening() {
     let tmp = TestDir::new("states");
     let (tcp, tcp6, log) = tmp.fixtures();
     let cfg = Config::default();
@@ -112,20 +112,24 @@ fn net_watch_warns_only_after_connection_is_established() {
         ],
     );
 
+    // Like the shell monitor (ss -tn): every state but listening, so a
+    // connection that is opening or has just ended is still reported.
     let ev = watch.poll_paths(&cfg, &tcp, &tcp6, &log, t0);
+    let mut found: Vec<(u16, u16)> = ev.iter().map(|p| (p.local, p.remote)).collect();
+    found.sort();
     assert_eq!(
-        ev,
-        vec![Peer {
-            protocol: "VNC",
-            ip: IpAddr::V4(rip1),
-            remote: 41001,
-            local_ip: IpAddr::V4(lip),
-            local: 5900,
-            outbound: false,
-        },]
+        found,
+        vec![
+            (5900, 41001),
+            (5901, 41003),
+            (5902, 41004),
+            (5903, 41005),
+            (5911, 41002)
+        ]
     );
 
-    // Transition rip2 from SYN_RECV (03) -> ESTABLISHED (01) must alert once
+    // A connection moving from SYN_RECV (03) to ESTABLISHED (01) was
+    // already reported: no second alert.
     write_proc(
         &tcp,
         &[
@@ -134,8 +138,9 @@ fn net_watch_warns_only_after_connection_is_established() {
         ],
     );
     let ev2 = watch.poll_paths(&cfg, &tcp, &tcp6, &log, t0 + Duration::from_millis(500));
-    assert_eq!(ev2.len(), 1);
-    assert_eq!(ev2[0].ip, IpAddr::V4(rip2));
+    assert!(ev2.is_empty());
+    // The others ended.
+    assert_eq!(watch.closed.len(), 3);
 }
 
 #[test]
@@ -159,22 +164,22 @@ fn net_watch_port_boundaries_and_detector_toggles() {
 
     let t0 = Instant::now();
 
-    // Default config: VNC only
+    // VNC only
     let mut watch_vnc_only = Watch::default();
-    let cfg_default = Config::default();
+    let cfg_default = Config {
+        watch_ssh: false,
+        watch_rdp: false,
+        ..Config::default()
+    };
     let ev = watch_vnc_only.poll_paths(&cfg_default, &tcp, &tcp6, &log, t0);
     assert_eq!(ev.len(), 2);
     assert_eq!(ev[0].local, 5900);
     assert_eq!(ev[1].local, 5999);
     assert_eq!(ev[1].remote, 55555);
 
-    // Strict config: VNC + SSH + RDP
+    // The default: VNC + SSH + RDP
     let mut watch_strict = Watch::default();
-    let cfg_strict = Config {
-        watch_ssh: true,
-        watch_rdp: true,
-        ..Config::default()
-    };
+    let cfg_strict = Config::default();
     let ev_all = watch_strict.poll_paths(&cfg_strict, &tcp, &tcp6, &log, t0);
     let protos: Vec<(&str, u16)> = ev_all.iter().map(|p| (p.protocol, p.local)).collect();
     assert_eq!(

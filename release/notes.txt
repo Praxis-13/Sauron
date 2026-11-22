@@ -1,8 +1,13 @@
-# User-facing "What's new" lines for BeauCold 0.5.1-alpha.
+# User-facing "What's new" lines for BeauCold 0.5.3-alpha.
 # Blank lines and "#" comments are ignored; see MAINTAINERS.md for details.
 
-- New app icon, Community Orbit: BeauCold is now a community campus tool for 1337, maintained by the Praxis Project Incubator Club
-- BeauCold shows its icon for its own program in the Files app too, and puts it back by itself after updates
-- Only one BeauCold runs at a time: opening it again brings the running window to the front instead of starting a second copy
-- Signing in no longer starts a second copy when BeauCold is already running
-- Updates restart cleanly: the new version waits for the old one to close before taking over
+- Detailed logs: BeauCold now keeps a detailed record of what happened on your post, so you can see and understand exactly what went on, when, and which program, account or address was involved
+- Open the detailed log from Settings with your folder password or face unlock, and read every entry in full in your text editor
+- Remote logins that last only a moment, such as quick automated SSH logins, are now caught and reported, even when they are already over
+- New "Logs for a bug report" button in Settings: saves BeauCold's version, system details and activity to one file and opens it, ready to check and share
+- Quitting BeauCold no longer gets stuck
+- SSH and RDP are now watched by default, in every security level
+- New ports watched in both directions: 42 ftpkg (4242), CRC (1337, except routine 42 telemetry) and AnyDesk (6568), alongside SSH, VNC, RDP, AnyDesk and RustDesk
+- Connections that only last a moment are caught too, and closed connections are recorded
+- x11vnc: failed passwords and viewers leaving are now reported, not only new viewers
+- Other accounts on your computer: anyone else's shell on a terminal, or anyone else running screenshot, input, tracing or network capture tools (scrot, xdotool, strace, gdb, tcpdump and more), is reported with the exact command they ran

@@ -726,3 +726,41 @@ fn secrets_live_in_beaucolds_own_keyring_locked_between_uses() {
     let (own_locked, _, in_login, _) = keyring_state(vault);
     assert!(own_locked && in_login == 0);
 }
+
+#[test]
+#[ignore = "requires a disposable GNOME Keyring session"]
+fn the_detailed_log_key_lives_in_the_real_keyring() {
+    let test_home =
+        std::env::var_os("SCREENGUARD_TEST_KEYRING_HOME").expect("use disposable session");
+    assert_eq!(std::env::var_os("HOME").as_ref(), Some(&test_home));
+    let home = std::path::PathBuf::from(test_home).join("manik");
+    fs::create_dir_all(&home).unwrap();
+    let p = AppPaths::from_home(home);
+    let (mut writer, note) = vault::log::open(&p).unwrap();
+    assert!(note.is_none());
+    writer
+        .write("remote_login", "bocal signed in from 10.23.1.3")
+        .unwrap();
+    drop(writer);
+    // The next run finds the same key in the keyring.
+    let (mut writer, note) = vault::log::open(&p).unwrap();
+    assert!(note.is_none());
+    writer.write("screenshot", "xwd took a picture").unwrap();
+    drop(writer);
+    let report = vault::log::show(&p, "").unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(report.entries.len(), 2);
+    // Edited on disk: the viewer says so.
+    let file = p.data_dir.join(beaucold::manik::FILE);
+    let text = fs::read_to_string(&file).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let kept: String = lines
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != 1)
+        .map(|(_, l)| format!("{l}\n"))
+        .collect();
+    fs::write(&file, kept).unwrap();
+    let report = vault::log::show(&p, "").unwrap();
+    assert!(!report.problems.is_empty());
+}

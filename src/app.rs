@@ -34,11 +34,18 @@ pub enum Switch {
     Screenshots,
     Devices,
 }
+/// The detailed log's writer, shared so messages can carry it.
+pub type LogWriter = std::sync::Arc<std::sync::Mutex<beaucold::manik::Writer>>;
+
 #[derive(Clone)]
 pub enum Msg {
     Tab(Tab),
     Tick,
     Sessions(u64, Result<BTreeSet<String>, ()>),
+    /// A login recorded in /var/log/wtmp, maybe already over.
+    Login(beaucold::logins::Login),
+    /// Another account on a terminal, or running a watching tool.
+    Foreign(beaucold::foreign::Activity),
     Processes(u64, Result<Scan, ()>),
     VncLog(String),
     Frame,
@@ -123,6 +130,10 @@ pub enum Msg {
     Network {
         previous: [bool; 2],
         peers: Vec<Peer>,
+        /// Connections that ended since the last check.
+        closed: Vec<Peer>,
+        /// x11vnc log lines about viewers and passwords.
+        vnc_events: Vec<String>,
     },
     /// The alert window closed: whether to show the activity feed, or why it
     /// could not open.
@@ -140,6 +151,21 @@ pub enum Msg {
     /// An unencrypted face profile from an earlier version was moved into
     /// the keyring (true), there was none (false), or moving it failed.
     ProfileSecured(Result<bool, String>),
+    /// The detailed log (manik.txt) is ready to write, with a note to record.
+    LogOpened(Result<(LogWriter, Option<String>), String>),
+    /// Try opening the detailed log again (the keyring was locked).
+    LogRetry,
+    /// Settings: show the detailed log.
+    ShowLog,
+    /// Open the detailed log with face unlock instead of the password.
+    LogFace,
+    /// Settings: save the app's logs for a bug report.
+    BugReport,
+    BugReportSaved(Result<PathBuf, String>),
+    /// Open the detailed log, in full, in the text editor.
+    LogInEditor,
+    LogOpenedInEditor(Result<(), String>),
+    LogShown(Result<beaucold::manik::Report, String>),
     /// Ask to restore every folder and reset the vault.
     RemoveAllPrompt,
     /// Ask to erase all encrypted storage (forgotten password).
@@ -172,6 +198,8 @@ enum FaceCheck {
     Unlock,
     Enroll,
     Enable,
+    /// Confirming it's you, to open the detailed log.
+    Confirm,
 }
 
 enum Modal {
@@ -180,9 +208,13 @@ enum Modal {
     RemoveEncryption(PathBuf),
     /// Deleting the unencrypted copy of a folder kept from setup.
     DeleteBackup(PathBuf),
+    /// The detailed log: asks for the folder password, then shows it.
+    DetailedLog,
     ChangePassword,
     Threat(Peer, String),
     Session(String),
+    /// Another account on a terminal, or running a watching tool.
+    Foreign(String),
     Program(String),
     /// A program took a picture of the screen.
     Screenshot(String),
@@ -207,6 +239,21 @@ pub struct App {
     sessions: BTreeSet<String>,
     session_generation: u64,
     sessions_unavailable: bool,
+    /// Remote logins just alerted, by where they came from, so the session
+    /// list and the login record don't both alert for one login.
+    recent_logins: Vec<(String, Instant)>,
+    /// This account's user name, as login records show it.
+    user_name: String,
+    /// The detailed log, once its key is out of the keyring.
+    detailed_log: Option<LogWriter>,
+    /// Entries waiting for the detailed log to open (at most 1000).
+    log_queue: Vec<(String, String)>,
+    /// Opening the detailed log is under way.
+    log_opening: bool,
+    /// What Settings says about the detailed log.
+    log_status: String,
+    /// The detailed log, read back for the viewer.
+    log_report: Option<beaucold::manik::Report>,
     sharers: BTreeSet<Sharer>,
     process_generation: u64,
     processes_unavailable: bool,
@@ -364,6 +411,27 @@ fn notify(notifications: Vec<String>) -> Command<Msg> {
 }
 
 impl App {
+    /// Whether a remote login from the same place was alerted in the last
+    /// 15 seconds (by the session list or the login record); records it if
+    /// not. `words` is either description; both name the place as "from X".
+    fn already_reported(&mut self, words: &str) -> bool {
+        let Some(place) = words
+            .split_once(" from ")
+            .map(|(_, rest)| rest.split([',', ' ']).next().unwrap_or("").to_owned())
+            .filter(|p| !p.is_empty())
+        else {
+            return false;
+        };
+        let now = Instant::now();
+        self.recent_logins
+            .retain(|(_, at)| now.duration_since(*at) < Duration::from_secs(15));
+        if self.recent_logins.iter().any(|(p, _)| *p == place) {
+            return true;
+        }
+        self.recent_logins.push((place, now));
+        false
+    }
+
     fn appearance(&self) -> ThemeMode {
         if self.c.theme == ThemeMode::System {
             self.system_theme
@@ -375,6 +443,39 @@ impl App {
         if let Err(e) = self.audit.log_event(event, detail) {
             self.notice = format!("Audit log: {e}");
         }
+        self.record(event, detail);
+    }
+    /// Add an entry to the detailed log, or keep it until the log opens.
+    fn record(&mut self, kind: &str, detail: &str) {
+        let Some(writer) = &self.detailed_log else {
+            if self.log_queue.len() < 1000 {
+                self.log_queue.push((kind.to_owned(), detail.to_owned()));
+            }
+            return;
+        };
+        let written = writer
+            .lock()
+            .map_err(|_| "busy".to_string())
+            .and_then(|mut w| w.write(kind, detail).map_err(|e| e.to_string()));
+        if let Err(e) = written {
+            self.log_status = format!("Couldn't write the last entry: {e}");
+        }
+    }
+    /// Open the detailed log in the background.
+    fn open_log(&mut self) -> Command<Msg> {
+        if self.detailed_log.is_some() || self.log_opening {
+            return Command::none();
+        }
+        self.log_opening = true;
+        let paths = self.p.clone();
+        Command::perform(
+            off_runtime_result("detailed log", move || {
+                beaucold::vault::log::open(&paths).map(|(writer, note)| {
+                    (std::sync::Arc::new(std::sync::Mutex::new(writer)), note)
+                })
+            }),
+            Msg::LogOpened,
+        )
     }
     fn entry(&mut self, msg: String) {
         self.push_feed(msg, false);
@@ -390,6 +491,7 @@ impl App {
     }
     /// Record a sign of being watched: feed, status orb and the detector tile.
     fn alert(&mut self, detail: String, detector: Detector) {
+        self.record("alert", &detail);
         self.push_feed(detail.clone(), true);
         self.unseen += 1;
         self.last_alert = Some(detail);
@@ -454,6 +556,7 @@ impl App {
             m,
             Some(Modal::FaceSettings | Modal::FaceSetup(Setup::Enroll | Setup::Password))
         ) || matches!(m, Some(Modal::Pass(mode)) if mode.decrypting())
+            || matches!(m, Some(Modal::DetailedLog))
     }
     /// The setup step after `step`, skipping what is already done.
     fn setup_after(&self, step: Setup) -> Setup {
@@ -487,6 +590,7 @@ impl App {
             Some(
                 Modal::Threat(..)
                     | Modal::Session(_)
+                    | Modal::Foreign(_)
                     | Modal::Program(_)
                     | Modal::Screenshot(_)
                     | Modal::Device(..)
@@ -534,6 +638,10 @@ impl App {
                 )
             }
             Modal::Session(detail) => ("Someone signed in remotely".into(), detail.clone()),
+            Modal::Foreign(detail) => (
+                "Someone else is active on your computer".into(),
+                detail.clone(),
+            ),
             Modal::Program(detail) => (
                 "Someone may be able to see your screen".into(),
                 detail.clone(),
@@ -618,7 +726,10 @@ impl App {
             || (self.tab == Tab::Monitor && self.active())
     }
     fn open(&mut self, m: Modal) {
-        if matches!(m, Modal::FaceSettings | Modal::FaceSetup(_)) {
+        if matches!(
+            m,
+            Modal::FaceSettings | Modal::FaceSetup(_) | Modal::DetailedLog
+        ) {
             self.face_enrolled = vault::face::enrolled(&self.p);
         }
         if Self::uses_camera(Some(&m)) {
@@ -784,6 +895,13 @@ impl Application for App {
             sessions: BTreeSet::new(),
             session_generation: 0,
             sessions_unavailable: false,
+            recent_logins: Vec::new(),
+            user_name: beaucold::logins::own_user(),
+            detailed_log: None,
+            log_queue: Vec::new(),
+            log_opening: false,
+            log_status: "Opening…".into(),
+            log_report: None,
             sharers: BTreeSet::new(),
             process_generation: 0,
             processes_unavailable: false,
@@ -839,6 +957,8 @@ impl Application for App {
         // the keyring and wipe the file.
         let paths = app.p.clone();
         let secure_job = move || vault::face::secure_legacy_profile(&paths);
+        // Plain-text copies of the detailed log left by a crash.
+        beaucold::vault::log::remove_exports();
         let secure = Command::perform(
             off_runtime_result("face profile", secure_job),
             Msg::ProfileSecured,
@@ -868,16 +988,31 @@ impl Application for App {
     }
     fn subscription(&self) -> Subscription<Msg> {
         Subscription::batch([
-            // Another launch of BeauCold asking this copy to show itself.
+            // The keyring was locked when the detailed log tried to open.
+            if self.detailed_log.is_none()
+                && !self.log_opening
+                && self.log_status.starts_with("Waiting")
+            {
+                iced::time::every(Duration::from_secs(60)).map(|_| Msg::LogRetry)
+            } else {
+                Subscription::none()
+            },
+            // Another launch of BeauCold asking this copy to show itself. The
+            // wait never ends on its own, so it runs on its own thread: on
+            // Tokio's blocking pool it would hold up quitting forever.
             iced::subscription::unfold("other copies", (), |()| async {
-                match tokio::task::spawn_blocking(beaucold::instance::wait_for_show).await {
+                match off_runtime("other copies", beaucold::instance::wait_for_show).await {
                     Ok(Some(())) => (Msg::ShowWindow, ()),
                     // Not listening: never produce anything.
                     _ => std::future::pending().await,
                 }
             }),
             if self.c.monitoring && self.c.watch_sessions {
-                session_watch(self.session_generation)
+                Subscription::batch([
+                    session_watch(self.session_generation),
+                    login_watch(self.user_name.clone()),
+                    foreign_watch(),
+                ])
             } else {
                 Subscription::none()
             },
@@ -1263,6 +1398,12 @@ impl Application for App {
             }
             Msg::Quit => {
                 if !self.update_busy && !self.busy {
+                    // Plain-text copies of the detailed log don't outlive BeauCold.
+                    beaucold::vault::log::remove_exports();
+                    self.log(
+                        "monitor_stopped",
+                        "BeauCold stopped; monitoring ends until it starts again.",
+                    );
                     return iced::window::close(iced::window::Id::MAIN);
                 }
             }
@@ -1470,6 +1611,9 @@ impl Application for App {
                     let mut notifications = Vec::new();
                     let mut windows = Vec::new();
                     for id in fresh {
+                        if self.already_reported(&id) {
+                            continue;
+                        }
                         let detail =
                             format!("Someone is signed in to this computer remotely: {id}.");
                         self.alert(detail.clone(), Detector::Sessions);
@@ -1483,6 +1627,45 @@ impl Application for App {
                     }
                     windows.push(notify(notifications));
                     return Command::batch(windows);
+                }
+            }
+            Msg::Foreign(activity) => {
+                if !self.c.monitoring || !self.c.watch_sessions {
+                    return Command::none();
+                }
+                // The log keeps the whole command; the alert a readable one.
+                self.log("foreign_activity", &activity.record());
+                let detail = activity.summary();
+                self.alert(detail.clone(), Detector::Sessions);
+                if self.c.auto_alert_modal {
+                    let mut commands = Vec::new();
+                    if !self.focused {
+                        commands.push(notify(vec![detail.clone()]));
+                    }
+                    commands.push(self.raise(Modal::Foreign(detail)));
+                    return Command::batch(commands);
+                }
+            }
+            Msg::Login(login) => {
+                if !self.c.monitoring || !self.c.watch_sessions {
+                    return Command::none();
+                }
+                let words = login.describe(&self.user_name);
+                self.log("remote_login", &words);
+                if self.already_reported(&words) {
+                    return Command::none();
+                }
+                let detail = format!(
+                    "{words}. It's in the computer's login records, even if it already ended."
+                );
+                self.alert(detail.clone(), Detector::Sessions);
+                if self.c.auto_alert_modal {
+                    let mut commands = Vec::new();
+                    if !self.focused {
+                        commands.push(notify(vec![detail.clone()]));
+                    }
+                    commands.push(self.raise(Modal::Session(detail)));
+                    return Command::batch(commands);
                 }
             }
             Msg::Processes(generation, result) => {
@@ -1581,7 +1764,12 @@ impl Application for App {
                     self.last_check = Some(Instant::now());
                 }
             }
-            Msg::Network { previous, peers } => {
+            Msg::Network {
+                previous,
+                peers,
+                closed,
+                vnc_events,
+            } => {
                 if !self.c.monitoring || !self.tcp_enabled() {
                     return Command::none();
                 }
@@ -1601,6 +1789,26 @@ impl Application for App {
                 }
                 let mut notifications = Vec::new();
                 let mut windows = Vec::new();
+                for peer in closed {
+                    self.log("connection_closed", &format!("Closed: {}", peer.detail()));
+                }
+                for line in vnc_events {
+                    // A viewer connecting is already reported with its
+                    // connection; failed passwords and departures are new.
+                    if line.contains("Got connection from client") {
+                        self.log("x11vnc", &line);
+                        continue;
+                    }
+                    let detail = format!("x11vnc screen sharing activity: {line}");
+                    self.alert(detail.clone(), Detector::Vnc);
+                    self.log("x11vnc", &line);
+                    if !self.focused && self.c.auto_alert_modal {
+                        notifications.push(detail.clone());
+                    }
+                    if self.c.auto_alert_modal {
+                        windows.push(self.raise(Modal::Program(detail)));
+                    }
+                }
                 for peer in peers {
                     let time = chrono::Local::now().format("%F  %T").to_string();
                     let mut detail = peer.detail();
@@ -1908,19 +2116,168 @@ impl Application for App {
                     return self.setup_step(next);
                 }
             }
-            Msg::ProfileSecured(result) => match result {
-                Ok(false) => (),
-                Ok(true) => {
-                    let note = "Your face profile was moved into the encrypted keyring and the old unencrypted file was wiped.";
-                    self.entry(note.into());
-                    self.log("face_profile_secured", note);
+            Msg::ProfileSecured(result) => {
+                match result {
+                    Ok(false) => (),
+                    Ok(true) => {
+                        let note = "Your face profile was moved into the encrypted keyring and the old unencrypted file was wiped.";
+                        self.entry(note.into());
+                        self.log("face_profile_secured", note);
+                    }
+                    Err(e) => {
+                        let note = format!("Your face profile is still in its old unencrypted file: {e} BeauCold tries again next time it starts.");
+                        self.entry(note.clone());
+                        self.log("face_profile_secured", &note);
+                    }
                 }
-                Err(e) => {
-                    let note = format!("Your face profile is still in its old unencrypted file: {e} BeauCold tries again next time it starts.");
-                    self.entry(note.clone());
-                    self.log("face_profile_secured", &note);
+                // One keyring job at a time: the detailed log's key next.
+                return self.open_log();
+            }
+            Msg::LogOpened(result) => {
+                self.log_opening = false;
+                match result {
+                    Ok((writer, note)) => {
+                        self.detailed_log = Some(writer);
+                        self.log_status = "Recording.".into();
+                        self.record(
+                            "detailed_log",
+                            "BeauCold started; this run's entries follow.",
+                        );
+                        for (kind, detail) in std::mem::take(&mut self.log_queue) {
+                            self.record(&kind, &detail);
+                        }
+                        if let Some(note) = note {
+                            self.entry(note.clone());
+                            self.log("detailed_log", &note);
+                        }
+                    }
+                    Err(e) => {
+                        self.log_status = format!(
+                            "Waiting for the keyring ({e}). Events are kept until it opens."
+                        );
+                    }
                 }
+            }
+            Msg::LogRetry => return self.open_log(),
+            Msg::ShowLog => {
+                self.log_report = None;
+                self.open(Modal::DetailedLog);
+                if !self.has_encrypted_folders() {
+                    return self.update(Msg::Confirm);
+                }
+            }
+            Msg::BugReport => {
+                let on = |ok: bool| if ok { "working" } else { "unavailable" };
+                let status = vec![
+                    format!(
+                        "Monitoring: {}",
+                        if self.c.monitoring { "on" } else { "off" }
+                    ),
+                    format!("Remote logins: {}", on(!self.sessions_unavailable)),
+                    format!("Programs: {}", on(!self.processes_unavailable)),
+                    format!("Connections: {}", on(!self.tcp_unavailable())),
+                    format!("Screenshots: {}", on(!self.screenshots_unavailable)),
+                    format!("gocryptfs: {}", self.helper_status),
+                    format!(
+                        "Face unlock: {}",
+                        if self.face_enrolled {
+                            "set up"
+                        } else {
+                            "not set up"
+                        }
+                    ),
+                    format!("Detailed log: {}", self.log_status),
+                    format!("Encrypted folders: {}", self.c.encrypt_dirs.len()),
+                ];
+                let paths = self.p.clone();
+                return Command::perform(
+                    off_runtime_result("bug report", move || {
+                        beaucold::report::save(&paths, &status)
+                    }),
+                    Msg::BugReportSaved,
+                );
+            }
+            Msg::BugReportSaved(result) => match result {
+                Ok(path) => {
+                    self.notice = format!(
+                        "Bug report saved to {} and opened in your text editor. Check it before sharing: it lists events from your post.",
+                        path.display()
+                    );
+                    // Open it in the text editor, to read and check it.
+                    return Command::perform(
+                        off_runtime("show bug report", move || {
+                            let _ = beaucold::tools::command("xdg-open").arg(path).status();
+                        }),
+                        |_| Msg::Frame,
+                    );
+                }
+                Err(e) => self.notice = e,
             },
+            Msg::LogInEditor => {
+                let Some(report) = self.log_report.clone() else {
+                    return Command::none();
+                };
+                return Command::perform(
+                    off_runtime_result("detailed log", move || {
+                        let path = beaucold::vault::log::export_for_reading(&report)?;
+                        let status = beaucold::tools::command("xdg-open")
+                            .arg(&path)
+                            .status()
+                            .map_err(|e| format!("Couldn't open a text editor: {e}"))?;
+                        if status.success() {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "Couldn't open a text editor. The log is at {}.",
+                                path.display()
+                            ))
+                        }
+                    }),
+                    Msg::LogOpenedInEditor,
+                );
+            }
+            Msg::LogOpenedInEditor(result) => {
+                if let Err(e) = result {
+                    self.error = e;
+                }
+            }
+            Msg::LogFace => {
+                if self.busy || !matches!(self.modal, Some(Modal::DetailedLog)) {
+                    return Command::none();
+                }
+                self.camera_on = vault::face::camera_on();
+                if !self.camera_on {
+                    self.error = vault::face::CAMERA_OFF.into();
+                    return Command::none();
+                }
+                self.busy = true;
+                self.pass.zeroize();
+                self.error = self.camera_prompt("Look at your infrared camera.");
+                self.set_halo(halo::Kind::Looking, FaceCheck::Confirm);
+                let paths = self.p.clone();
+                let audit = self.audit.clone();
+                return Command::perform(
+                    off_runtime_result("detailed log", move || {
+                        beaucold::vault::log::show_with_face(&paths, Some(&audit))
+                    }),
+                    Msg::LogShown,
+                );
+            }
+            Msg::LogShown(result) => {
+                self.busy = false;
+                match result {
+                    Ok(report) => {
+                        self.pass.zeroize();
+                        self.halo = None;
+                        self.error.clear();
+                        self.log_report = Some(report);
+                    }
+                    Err(e) => {
+                        self.error = e;
+                        self.halo_failed();
+                    }
+                }
+            }
             Msg::ModelsReady(result) => {
                 self.busy = false;
                 if !matches!(self.modal, Some(Modal::FaceSetup(Setup::Download))) {
@@ -2205,6 +2562,25 @@ impl Application for App {
                         Msg::FaceConfigured,
                     );
                 }
+                if matches!(self.modal, Some(Modal::DetailedLog)) {
+                    if self.busy || self.log_report.is_some() {
+                        return Command::none();
+                    }
+                    if self.has_encrypted_folders() && self.pass.is_empty() {
+                        self.error = "Enter your folder password.".into();
+                        return Command::none();
+                    }
+                    let paths = self.p.clone();
+                    let pass = std::mem::take(&mut self.pass);
+                    self.busy = true;
+                    self.error.clear();
+                    return Command::perform(
+                        off_runtime_result("detailed log", move || {
+                            beaucold::vault::log::show(&paths, &pass)
+                        }),
+                        Msg::LogShown,
+                    );
+                }
                 if let Some(Modal::DeleteBackup(path)) = &self.modal {
                     if self.busy {
                         return Command::none();
@@ -2415,14 +2791,27 @@ fn network_watch(
                     let mut watch = watch.lock().unwrap_or_else(|e| e.into_inner());
                     let previous = watch.unavailable;
                     let peers = watch.poll(&config);
-                    (previous != watch.unavailable || !peers.is_empty())
-                        .then_some((previous, peers))
+                    let closed = std::mem::take(&mut watch.closed);
+                    let vnc_events = std::mem::take(&mut watch.vnc_events);
+                    (previous != watch.unavailable
+                        || !peers.is_empty()
+                        || !closed.is_empty()
+                        || !vnc_events.is_empty())
+                    .then_some((previous, peers, closed, vnc_events))
                 })
                 .await
                 .ok()
                 .flatten();
-                if let Some((previous, peers)) = found {
-                    return (Msg::Network { previous, peers }, ());
+                if let Some((previous, peers, closed, vnc_events)) = found {
+                    return (
+                        Msg::Network {
+                            previous,
+                            peers,
+                            closed,
+                            vnc_events,
+                        },
+                        (),
+                    );
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
@@ -2474,6 +2863,47 @@ fn session_watch(generation: u64) -> Subscription<Msg> {
                     let _ = output.send(Msg::Sessions(generation, result)).await;
                 }
                 // The watcher couldn't start or ended; stay without spinning.
+                None => std::future::pending::<()>().await,
+            }
+        }
+    })
+}
+
+/// Other accounts on a terminal or running watching tools, from the
+/// watcher's own thread.
+fn foreign_watch() -> Subscription<Msg> {
+    use iced::futures::SinkExt;
+    iced::subscription::channel("other accounts", 64, move |mut output| async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _watcher = beaucold::foreign::watch(move |activity| {
+            let _ = tx.send(activity);
+        })
+        .ok();
+        loop {
+            match rx.recv().await {
+                Some(activity) => {
+                    let _ = output.send(Msg::Foreign(activity)).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        }
+    })
+}
+
+/// Logins recorded in /var/log/wtmp, the moment they're recorded.
+fn login_watch(user: String) -> Subscription<Msg> {
+    use iced::futures::SinkExt;
+    iced::subscription::channel("wtmp logins", 16, move |mut output| async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _watcher = beaucold::logins::watch(user, move |login| {
+            let _ = tx.send(login);
+        })
+        .ok();
+        loop {
+            match rx.recv().await {
+                Some(login) => {
+                    let _ = output.send(Msg::Login(login)).await;
+                }
                 None => std::future::pending::<()>().await,
             }
         }
@@ -2786,6 +3216,124 @@ mod tests {
         let _ = app.update(Msg::Simulate);
         let _ = app.update(Msg::AlertClosed(Err("no display".into())));
         assert!(app.alert_window_failed && matches!(app.modal, Some(Modal::Threat(..))));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// Quitting drops the async runtime, which waits for every task on its
+    /// blocking pool. Waits that never end (like listening for another copy
+    /// of BeauCold) must run on their own threads, or quitting hangs.
+    #[test]
+    fn quitting_never_waits_for_endless_background_waits() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.spawn(async {
+            let _ = off_runtime("endless wait", || {
+                std::thread::sleep(Duration::from_secs(3600))
+            })
+            .await;
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        drop(runtime);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn every_event_reaches_the_detailed_log_even_before_it_opens() {
+        let home = std::env::temp_dir().join(format!("sg-manik-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let paths = AppPaths::from_home(home.clone());
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Monitor));
+        app.c.auto_alert_modal = false;
+        // Before the keyring answers: kept in memory.
+        app.log(
+            "screenshot",
+            "xwd took a picture of your screen (pid 4, uid 5)",
+        );
+        app.alert("Someone is signed in remotely.".into(), Detector::Sessions);
+        assert_eq!(app.log_queue.len(), 2);
+        let dir = home.join("log");
+        std::fs::create_dir(&dir).unwrap();
+        let key = [5u8; 32];
+        let writer = beaucold::manik::Writer::open(&dir, &key).unwrap();
+        let _ = app.update(Msg::LogOpened(Ok((
+            std::sync::Arc::new(std::sync::Mutex::new(writer)),
+            None,
+        ))));
+        assert!(app.log_queue.is_empty());
+        app.log("camera", "cheese is using your camera");
+        let report = beaucold::manik::read(&dir, &key);
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        let kinds: Vec<&str> = report.entries.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["detailed_log", "screenshot", "alert", "camera"]);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn another_accounts_shell_alerts_and_the_log_keeps_the_whole_command() {
+        let home = std::env::temp_dir().join(format!("sg-foreign-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let paths = AppPaths::from_home(home.clone());
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Monitor));
+        app.c.auto_alert_modal = false;
+        let hash = "f".repeat(64);
+        let activity = beaucold::foreign::Activity {
+            user: "bocal".into(),
+            uid: 1500,
+            pid: 4242,
+            tty: "pts/0".into(),
+            command: format!("bash -c curl {hash}"),
+            reason: beaucold::foreign::Reason::Terminal,
+        };
+        let before = app.unseen;
+        let _ = app.update(Msg::Foreign(activity));
+        assert_eq!(app.unseen, before + 1);
+        let alert = app.last_alert.clone().unwrap();
+        assert!(alert.contains("bocal is active on terminal pts/0"));
+        assert!(!alert.contains(&hash), "the alert stays readable");
+        let queued = app
+            .log_queue
+            .iter()
+            .find(|(kind, _)| kind == "foreign_activity")
+            .unwrap();
+        assert!(queued.1.contains(&hash), "the log keeps everything");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_login_already_over_still_alerts_once() {
+        let home = std::env::temp_dir().join(format!("sg-wtmp-login-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let paths = AppPaths::from_home(home.clone());
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Monitor));
+        app.c.auto_alert_modal = false;
+        app.user_name = "me".into();
+        let login = beaucold::logins::Login {
+            user: "bocal".into(),
+            line: "pts/0".into(),
+            host: "10.23.1.3".into(),
+            time: 1_795_000_000,
+        };
+        let before = app.unseen;
+        let _ = app.update(Msg::Login(login.clone()));
+        assert_eq!(app.unseen, before + 1);
+        // logind saw the same login: one alert, not two.
+        let _ = app.update(Msg::Sessions(
+            0,
+            Ok(BTreeSet::from([
+                "bocal (uid 1500) from 10.23.1.3, session 7".into(),
+            ])),
+        ));
+        assert_eq!(app.unseen, before + 1);
+        // A login from somewhere else is its own alert.
+        let other = beaucold::logins::Login {
+            host: "10.23.1.9".into(),
+            ..login
+        };
+        let _ = app.update(Msg::Login(other));
+        assert_eq!(app.unseen, before + 2);
         std::fs::remove_dir_all(home).unwrap();
     }
 

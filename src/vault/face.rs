@@ -287,7 +287,7 @@ fn check_password(p: &AppPaths, dirs: &[PathBuf], pass: &str) -> Result<()> {
 /// Removing face unlock needs the folder password, so someone at your
 /// unlocked desk can't remove your face (and later get theirs accepted).
 /// With no encrypted folders there is nothing to protect yet.
-fn authorize(p: &AppPaths, pass: &str) -> Result<()> {
+pub(super) fn authorize(p: &AppPaths, pass: &str) -> Result<()> {
     let folders = if p.vault_dir.try_exists().map_err(err)? {
         overlay::registered(p)?
     } else {
@@ -356,7 +356,7 @@ fn directories(p: &AppPaths) -> Result<Vec<PathBuf>> {
 }
 
 /// Keyring items are looked up by the vault folder, as before.
-fn vault_key(p: &AppPaths) -> Result<&str> {
+pub(super) fn vault_key(p: &AppPaths) -> Result<&str> {
     p.vault_dir
         .to_str()
         .ok_or_else(|| "The vault folder name is not valid text.".to_string())
@@ -456,6 +456,51 @@ pub(crate) fn forget_unchecked(p: &AppPaths) -> Result<()> {
     keyring_forget(p)
 }
 
+/// Look for the enrolled face, counting failed checks: after
+/// [`MAX_FAILURES`] in a row, face checks pause until the folder password is
+/// used. A camera that is off or hidden doesn't count.
+fn check_face(p: &AppPaths, audit: Option<&AuditLogger>, eyes: &Eyes) -> Result<()> {
+    if failures(p) >= MAX_FAILURES {
+        return Err(PAUSED.into());
+    }
+    if let Err(e) = (eyes.verify)(p, &reference(p)?) {
+        if camera_problem(&e) {
+            return Err(e);
+        }
+        let n = failures(p).saturating_add(1);
+        let recorded = set_failures(p, n);
+        if let Some(logger) = audit {
+            let _ = logger.log_event(
+                "FACE_UNLOCK_FAILED",
+                &format!("Face check failed ({n} in a row): {e}"),
+            );
+        }
+        recorded?;
+        return Err(if n >= MAX_FAILURES {
+            format!("{e} {PAUSED}")
+        } else {
+            e
+        });
+    }
+    reset_failures(p);
+    Ok(())
+}
+
+/// Confirm it's you with your face instead of the folder password, for
+/// things that only need to know who is at the computer (opening the
+/// detailed log). Shares face unlock's limit on failed tries.
+pub fn confirm_owner(p: &AppPaths, audit: Option<&AuditLogger>) -> Result<()> {
+    confirm_owner_with(p, audit, &CAMERA)
+}
+
+pub fn confirm_owner_with(p: &AppPaths, audit: Option<&AuditLogger>, eyes: &Eyes) -> Result<()> {
+    let _lock = operation_lock(p)?;
+    if !enrolled(p) {
+        return Err(keyring::NO_PROFILE.into());
+    }
+    check_face(p, audit, eyes)
+}
+
 pub fn unlock(p: &AppPaths, audit: Option<&AuditLogger>) -> Result<VaultOutcome> {
     unlock_with(p, audit, &CAMERA)
 }
@@ -477,26 +522,7 @@ pub fn unlock_with(p: &AppPaths, audit: Option<&AuditLogger>, eyes: &Eyes) -> Re
     // Check a password is saved before asking anyone to look at the camera,
     // but read it only once the face matched.
     keyring_saved(p).map_err(not_saved)?;
-    if let Err(e) = (eyes.verify)(p, &reference(p)?) {
-        if camera_problem(&e) {
-            return Err(e);
-        }
-        let n = failures(p).saturating_add(1);
-        let recorded = set_failures(p, n);
-        if let Some(logger) = audit {
-            let _ = logger.log_event(
-                "FACE_UNLOCK_FAILED",
-                &format!("Face check failed ({n} in a row): {e}"),
-            );
-        }
-        recorded?;
-        return Err(if n >= MAX_FAILURES {
-            format!("{e} {PAUSED}")
-        } else {
-            e
-        });
-    }
-    reset_failures(p);
+    check_face(p, audit, eyes)?;
     let value = keyring_read(p).map_err(not_saved)?;
     let (saved, pass) = value
         .split_once('\n')
@@ -532,6 +558,50 @@ mod tests {
         let mut v = vec![0f32; 128];
         v[i] = 1.;
         v
+    }
+
+    #[test]
+    fn a_face_check_confirms_the_owner_and_shares_the_failure_limit() {
+        fn matches(_: &AppPaths, _: &[f32]) -> Result<()> {
+            Ok(())
+        }
+        fn refuses(_: &AppPaths, _: &[f32]) -> Result<()> {
+            Err("Face did not match across three usable exposures.".into())
+        }
+        fn hidden(_: &AppPaths, _: &[f32]) -> Result<()> {
+            Err(session::CAMERA_HIDDEN.into())
+        }
+        let seen = Eyes {
+            enroll: |_| Ok(unit(1)),
+            verify: matches,
+        };
+        let stranger = Eyes {
+            enroll: |_| Ok(unit(2)),
+            verify: refuses,
+        };
+        let covered = Eyes {
+            enroll: |_| Ok(unit(2)),
+            verify: hidden,
+        };
+        let p = paths("confirm");
+        // No face enrolled: nothing to confirm with.
+        assert!(confirm_owner_with(&p, None, &seen).is_err());
+        save_profile(&p, &unit(1)).unwrap();
+        confirm_owner_with(&p, None, &seen).unwrap();
+        // A hidden camera isn't a failed try.
+        for _ in 0..MAX_FAILURES {
+            assert!(confirm_owner_with(&p, None, &covered).is_err());
+        }
+        confirm_owner_with(&p, None, &seen).unwrap();
+        // Strangers use up the same tries as face unlock; then even the
+        // right face waits for the folder password.
+        for _ in 0..MAX_FAILURES {
+            assert!(confirm_owner_with(&p, None, &stranger).is_err());
+        }
+        assert_eq!(confirm_owner_with(&p, None, &seen).unwrap_err(), PAUSED);
+        reset_failures(&p);
+        confirm_owner_with(&p, None, &seen).unwrap();
+        fs::remove_dir_all(&p.home_dir).unwrap();
     }
 
     #[test]

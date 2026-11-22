@@ -205,6 +205,9 @@ pub struct Config {
     pub encrypt_dirs: Vec<PathBuf>,
 }
 
+/// The settings file format; see `parse_ini_bytes_inner` for what changed.
+const SETTINGS_VERSION: u32 = 2;
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -214,8 +217,8 @@ impl Default for Config {
             watch_sessions: true,
             custom_ports: Default::default(),
             watch_vnc: true,
-            watch_ssh: false,
-            watch_rdp: false,
+            watch_ssh: true,
+            watch_rdp: true,
             watch_tools: true,
             watch_processes: true,
             screenshot_alerts: true,
@@ -280,18 +283,20 @@ impl Config {
     pub fn apply_preset(&mut self, preset: SecurityPreset) {
         self.preset = preset;
         match preset {
+            // Every preset watches every connection (SSH, VNC, RDP, remote
+            // tools); they differ in how loudly BeauCold tells you.
             SecurityPreset::Relaxed => {
                 self.watch_vnc = true;
-                self.watch_ssh = false;
-                self.watch_rdp = false;
+                self.watch_ssh = true;
+                self.watch_rdp = true;
                 self.auto_alert_modal = false;
                 self.watch_tools = true;
                 self.watch_processes = true;
             }
             SecurityPreset::Normal => {
                 self.watch_vnc = true;
-                self.watch_ssh = false;
-                self.watch_rdp = false;
+                self.watch_ssh = true;
+                self.watch_rdp = true;
                 self.auto_alert_modal = true;
                 self.watch_tools = true;
                 self.watch_processes = true;
@@ -316,9 +321,12 @@ impl Config {
             self.auto_alert_modal,
             self.watch_tools && self.watch_processes,
         ) {
-            (true, false, false, false, true) => SecurityPreset::Relaxed,
-            (true, false, false, true, true) => SecurityPreset::Normal,
-            (true, true, true, true, true) => SecurityPreset::Strict,
+            (true, true, true, false, true) => SecurityPreset::Relaxed,
+            // Normal and Strict watch the same things: keep whichever it was.
+            (true, true, true, true, true) if self.preset == SecurityPreset::Strict => {
+                SecurityPreset::Strict
+            }
+            (true, true, true, true, true) => SecurityPreset::Normal,
             _ => SecurityPreset::Custom,
         };
     }
@@ -431,6 +439,7 @@ impl Config {
         let mut custom_ports = std::collections::BTreeMap::new();
         let mut parsed_theme: Option<ThemeMode> = None;
         let mut parsed_watch_vnc: Option<bool> = None;
+        let mut settings_version: u32 = 1;
         let mut parsed_watch_ssh: Option<bool> = None;
         let mut parsed_watch_rdp: Option<bool> = None;
         let mut parsed_auto_alert_modal: Option<bool> = None;
@@ -477,6 +486,12 @@ impl Config {
             let key = key_str.to_ascii_lowercase();
 
             match key.as_str() {
+                "settings_version" => {
+                    settings_version = std::str::from_utf8(trim_ascii_bytes(val_bytes))
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(1);
+                }
                 "preset" => match parse_preset(val_bytes, line_num) {
                     Ok(v) => parsed_preset = Some(v),
                     Err(err) if lenient => warnings.push(format!("{err}; using default preset")),
@@ -610,19 +625,24 @@ impl Config {
         if let Some(theme) = parsed_theme {
             cfg.theme = theme;
         }
-        if let Some(v) = parsed_watch_vnc {
+        // Before version 2 the Normal and Relaxed presets left SSH and RDP
+        // off, and every file saved those switches. In such a file a preset
+        // other than Custom decides them, so SSH and RDP turn on.
+        let preset_decides = settings_version < SETTINGS_VERSION
+            && parsed_preset.is_some_and(|p| p != SecurityPreset::Custom);
+        if let Some(v) = parsed_watch_vnc.filter(|_| !preset_decides) {
             cfg.watch_vnc = v;
         }
-        if let Some(v) = parsed_watch_ssh {
+        if let Some(v) = parsed_watch_ssh.filter(|_| !preset_decides) {
             cfg.watch_ssh = v;
         }
-        if let Some(v) = parsed_watch_rdp {
+        if let Some(v) = parsed_watch_rdp.filter(|_| !preset_decides) {
             cfg.watch_rdp = v;
         }
         if let Some(v) = parsed_auto_alert_modal {
             cfg.auto_alert_modal = v;
         }
-        if let Some(v) = parsed_watch_tools {
+        if let Some(v) = parsed_watch_tools.filter(|_| !preset_decides) {
             cfg.watch_tools = v;
         }
         if let Some(v) = parsed_watch_processes {
@@ -666,6 +686,7 @@ impl Config {
     fn serialize_ini_bytes(&self) -> Result<Vec<u8>, ConfigError> {
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(b"[Settings]\n");
+        out.extend_from_slice(format!("settings_version={SETTINGS_VERSION}\n").as_bytes());
         out.extend_from_slice(format!("preset={}\n", self.preset.as_ini_str()).as_bytes());
         out.extend_from_slice(format!("theme={}\n", self.theme.as_ini_str()).as_bytes());
         out.extend_from_slice(format!("monitoring={}\n", self.monitoring).as_bytes());
@@ -1170,13 +1191,33 @@ encrypt_dirs=/home/example/Documents/very_secret_files_pls;
 
     #[test]
     fn unit_preset_plus_explicit_toggle_diverges_to_custom() {
-        let raw = b"[Settings]\npreset=strict\nwatch_rdp=false\n";
+        let raw = b"[Settings]\nsettings_version=2\npreset=strict\nwatch_rdp=false\n";
         let cfg = Config::parse_ini_bytes(raw).unwrap();
         assert!(cfg.watch_vnc);
         assert!(cfg.watch_ssh);
         assert!(!cfg.watch_rdp);
         assert!(cfg.auto_alert_modal);
         assert_eq!(cfg.preset, SecurityPreset::Custom);
+    }
+
+    #[test]
+    fn unit_older_files_get_ssh_and_rdp_from_their_preset() {
+        // Saved by an earlier version, when Normal left SSH and RDP off.
+        let old = b"[Settings]\npreset=normal\nwatch_vnc=true\nwatch_ssh=false\nwatch_rdp=false\n";
+        let cfg = Config::parse_ini_bytes(old).unwrap();
+        assert!(cfg.watch_ssh && cfg.watch_rdp);
+        assert_eq!(cfg.preset, SecurityPreset::Normal);
+        // A Custom choice is kept as it was.
+        let custom = b"[Settings]\npreset=custom\nwatch_ssh=false\n";
+        assert!(!Config::parse_ini_bytes(custom).unwrap().watch_ssh);
+        // Saved now, the switches are kept exactly.
+        let mut cfg = Config {
+            watch_ssh: false,
+            ..Config::default()
+        };
+        cfg.sync_preset_from_toggles();
+        let saved = cfg.serialize_ini_bytes().unwrap();
+        assert!(!Config::parse_ini_bytes(&saved).unwrap().watch_ssh);
     }
 
     #[test]

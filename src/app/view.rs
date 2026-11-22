@@ -618,7 +618,7 @@ impl App {
                 Detector::Sessions,
                 Icon::Users,
                 "Sessions",
-                "Remote logins".into(),
+                "Remote logins and other accounts".into(),
                 Some((self.c.watch_sessions, Switch::Sessions)),
                 self.sessions_unavailable,
             ),
@@ -1188,9 +1188,11 @@ impl App {
 
     fn settings(&self, k: Colors) -> El<'_> {
         let preset_text = match self.c.preset {
-            SecurityPreset::Relaxed => "Activity feed only, no alert dialogs.",
-            SecurityPreset::Normal => "Alerts for screen sharing, VNC and remote tools.",
-            SecurityPreset::Strict => "Everything, including SSH and RDP.",
+            SecurityPreset::Relaxed => "Watches everything; activity feed only, no alert dialogs.",
+            SecurityPreset::Normal => {
+                "Alerts for SSH, VNC, RDP, remote tools, logins and other accounts."
+            }
+            SecurityPreset::Strict => "The same as Normal: every detector, with alert dialogs.",
             SecurityPreset::Custom => "Your own mix of detectors.",
         };
         let preset = segmented(
@@ -1481,6 +1483,12 @@ impl App {
                 ),
                 setting(
                     k,
+                    "Logs for a bug report",
+                    Some("Saves BeauCold's version, system details and all its activity to a file in Downloads, and opens it in your text editor.".into()),
+                    btn(k, Btn::Push, Some(Icon::Download), "Save…", Some(Msg::BugReport)).into(),
+                ),
+                setting(
+                    k,
                     "Quit BeauCold",
                     Some("Monitoring stops until you open it again.".into()),
                     btn(
@@ -1494,6 +1502,25 @@ impl App {
                 ),
             ],
         );
+        let records = group(
+            k,
+            vec![setting(
+                k,
+                "Detailed log",
+                Some(format!(
+                    "What happened on your post, in detail. {}",
+                    self.log_status
+                )),
+                btn(
+                    k,
+                    Btn::Push,
+                    Some(Icon::Lock),
+                    "Show…",
+                    (!self.busy).then_some(Msg::ShowLog),
+                )
+                .into(),
+            )],
+        );
         column![
             caption(k, "Protection"),
             protection,
@@ -1501,6 +1528,8 @@ impl App {
             group(k, port_rows),
             caption(k, "Encryption"),
             encryption,
+            caption(k, "Records"),
+            records,
             caption(k, "General"),
             general,
         ]
@@ -1513,9 +1542,11 @@ impl App {
     fn sheet(&self, k: Colors, m: &Modal) -> El<'_> {
         let alert = Self::is_alert(Some(m));
         let update = matches!(m, Modal::Update);
+        let log = matches!(m, Modal::DetailedLog);
         let body = match m {
             Modal::Threat(..)
             | Modal::Session(_)
+            | Modal::Foreign(_)
             | Modal::Program(_)
             | Modal::Screenshot(_)
             | Modal::Device(..)
@@ -1530,6 +1561,8 @@ impl App {
             320
         } else if update {
             440
+        } else if log {
+            580
         } else {
             460
         };
@@ -1845,7 +1878,9 @@ impl App {
                         FaceCheck::Enroll => {
                             "Look straight at the camera and hold still while BeauCold learns your face."
                         }
-                        FaceCheck::Enable => "One quick look to confirm it's you.",
+                        FaceCheck::Enable | FaceCheck::Confirm => {
+                            "One quick look to confirm it's you."
+                        }
                     }
                     .into()
                 },
@@ -1866,6 +1901,7 @@ impl App {
                     FaceCheck::Unlock => "Face unlock didn't work",
                     FaceCheck::Enroll => "Couldn't enroll your face",
                     FaceCheck::Enable => "Face unlock wasn't turned on",
+                    FaceCheck::Confirm => "Couldn't confirm it's you",
                 },
                 self.error.clone(),
             ),
@@ -2006,6 +2042,143 @@ impl App {
                     .push(para("Any original backup from setup stays in its own folder."))
                     .push(self.secret(k, "Current folder password", &self.pass, Msg::Pass))
                     .push(self.buttons(k, ("Cancel", Msg::Close), (if self.busy { "Restoring…" } else { "Remove encryption" }, Btn::Destructive, Msg::Confirm)));
+            }
+            Modal::DetailedLog => {
+                let file = self.p.data_dir.join(beaucold::manik::FILE);
+                body = body
+                    .push(
+                        row![icon(Icon::Lock, 22).style(k.accent), title("Detailed log")]
+                            .spacing(8)
+                            .align_items(Alignment::Center),
+                    )
+                    .push(mono(file.display(), k.secondary));
+                match &self.log_report {
+                    None => {
+                        body = body.push(para("Everything BeauCold noticed on your post, in detail: what happened, when, and which program, account or address was involved."));
+                        if self.has_encrypted_folders() {
+                            if self.face_enrolled {
+                                if let Some(ring) = self.halo_block(k) {
+                                    body = body.push(ring);
+                                } else if !self.camera_on {
+                                    body = body.push(self.camera_warning(k));
+                                }
+                                if !self.busy || self.halo.is_none() {
+                                    let again = matches!(self.halo, Some((halo::Kind::Failed, ..)));
+                                    body = body.push(btn(
+                                        k,
+                                        Btn::Push,
+                                        Some(Icon::FaceId),
+                                        if again {
+                                            "Try again"
+                                        } else {
+                                            "Use face unlock"
+                                        },
+                                        (!self.busy && self.camera_on).then_some(Msg::LogFace),
+                                    ));
+                                }
+                                body = body.push(para("Or enter your folder password:"));
+                            }
+                            body =
+                                body.push(self.secret(k, "Folder password", &self.pass, Msg::Pass));
+                        }
+                        // While the camera looks, the ring shows what's happening.
+                        if !self.error.is_empty() && self.halo.is_none() {
+                            body = body.push(label(&self.error, 12, k.danger));
+                        }
+                        body = body.push(self.buttons(
+                            k,
+                            ("Cancel", Msg::Close),
+                            (
+                                if self.busy { "Opening…" } else { "Show log" },
+                                Btn::Primary,
+                                Msg::Confirm,
+                            ),
+                        ));
+                    }
+                    Some(report) => {
+                        let status: El = if report.problems.is_empty() {
+                            container(
+                                row![
+                                    icon(Icon::ShieldLock, 16).style(k.success),
+                                    label(
+                                        format!(
+                                            "Intact: {} entries, none removed or changed.",
+                                            report.entries.len()
+                                        ),
+                                        12,
+                                        k.text
+                                    ),
+                                ]
+                                .spacing(8)
+                                .align_items(Alignment::Center),
+                            )
+                            .padding([8, 12])
+                            .width(Length::Fill)
+                            .style(fill(k.tint(k.success), 8.))
+                            .into()
+                        } else {
+                            let mut list = Column::new().spacing(4).push(strong(
+                                "Someone changed this log",
+                                13,
+                                k.danger,
+                            ));
+                            for problem in report.problems.iter().take(12) {
+                                list = list.push(label(format!("• {problem}"), 12, k.text));
+                            }
+                            if report.problems.len() > 12 {
+                                list = list.push(label(
+                                    format!("…and {} more.", report.problems.len() - 12),
+                                    12,
+                                    k.secondary,
+                                ));
+                            }
+                            container(list)
+                                .padding([8, 12])
+                                .width(Length::Fill)
+                                .style(fill(k.tint(k.danger), 8.))
+                                .into()
+                        };
+                        let mut entries = Column::new().spacing(8);
+                        if report.entries.is_empty() {
+                            entries = entries.push(label("No entries yet.", 12, k.secondary));
+                        }
+                        // Newest first; the most recent 400.
+                        for e in report.entries.iter().rev().take(400) {
+                            entries = entries.push(
+                                column![
+                                    row![
+                                        strong(&e.kind, 11, k.text),
+                                        fill_w(),
+                                        mono(format!("#{} · {}", e.seq, e.time), k.tertiary)
+                                            .size(10),
+                                    ]
+                                    .align_items(Alignment::Center),
+                                    label(&e.detail, 12, k.secondary),
+                                ]
+                                .spacing(2),
+                            );
+                        }
+                        let list = container(
+                            scrollable(container(entries).padding([10, 12]))
+                                .style(theme::Scrollable::Custom(Box::new(Rail(k)))),
+                        )
+                        .height(300)
+                        .style(boxed(k.window, k.separator, 0.5, 8.));
+                        body = body.push(status).push(list);
+                        if !self.error.is_empty() {
+                            body = body.push(label(&self.error, 12, k.danger));
+                        }
+                        body = body.push(para("Open in text editor shows every entry in full. That copy is deleted when BeauCold quits.")).push(
+                            row![
+                                fill_w(),
+                                btn(k, Btn::Push, Some(Icon::ExternalLink), "Open in text editor", Some(Msg::LogInEditor)),
+                                btn(k, Btn::Primary, None, "Close", Some(Msg::Close)),
+                            ]
+                            .spacing(8)
+                            .align_items(Alignment::Center),
+                        );
+                    }
+                }
             }
             Modal::DeleteBackup(path) => {
                 body = body
@@ -2348,6 +2521,7 @@ impl App {
             Modal::Update
             | Modal::Threat(..)
             | Modal::Session(_)
+            | Modal::Foreign(_)
             | Modal::Program(_)
             | Modal::Screenshot(_)
             | Modal::Device(..)

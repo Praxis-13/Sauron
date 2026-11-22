@@ -32,10 +32,11 @@ pub enum Start {
     Running { asked_to_show: bool },
 }
 
-/// The private folder for the lock and socket: inside `$XDG_RUNTIME_DIR`
+/// The private folder for the lock and socket (and other short-lived
+/// files): inside `$XDG_RUNTIME_DIR`
 /// when it is this account's own (mode 0700), else a per-account folder in
 /// the system temporary folder, which must be ours and private too.
-fn folder() -> Result<PathBuf, String> {
+pub fn folder() -> Result<PathBuf, String> {
     let uid = unsafe { libc::geteuid() };
     let private = |dir: &Path| {
         fs::symlink_metadata(dir)

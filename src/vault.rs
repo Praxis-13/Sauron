@@ -24,6 +24,7 @@ pub use installer::{
     GocryptfsVersion, MIN_VERSION as MIN_GOCRYPTFS_VERSION,
 };
 pub mod face;
+pub mod log;
 mod overlay;
 mod reset;
 mod space;

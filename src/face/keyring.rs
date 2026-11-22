@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 const CONTENT_TYPE: &str = "text/plain";
 pub const NOT_SET_UP: &str = "Set up face unlock in Settings first.";
 pub const NO_PROFILE: &str = "No face is enrolled. Set up face unlock in Settings.";
+pub const NO_LOG_KEY: &str = "The detailed log's key isn't in the keyring.";
 
 /// What a keyring item holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +26,8 @@ enum Kind {
     Password,
     /// The enrolled face profile (a `.npy` vector of 128 numbers).
     Profile,
+    /// The key of the encrypted detailed log (manik.txt).
+    LogKey,
 }
 
 impl Kind {
@@ -32,18 +35,21 @@ impl Kind {
         match self {
             Kind::Password => "face-unlock",
             Kind::Profile => "face-profile",
+            Kind::LogKey => "manik-key",
         }
     }
     fn label(self) -> &'static str {
         match self {
             Kind::Password => "BeauCold directory password",
             Kind::Profile => "BeauCold face profile",
+            Kind::LogKey => "BeauCold detailed log key",
         }
     }
     fn missing(self) -> &'static str {
         match self {
             Kind::Password => NOT_SET_UP,
             Kind::Profile => NO_PROFILE,
+            Kind::LogKey => NO_LOG_KEY,
         }
     }
 }
@@ -410,6 +416,21 @@ pub fn read_profile(vault: &str) -> Result<Zeroizing<Vec<u8>>, String> {
 /// Delete the saved face profile. Nothing saved is not an error.
 pub fn forget_profile(vault: &str) -> Result<(), String> {
     run(vault, Kind::Profile, Action::Forget).map(|_| ())
+}
+
+/// Save the detailed log's key.
+pub fn store_log_key(vault: &str, key: &[u8]) -> Result<(), String> {
+    run(vault, Kind::LogKey, Action::Store(key)).map(|_| ())
+}
+
+/// The detailed log's key; exactly one matching item must exist.
+pub fn read_log_key(vault: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    run(vault, Kind::LogKey, Action::Read)?.ok_or_else(|| NO_LOG_KEY.into())
+}
+
+/// Delete the detailed log's key. Nothing saved is not an error.
+pub fn forget_log_key(vault: &str) -> Result<(), String> {
+    run(vault, Kind::LogKey, Action::Forget).map(|_| ())
 }
 
 /// An in-memory keyring for unit tests, keyed like the real one.

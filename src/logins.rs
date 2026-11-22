@@ -1,0 +1,317 @@
+//! Logins recorded in `/var/log/wtmp`, including ones already over.
+//!
+//! logind's list of sessions only shows logins that are still open, so an
+//! automated SSH login that runs one command and leaves within a second can
+//! be gone before anyone looks. The login system also appends every login to
+//! `/var/log/wtmp`, which stays readable after the session ends. BeauCold
+//! watches that file grow and reports each new remote login, however short.
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    os::unix::fs::MetadataExt,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+
+pub const WTMP: &str = "/var/log/wtmp";
+
+/// One `struct utmp` record on Linux x86_64.
+const RECORD: usize = 384;
+/// `ut_type` of a login.
+const USER_PROCESS: i16 = 7;
+
+/// A login, as the login system recorded it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Login {
+    pub user: String,
+    /// The terminal: `pts/0` for SSH, `tty7` for the desktop.
+    pub line: String,
+    /// Where it came from: an address or name for remote logins, `:0` for
+    /// the local display, empty for a local console.
+    pub host: String,
+    /// Seconds since 1970.
+    pub time: i64,
+}
+
+impl Login {
+    /// Whether this login should be reported: anyone signing in from another
+    /// computer, or another account on a terminal of this one. Logins at
+    /// this computer's own screen (`:0`) are not.
+    pub fn reportable(&self, own_user: &str) -> bool {
+        let remote = !self.host.is_empty() && !self.host.starts_with(':');
+        let foreign_terminal = self.line.starts_with("pts/") && self.user != own_user;
+        remote || foreign_terminal
+    }
+
+    /// In words, for the alert.
+    pub fn describe(&self, own_user: &str) -> String {
+        let who = if self.user == own_user {
+            "your account".to_string()
+        } else {
+            self.user.clone()
+        };
+        let from = if self.host.is_empty() {
+            String::new()
+        } else {
+            format!(" from {}", self.host)
+        };
+        let when = clock(self.time);
+        format!("{who} signed in{from} on {} at {when}", self.line)
+    }
+}
+
+/// Local time of day, `HH:MM:SS`.
+fn clock(time: i64) -> String {
+    let t = time as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r fills the given struct from a valid time value.
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return "an unknown time".into();
+    }
+    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+/// Text in a fixed-size record field: up to the first zero byte, without
+/// control characters, which a remote name could otherwise smuggle in.
+fn field(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end])
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
+/// The logins among whole records in `data`.
+pub fn parse(data: &[u8]) -> Vec<Login> {
+    data.chunks_exact(RECORD)
+        .filter(|r| i16::from_le_bytes([r[0], r[1]]) == USER_PROCESS)
+        .map(|r| Login {
+            line: field(&r[8..40]),
+            user: field(&r[44..76]),
+            host: field(&r[76..332]),
+            time: i64::from(i32::from_le_bytes([r[340], r[341], r[342], r[343]])),
+        })
+        .filter(|l| !l.user.is_empty())
+        .collect()
+}
+
+/// Follows the end of a wtmp file: each read returns the logins appended
+/// since the last one. It starts at the end, so logins from before BeauCold
+/// started aren't reported again.
+pub struct Follower {
+    path: std::path::PathBuf,
+    /// (device, inode) of the file being followed, to notice rotation.
+    id: Option<(u64, u64)>,
+    offset: u64,
+}
+
+impl Follower {
+    pub fn new(path: &Path) -> Self {
+        let meta = std::fs::metadata(path).ok();
+        Self {
+            path: path.to_owned(),
+            id: meta.as_ref().map(|m| (m.dev(), m.ino())),
+            // Only whole records count.
+            offset: meta.map_or(0, |m| m.len() - m.len() % RECORD as u64),
+        }
+    }
+
+    pub fn read(&mut self) -> Vec<Login> {
+        let Ok(mut file) = File::open(&self.path) else {
+            return Vec::new();
+        };
+        let Ok(meta) = file.metadata() else {
+            return Vec::new();
+        };
+        // A new file (rotated) or a shorter one (cleared): start at its top.
+        let id = Some((meta.dev(), meta.ino()));
+        if id != self.id || meta.len() < self.offset {
+            self.id = id;
+            self.offset = 0;
+        }
+        let whole = meta.len() - meta.len() % RECORD as u64;
+        if whole <= self.offset || file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return Vec::new();
+        }
+        let mut data = Vec::new();
+        // At most 1 MiB at a time; the rest is read next time.
+        let wanted = (whole - self.offset).min(1 << 20);
+        let wanted = wanted - wanted % RECORD as u64;
+        if file.take(wanted).read_to_end(&mut data).is_err() {
+            return Vec::new();
+        }
+        let whole_read = data.len() - data.len() % RECORD;
+        self.offset += whole_read as u64;
+        parse(&data[..whole_read])
+    }
+}
+
+/// This account's user name, as wtmp records it.
+pub fn own_user() -> String {
+    let uid = unsafe { libc::getuid() };
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 4096];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: getpwuid_r writes into the given struct and buffer only.
+    let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut found) };
+    if rc == 0 && !found.is_null() {
+        // SAFETY: pw_name points into `buf`, a NUL-terminated string.
+        let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) };
+        return name.to_string_lossy().into_owned();
+    }
+    std::env::var("USER").unwrap_or_default()
+}
+
+/// Stops [`watch`] when dropped.
+pub struct Watcher {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+/// Report each new reportable login through `send`, from a background
+/// thread, until the returned [`Watcher`] is dropped. The file is watched
+/// with inotify, so a login is seen the moment it's recorded; a check every
+/// two seconds covers rotation and anything inotify misses.
+pub fn watch(own_user: String, send: impl Fn(Login) + Send + 'static) -> Result<Watcher, String> {
+    let path = Path::new(WTMP);
+    File::open(path).map_err(|e| format!("Can't read {WTMP}: {e}"))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    std::thread::Builder::new()
+        .name("wtmp logins".into())
+        .spawn(move || {
+            let mut follower = Follower::new(path);
+            // SAFETY: plain system calls; the descriptor is closed below.
+            let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+            let c_path = std::ffi::CString::new(WTMP).expect("no zero byte");
+            if fd >= 0 {
+                unsafe { libc::inotify_add_watch(fd, c_path.as_ptr(), libc::IN_MODIFY) };
+            }
+            let mut buffer = [0u8; 4096];
+            while !stopped.load(Ordering::Acquire) {
+                for login in follower.read() {
+                    if login.reportable(&own_user) {
+                        send(login);
+                    }
+                }
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one valid pollfd (or none when fd < 0: just waits).
+                unsafe { libc::poll(&mut pfd, u64::from(fd >= 0), 2000) };
+                if fd >= 0 {
+                    // Drain the events; their content doesn't matter.
+                    unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+                    // After rotation, watch the new file.
+                    unsafe { libc::inotify_add_watch(fd, c_path.as_ptr(), libc::IN_MODIFY) };
+                }
+            }
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(Watcher { stop })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(kind: i16, line: &str, user: &str, host: &str, time: i32) -> Vec<u8> {
+        let mut r = vec![0u8; RECORD];
+        r[0..2].copy_from_slice(&kind.to_le_bytes());
+        r[8..8 + line.len()].copy_from_slice(line.as_bytes());
+        r[44..44 + user.len()].copy_from_slice(user.as_bytes());
+        r[76..76 + host.len()].copy_from_slice(host.as_bytes());
+        r[340..344].copy_from_slice(&time.to_le_bytes());
+        r
+    }
+
+    #[test]
+    fn reads_logins_and_skips_other_records() {
+        let mut data = record(2, "~", "reboot", "6.8.0", 1);
+        data.extend(record(
+            USER_PROCESS,
+            "pts/0",
+            "bocal",
+            "10.23.1.3",
+            1_795_000_000,
+        ));
+        data.extend(record(8, "pts/0", "", "", 1_795_000_001)); // logout
+        data.extend(record(USER_PROCESS, "tty7", "me", ":0", 1_795_000_002));
+        data.extend(vec![1; 100]); // a record still being written
+        let logins = parse(&data);
+        assert_eq!(logins.len(), 2);
+        assert_eq!(logins[0].user, "bocal");
+        assert_eq!(logins[0].host, "10.23.1.3");
+        assert_eq!(logins[0].line, "pts/0");
+    }
+
+    #[test]
+    fn remote_and_foreign_terminal_logins_are_reported() {
+        let login = |user: &str, line: &str, host: &str| Login {
+            user: user.into(),
+            line: line.into(),
+            host: host.into(),
+            time: 0,
+        };
+        // An administrator's SSH login, however short.
+        assert!(login("bocal", "pts/0", "10.23.1.3").reportable("me"));
+        // Your own account from elsewhere.
+        assert!(login("me", "pts/1", "10.1.2.3").reportable("me"));
+        // Another account on a terminal of this computer.
+        assert!(login("root", "pts/2", "").reportable("me"));
+        // Signing in at this computer's own screen isn't.
+        assert!(!login("me", "tty7", ":0").reportable("me"));
+        assert!(!login("other", "tty7", ":0").reportable("me"));
+        let text = login("bocal", "pts/0", "10.23.1.3").describe("me");
+        assert!(
+            text.starts_with("bocal signed in from 10.23.1.3 on pts/0 at "),
+            "{text}"
+        );
+        // Control characters in a remote name are dropped.
+        assert_eq!(field(b"evil\x1b[2J\0junk"), "evil[2J");
+    }
+
+    #[test]
+    fn follows_new_logins_only_and_notices_rotation() {
+        let dir = std::env::temp_dir().join(format!("bc-wtmp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wtmp");
+        std::fs::write(&path, record(USER_PROCESS, "pts/0", "old", "1.1.1.1", 1)).unwrap();
+        let mut follower = Follower::new(&path);
+        assert!(follower.read().is_empty(), "history isn't reported");
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        use std::io::Write;
+        f.write_all(&record(USER_PROCESS, "pts/1", "bocal", "10.23.1.3", 2))
+            .unwrap();
+        // Half of the next record: not read until it's whole.
+        let next = record(USER_PROCESS, "pts/2", "root", "10.0.0.9", 3);
+        f.write_all(&next[..100]).unwrap();
+        let found = follower.read();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].user, "bocal");
+        f.write_all(&next[100..]).unwrap();
+        assert_eq!(follower.read()[0].user, "root");
+        assert!(follower.read().is_empty());
+        // Rotated: a new file is read from its start.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, record(USER_PROCESS, "pts/3", "new", "10.9.9.9", 4)).unwrap();
+        assert_eq!(follower.read()[0].user, "new");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
