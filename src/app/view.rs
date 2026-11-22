@@ -1105,12 +1105,16 @@ impl App {
                             icon(Icon::AlertCircle, 18).style(k.warning),
                             column![
                                 strong(format!("Original backup of {} is still here", dir.display()), 13, k.text),
-                                label("This unencrypted copy is from setup. Check your unlocked files, then delete it.", 12, k.secondary),
+                                label("This unencrypted copy from setup is not protected: anyone who can read your home folder, including the school's administrators, can open it. Check your unlocked files, then delete it.", 12, k.secondary),
                                 mono(backup.display(), k.secondary),
                             ]
                             .spacing(3)
                             .width(Length::Fill),
-                            btn(k, Btn::Push, Some(Icon::ExternalLink), "Show in Files", Some(Msg::ReviewBackup(dir.clone()))),
+                            column![
+                                btn(k, Btn::Push, Some(Icon::ExternalLink), "Show in Files", Some(Msg::ReviewBackup(dir.clone()))),
+                                btn(k, Btn::Destructive, None, "Delete backup", Some(Msg::DeleteBackup(dir.clone()))),
+                            ]
+                            .spacing(6),
                         ]
                         .spacing(10)
                         .align_items(Alignment::Center),
@@ -1671,9 +1675,15 @@ impl App {
                         None,
                     ))
                     .push(fact(
+                        Icon::AlertCircle,
+                        "Lock your screen when you step away",
+                        "With face unlock on, anyone who uses your session while it is unlocked can read your folder password from the keyring (for example in Passwords and Keys), even while your folders are locked. Run ft_lock every time you leave your seat; the campus only locks by itself after 5 idle minutes.".into(),
+                        None,
+                    ))
+                    .push(fact(
                         Icon::InfoCircle,
                         "Good to know",
-                        "Face unlock is a convenience, not extra security: a program running as you could still open BeauCold's keyring the way BeauCold does. Your password keeps working.".into(),
+                        "Face unlock is a convenience, not extra security. Programs running as you can read the keyring too. Your password keeps working.".into(),
                         None,
                     ))
                     .push(actions(next("Continue", true)));
@@ -1994,6 +2004,30 @@ impl App {
                     .push(self.secret(k, "Current folder password", &self.pass, Msg::Pass))
                     .push(self.buttons(k, ("Cancel", Msg::Close), (if self.busy { "Restoring…" } else { "Remove encryption" }, Btn::Destructive, Msg::Confirm)));
             }
+            Modal::DeleteBackup(path) => {
+                body = body
+                    .push(title("Delete the original backup?"))
+                    .push(mono(path.display(), k.text))
+                    .push(para("This permanently deletes the unencrypted copy BeauCold kept when you set up encryption. Your encrypted folder is not touched. Unlock it first and check your files are all there."))
+                    .push(para("Files deleted from a shared disk can sometimes still be recovered, and copies made before encryption may remain in your school's server backups."))
+                    .push(self.secret(k, "Current folder password", &self.pass, Msg::Pass));
+                if !self.error.is_empty() {
+                    body = body.push(label(&self.error, 12, k.danger));
+                }
+                body = body.push(self.buttons(
+                    k,
+                    ("Cancel", Msg::Close),
+                    (
+                        if self.busy {
+                            "Deleting…"
+                        } else {
+                            "Delete backup"
+                        },
+                        Btn::Destructive,
+                        Msg::Confirm,
+                    ),
+                ));
+            }
             Modal::ForgetFace => {
                 body = body
                     .push(title("Forget your enrolled face?"))
@@ -2044,7 +2078,7 @@ impl App {
                         btn(k, Btn::Push, None, "Forget face", (!self.busy && self.face_enrolled).then_some(Msg::ForgetFacePrompt)),
                         btn(k, Btn::Push, None, "Forget saved password", (!self.busy).then_some(Msg::FaceForget)),
                     ].spacing(8))
-                    .push(para("Saves your folder password in the desktop keyring so the camera can unlock your folders. Other apps with access to your unlocked keyring can read it too."))
+                    .push(para("Saves your folder password in the desktop keyring so the camera can unlock your folders. Anyone using your unlocked session, and any program running as you, can read it from there: lock your screen with ft_lock whenever you step away."))
                     .push(self.secret(k, "Current folder password", &self.pass, Msg::Pass));
                 if !self.error.is_empty() && self.halo.is_none() {
                     body = body.push(label(&self.error, 12, k.danger));
@@ -2061,6 +2095,7 @@ impl App {
                 body = body
                     .push(title("Change folder password"))
                     .push(para("Uses your current password to change the password for every encrypted folder."))
+                    .push(para("Your files keep the same encryption key; only the password that opens it changes. If someone may know your old password and could have a copy of your files from before (for example a server backup), choose Remove all encryption and set the folders up again instead: that gives them a new key."))
                     .push(self.secret(k, "Current password", &self.current_password, Msg::CurrentPassword))
                     .push(self.secret(k, "New password", &self.pass, Msg::Pass))
                     .push(self.secret(k, "Confirm new password", &self.again, Msg::Again));

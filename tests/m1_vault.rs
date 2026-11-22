@@ -453,6 +453,17 @@ fn roundtrip(install: bool) {
         beaucold::config::Config::load(&p).unwrap().encrypt_dirs,
         vec![second.clone()]
     );
+    // The setup backup is deleted only with the right password, and only once.
+    let second_backup = vault::retained_backup(&p, &second).unwrap();
+    assert!(vault::delete_backup(&p, &second, "wrong").is_err());
+    assert_eq!(
+        fs::read(second_backup.join("note")).unwrap(),
+        b"another directory"
+    );
+    vault::delete_backup(&p, &second, "updated").unwrap();
+    assert!(!second_backup.parent().unwrap().exists());
+    assert!(vault::retained_backup(&p, &second).is_none());
+    assert!(vault::delete_backup(&p, &second, "updated").is_err());
     vault::remove_encryption(&p, &second, "updated").unwrap();
     assert_eq!(vault::count(&p), Ok(0));
     assert_eq!(fs::read(second.join("note")).unwrap(), b"another directory");

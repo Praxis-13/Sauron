@@ -28,8 +28,8 @@ mod overlay;
 mod reset;
 mod space;
 pub use overlay::{
-    change_password, heal_missing, managed, removal_paths, remove_encryption, retained_backup,
-    unlocked_dirs,
+    change_password, delete_backup, heal_missing, managed, removal_paths, remove_encryption,
+    retained_backup, unlocked_dirs,
 };
 
 type Result<T> = std::result::Result<T, String>;

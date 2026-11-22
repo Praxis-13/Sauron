@@ -1,8 +1,9 @@
-# User-facing "What's new" lines for BeauCold 0.4.8-alpha.
+# User-facing "What's new" lines for BeauCold 0.4.9-alpha.
 # Blank lines and "#" comments are ignored; see MAINTAINERS.md for details.
 
-- Shows your gocryptfs version and warns in the Vault tab when it is older than 1.8.0
-- One-click gocryptfs updates on Debian/Ubuntu when a newer APT package is available
-- Warns clearly when your gocryptfs copy has unsafe permissions instead of calling it missing
-- Tells you when the gocryptfs version can't be read rather than showing it as up to date
-- Cleaner Monitor tab: no more sweeping tile animation, and Custom ports moved to the end
+- Security update: fixes from a full review of the app
+- New Delete backup button removes the unencrypted copy kept from folder setup (needs your folder password)
+- Screenshot alerts now also catch programs grabbing a single window or capturing windows the way OBS does
+- Face unlock setup now warns that anyone using your unlocked session can read your saved folder password: lock with ft_lock when you step away
+- Change password now explains that your files keep the same encryption key, and when to set folders up again instead
+- Safer releases: updates are now signed on a machine that never compiles code

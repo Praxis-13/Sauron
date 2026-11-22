@@ -28,6 +28,12 @@ Before pushing a release to `main`:
 
 CI will then run `fmt`, `clippy`, `build --release --locked`, `test --release --locked`, package and Ed25519-sign the release, upload it to Cloudflare R2, update `latest.txt`, and create a GitHub Release tagged `build-<run_number>`.
 
+The work is split so the signing key is never on a machine that compiles code:
+
+- **`build`** compiles, tests and packages the release. It has **no secrets**: build scripts, procedural macros and tests from every dependency run here, so a compromised crate could not steal the signing key or the R2 credentials.
+- **`publish`** downloads the packaged files, then signs and uploads them. It never runs `cargo build` or `cargo test` and uses no cache.
+- Every third-party action is pinned to a full commit SHA (the tag is in a comment). To update one, look up the new tag's commit (`git ls-remote --tags https://github.com/<owner>/<repo>`) and replace the SHA; never go back to a bare `@v2`-style tag.
+
 ---
 
 ## 2. Writing "What's new" (`release/notes.txt`)

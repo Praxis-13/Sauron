@@ -61,6 +61,8 @@ pub enum Msg {
     FolderChosen(Result<Option<String>, String>),
     Remove(usize),
     ReviewBackup(PathBuf),
+    DeleteBackup(PathBuf),
+    BackupDeleted(Result<String, String>),
     BackupOpened(Result<(), String>),
     EncryptionRemoved(PathBuf, Result<String, String>),
     Background,
@@ -174,6 +176,8 @@ enum Modal {
     FaceSettings,
     ForgetFace,
     RemoveEncryption(PathBuf),
+    /// Deleting the unencrypted copy of a folder kept from setup.
+    DeleteBackup(PathBuf),
     ChangePassword,
     Threat(Peer, String),
     Session(String),
@@ -1378,6 +1382,23 @@ impl Application for App {
                 }
                 self.notice = "The original backup is no longer at the recorded path.".into();
             }
+            Msg::DeleteBackup(dir) => {
+                if vault::retained_backup(&self.p, &dir).is_some() {
+                    self.open(Modal::DeleteBackup(dir));
+                } else {
+                    self.notice = "The original backup is no longer at the recorded path.".into();
+                }
+            }
+            Msg::BackupDeleted(result) => {
+                self.busy = false;
+                match result {
+                    Ok(message) => {
+                        self.notice = message;
+                        self.next();
+                    }
+                    Err(error) => self.error = error,
+                }
+            }
             Msg::BackupOpened(result) => {
                 if let Err(error) = result {
                     self.notice = error;
@@ -2141,6 +2162,30 @@ impl Application for App {
                                 .map(|_| "Face unlock enabled.".into())
                         },
                         Msg::FaceConfigured,
+                    );
+                }
+                if let Some(Modal::DeleteBackup(path)) = &self.modal {
+                    if self.busy {
+                        return Command::none();
+                    }
+                    if self.pass.is_empty() {
+                        self.error = "Enter your current folder password.".into();
+                        return Command::none();
+                    }
+                    let path = path.clone();
+                    let paths = self.p.clone();
+                    let pass = std::mem::take(&mut self.pass);
+                    self.busy = true;
+                    self.error.clear();
+                    return Command::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                vault::delete_backup(&paths, &path, &pass)
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?
+                        },
+                        Msg::BackupDeleted,
                     );
                 }
                 if let Some(Modal::RemoveEncryption(path)) = &self.modal {

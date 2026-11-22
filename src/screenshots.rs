@@ -4,10 +4,14 @@
 //! the X server for the screen's contents. What BeauCold can do is notice
 //! every such request as it happens. The X server's RECORD extension shows
 //! the requests other programs send; a screenshot is a `GetImage` (or the
-//! faster MIT-SHM `ShmGetImage`) of the whole screen, the root window.
-//! Programs reading back their own windows ask for those windows instead, so
-//! they are not counted. The X-Resource extension then names the program that
-//! sent the request.
+//! faster MIT-SHM `ShmGetImage`) of the whole screen, the root window, or of
+//! another program's window. Copying another program's window into a picture
+//! of one's own (`CopyArea`, `CopyPlane`, RENDER's `CreatePicture`) or naming
+//! its contents with Composite (`NameWindowPixmap`, how window capture works)
+//! counts too. Every X client gets its own range of resource IDs, so an ID
+//! tells who created the window: programs reading back their own windows are
+//! not counted, nor is the desktop's compositor, which draws every window.
+//! The X-Resource extension then names the program that sent the request.
 //!
 //! Screenshot tools, VNC servers and screen sharing all work this way, so one
 //! alert covers them all: a screenshot alerts once; continuous capture alerts
@@ -102,8 +106,15 @@ impl Saved {
 
 /// `GetImage` in the core protocol.
 const GET_IMAGE: u8 = 73;
+/// `CopyArea` and `CopyPlane` in the core protocol.
+const COPY_AREA: u8 = 62;
+const COPY_PLANE: u8 = 63;
 /// `ShmGetImage` in MIT-SHM.
 const SHM_GET_IMAGE: u8 = 4;
+/// `NameWindowPixmap` in Composite.
+const NAME_WINDOW_PIXMAP: u8 = 6;
+/// `CreatePicture` in RENDER.
+const CREATE_PICTURE: u8 = 4;
 /// RECORD categories.
 const FROM_CLIENT: u8 = 1;
 const CLIENT_DIED: u8 = 3;
@@ -111,7 +122,8 @@ const END_OF_DATA: u8 = 5;
 /// A capture counts as new again after this long without requests.
 pub const QUIET: Duration = Duration::from_secs(10);
 
-/// A request for the screen's contents: which drawable, and how much of it.
+/// A request for a drawable's contents: which drawable, and how much of it
+/// (0 by 0 when the request doesn't say).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Read {
     pub drawable: u32,
@@ -119,9 +131,24 @@ pub struct Read {
     pub height: u16,
 }
 
-/// Find `GetImage` and `ShmGetImage` requests in RECORD data, which holds one
-/// or more whole client requests in the client's byte order.
-pub fn image_reads(mut data: &[u8], swapped: bool, shm_major: Option<u8>) -> Vec<Read> {
+/// The extensions' request numbers on this X server, where it has them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Majors {
+    pub shm: Option<u8>,
+    pub composite: Option<u8>,
+    pub render: Option<u8>,
+}
+
+/// Whether reading `drawable` reads pixels its reader didn't make: the root
+/// window (made by the server) or a window or pixmap of another client. The
+/// part of an ID outside `mask` is the base of the client that created it.
+pub fn foreign(drawable: u32, reader_base: u32, mask: u32) -> bool {
+    drawable & !mask != reader_base
+}
+
+/// Find requests that read a drawable's contents in RECORD data, which holds
+/// one or more whole client requests in the client's byte order.
+pub fn image_reads(mut data: &[u8], swapped: bool, majors: Majors) -> Vec<Read> {
     let u16_at = |b: &[u8], i: usize| {
         let v = [b[i], b[i + 1]];
         if swapped == cfg!(target_endian = "little") {
@@ -150,14 +177,32 @@ pub fn image_reads(mut data: &[u8], swapped: bool, shm_major: Option<u8>) -> Vec
             break;
         }
         let request = &data[..len];
-        let image = request[0] == GET_IMAGE
-            || (Some(request[0]) == shm_major && request[1] == SHM_GET_IMAGE);
-        if image && request.len() >= body + 16 {
-            found.push(Read {
-                drawable: u32_at(request, body + 4),
-                width: u16_at(request, body + 12),
-                height: u16_at(request, body + 14),
-            });
+        let (opcode, minor) = (Some(request[0]), request[1]);
+        // (where the drawable is, where its width and height are, the
+        // smallest valid request)
+        let layout = if opcode == Some(GET_IMAGE) || opcode == majors.shm && minor == SHM_GET_IMAGE
+        {
+            Some((4, Some(12), 16))
+        } else if opcode == Some(COPY_AREA) || opcode == Some(COPY_PLANE) {
+            Some((4, Some(24), 28))
+        } else if opcode == majors.composite && minor == NAME_WINDOW_PIXMAP {
+            Some((4, None, 12))
+        } else if opcode == majors.render && minor == CREATE_PICTURE {
+            Some((8, None, 20))
+        } else {
+            None
+        };
+        if let Some((at, size, min)) = layout {
+            if request.len() >= body + min {
+                let (width, height) = size.map_or((0, 0), |w| {
+                    (u16_at(request, body + w), u16_at(request, body + w + 2))
+                });
+                found.push(Read {
+                    drawable: u32_at(request, body + at),
+                    width,
+                    height,
+                });
+            }
         }
         data = &data[len..];
     }
@@ -212,6 +257,37 @@ fn client_pid(conn: &RustConnection, xid_base: u32) -> Option<u32> {
     reply.ids.first()?.value.first().copied()
 }
 
+/// The desktop compositor's client base, looked up again every few seconds
+/// in case it restarts. It owns the `_NET_WM_CM_S<screen>` selection.
+#[derive(Default)]
+struct Compositor {
+    base: Option<u32>,
+    checked: Option<Instant>,
+}
+
+impl Compositor {
+    fn base(&mut self, conn: &RustConnection, selection: &str, mask: u32) -> Option<u32> {
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        if self
+            .checked
+            .map_or(true, |t| t.elapsed() >= Duration::from_secs(5))
+        {
+            self.checked = Some(Instant::now());
+            self.base = (|| {
+                let atom = conn
+                    .intern_atom(true, selection.as_bytes())
+                    .ok()?
+                    .reply()
+                    .ok()?
+                    .atom;
+                let owner = conn.get_selection_owner(atom).ok()?.reply().ok()?.owner;
+                (atom != 0 && owner != 0).then_some(owner & !mask)
+            })();
+        }
+        self.base
+    }
+}
+
 /// Stops the watcher when dropped.
 pub struct Watcher {
     control: Arc<RustConnection>,
@@ -231,7 +307,7 @@ impl Drop for Watcher {
 /// thread until the returned [`Watcher`] is dropped.
 pub fn watch(send: impl Fn(Event) + Send + 'static) -> Result<Watcher, String> {
     let unavailable = |why: &str| format!("Screenshot alerts can't run here: {why}.");
-    let (control, _) = RustConnection::connect(None)
+    let (control, screen) = RustConnection::connect(None)
         .map_err(|_| unavailable("no X display (Wayland sessions aren't supported yet)"))?;
     let (data, _) = RustConnection::connect(None).map_err(|_| unavailable("no X display"))?;
     for name in [record::X11_EXTENSION_NAME, res::X11_EXTENSION_NAME] {
@@ -241,42 +317,57 @@ pub fn watch(send: impl Fn(Event) + Send + 'static) -> Result<Watcher, String> {
             )));
         }
     }
-    let shm_major = control
-        .extension_information(x11rb::protocol::shm::X11_EXTENSION_NAME)
-        .ok()
-        .flatten()
-        .map(|e| e.major_opcode);
-    let roots: Vec<u32> = control.setup().roots.iter().map(|r| r.root).collect();
+    let major = |name: &'static str| {
+        control
+            .extension_information(name)
+            .ok()
+            .flatten()
+            .map(|e| e.major_opcode)
+    };
+    let majors = Majors {
+        shm: major(x11rb::protocol::shm::X11_EXTENSION_NAME),
+        composite: major("Composite"),
+        render: major("RENDER"),
+    };
+    let mask = control.setup().resource_id_mask;
     let none8 = record::Range8 { first: 0, last: 0 };
     let none_ext = record::ExtRange {
         major: none8,
         minor: record::Range16 { first: 0, last: 0 },
     };
-    let mut ranges = vec![record::Range {
-        core_requests: record::Range8 {
-            first: GET_IMAGE,
-            last: GET_IMAGE,
-        },
+    let range = |first: u8, last: u8, ext: Option<(u8, u8)>| record::Range {
+        core_requests: record::Range8 { first, last },
         core_replies: none8,
-        ext_requests: none_ext,
-        ext_replies: none_ext,
-        delivered_events: none8,
-        device_events: none8,
-        errors: none8,
-        client_started: false,
-        client_died: true,
-    }];
-    if let Some(major) = shm_major {
-        ranges[0].ext_requests = record::ExtRange {
+        ext_requests: ext.map_or(none_ext, |(major, minor)| record::ExtRange {
             major: record::Range8 {
                 first: major,
                 last: major,
             },
             minor: record::Range16 {
-                first: u16::from(SHM_GET_IMAGE),
-                last: u16::from(SHM_GET_IMAGE),
+                first: u16::from(minor),
+                last: u16::from(minor),
             },
-        };
+        }),
+        ext_replies: none_ext,
+        delivered_events: none8,
+        device_events: none8,
+        errors: none8,
+        client_started: false,
+        client_died: false,
+    };
+    let mut ranges = vec![
+        range(GET_IMAGE, GET_IMAGE, None),
+        range(COPY_AREA, COPY_PLANE, None),
+    ];
+    ranges[0].client_died = true;
+    for (major, minor) in [
+        (majors.shm, SHM_GET_IMAGE),
+        (majors.composite, NAME_WINDOW_PIXMAP),
+        (majors.render, CREATE_PICTURE),
+    ] {
+        if let Some(major) = major {
+            ranges.push(range(0, 0, Some((major, minor))));
+        }
     }
     let context = control.generate_id().map_err(|e| e.to_string())?;
     control
@@ -287,6 +378,7 @@ pub fn watch(send: impl Fn(Event) + Send + 'static) -> Result<Watcher, String> {
     let control = Arc::new(control);
     let lookup = Arc::clone(&control);
     let own_pid = std::process::id();
+    let compositor_selection = format!("_NET_WM_CM_S{screen}");
     std::thread::Builder::new()
         .name("screenshot watch".into())
         .spawn(move || {
@@ -301,6 +393,7 @@ pub fn watch(send: impl Fn(Event) + Send + 'static) -> Result<Watcher, String> {
             };
             send(Event::Watching);
             let mut throttle = Throttle::default();
+            let mut compositor = Compositor::default();
             for reply in replies {
                 let Ok(reply) = reply else { break };
                 match reply.category {
@@ -312,10 +405,15 @@ pub fn watch(send: impl Fn(Event) + Send + 'static) -> Result<Watcher, String> {
                     FROM_CLIENT => (),
                     _ => continue,
                 }
-                let screen_reads = image_reads(&reply.data, reply.client_swapped, shm_major)
+                let screen_reads = image_reads(&reply.data, reply.client_swapped, majors)
                     .into_iter()
-                    .filter(|r| roots.contains(&r.drawable));
+                    .filter(|r| foreign(r.drawable, reply.xid_base, mask));
                 for read in screen_reads {
+                    // The compositor draws every window, so it reads them all.
+                    if compositor.base(&lookup, &compositor_selection, mask) == Some(reply.xid_base)
+                    {
+                        continue;
+                    }
                     if !throttle.fresh(reply.xid_base, Instant::now()) {
                         continue;
                     }
@@ -585,8 +683,12 @@ mod tests {
         let mut data = request(GET_IMAGE, 2, 0x1e5, 1920, 1080);
         data.extend(request(130, SHM_GET_IMAGE, 0x1e5, 800, 600));
         data.extend(request(130, 3, 0x1e5, 10, 10)); // ShmPutImage: not a read
+        let shm = Majors {
+            shm: Some(130),
+            ..Majors::default()
+        };
         assert_eq!(
-            image_reads(&data, false, Some(130)),
+            image_reads(&data, false, shm),
             [
                 Read {
                     drawable: 0x1e5,
@@ -601,17 +703,82 @@ mod tests {
             ]
         );
         // Without MIT-SHM only the core request counts.
-        assert_eq!(image_reads(&data, false, None).len(), 1);
+        assert_eq!(image_reads(&data, false, Majors::default()).len(), 1);
         // Truncated or nonsense data is ignored rather than misread.
-        assert!(image_reads(&data[..10], false, Some(130)).is_empty());
-        assert!(image_reads(&[GET_IMAGE, 0, 0, 0], false, None).is_empty());
+        assert!(image_reads(&data[..10], false, shm).is_empty());
+        assert!(image_reads(&[GET_IMAGE, 0, 0, 0], false, Majors::default()).is_empty());
+    }
+
+    /// A request with 32-bit `words` after its 4-byte header.
+    fn raw(opcode: u8, minor: u8, words: &[u32]) -> Vec<u8> {
+        let mut r = vec![opcode, minor];
+        r.extend_from_slice(&(1 + words.len() as u16).to_ne_bytes());
+        for w in words {
+            r.extend_from_slice(&w.to_ne_bytes());
+        }
+        r
+    }
+
+    #[test]
+    fn finds_copies_and_window_captures() {
+        let majors = Majors {
+            shm: Some(130),
+            composite: Some(142),
+            render: Some(139),
+        };
+        // CopyArea src=0x600001 dst=0x400002 gc, src x/y, dst x/y, 640x480.
+        let copy = raw(
+            COPY_AREA,
+            0,
+            &[
+                0x600001,
+                0x400002,
+                0x400003,
+                0,
+                0,
+                u32::from_ne_bytes({
+                    let mut b = [0; 4];
+                    b[..2].copy_from_slice(&640u16.to_ne_bytes());
+                    b[2..].copy_from_slice(&480u16.to_ne_bytes());
+                    b
+                }),
+            ],
+        );
+        let mut data = copy.clone();
+        data.extend(raw(
+            COPY_PLANE,
+            0,
+            &[0x600001, 0x400002, 0x400003, 0, 0, 0, 1],
+        ));
+        data.extend(raw(142, NAME_WINDOW_PIXMAP, &[0x600001, 0x400004]));
+        data.extend(raw(142, 7, &[0x600001])); // another Composite request
+        data.extend(raw(139, CREATE_PICTURE, &[0x400005, 0x600001, 0x21, 0]));
+        data.extend(raw(139, 8, &[0, 0, 0, 0])); // a RENDER drawing request
+        let reads = image_reads(&data, false, majors);
+        assert_eq!(reads.len(), 4, "{reads:?}");
+        assert!(reads.iter().all(|r| r.drawable == 0x600001), "{reads:?}");
+        assert_eq!((reads[0].width, reads[0].height), (640, 480));
+        // Without the extensions only the core copies count.
+        assert_eq!(image_reads(&data, false, Majors::default()).len(), 2);
+    }
+
+    #[test]
+    fn only_other_programs_pixels_count() {
+        let mask = 0x001f_ffff;
+        let reader = 0x0060_0000;
+        // Its own windows and pixmaps are its own business.
+        assert!(!foreign(0x0060_0001, reader, mask));
+        assert!(!foreign(0x0060_1234, reader, mask));
+        // The root window (made by the server) and another program's window aren't.
+        assert!(foreign(0x0000_03d6, reader, mask));
+        assert!(foreign(0x0480_000b, reader, mask));
     }
 
     #[test]
     fn reads_byte_swapped_clients() {
         let r = sent(GET_IMAGE, 2, 0x1e5, 1920, 1080, true);
         assert_eq!(
-            image_reads(&r, true, None),
+            image_reads(&r, true, Majors::default()),
             [Read {
                 drawable: 0x1e5,
                 width: 1920,

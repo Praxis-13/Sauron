@@ -22,6 +22,47 @@ pub fn retained_backup(p: &AppPaths, path: &Path) -> Option<PathBuf> {
     let saved = backup(path).join("original");
     (identity(&saved).ok()? == source_id).then_some(saved)
 }
+/// Delete the unencrypted copy of a folder kept from setup. Needs the folder
+/// password, so someone at your unlocked desk can't throw it away, and only
+/// ever removes that exact recorded copy.
+pub fn delete_backup(p: &AppPaths, selected: &Path, pass: &str) -> Result<String> {
+    if pass.is_empty() || pass.len() > 1023 || pass.bytes().any(|b| matches!(b, 0 | 10 | 13)) {
+        return Err("Enter your current folder password.".into());
+    }
+    let _lock = operation_lock(p)?;
+    let path = validate(p, selected, false)?;
+    let root = store(p, &path);
+    if fs::read(root.join("path")).map_err(err)? != path.as_os_str().as_bytes() {
+        return Err("Vault registration does not match the selected folder.".into());
+    }
+    let missing = || "The original backup is no longer at the recorded path.".to_string();
+    let saved = retained_backup(p, &path).ok_or_else(missing)?;
+    {
+        let work = Temp::new(&p.vault_dir)?;
+        rewrap_copy(p, &path, &gocryptfs_path(p)?, &work.0, pass, pass)?;
+    }
+    let holder = backup(&path);
+    let m = fs::symlink_metadata(&holder).map_err(err)?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } {
+        return Err(format!("Unsafe backup directory: {}", holder.display()));
+    }
+    // The copy must still be the one recorded at setup, with nothing mounted inside.
+    if retained_backup(p, &path).as_deref() != Some(saved.as_path()) {
+        return Err(missing());
+    }
+    removable_tree(&holder)?;
+    remove_staged_tree(&holder).map_err(|e| {
+        format!(
+            "Part of the original backup could not be deleted ({e}). Retry, or delete {} yourself.",
+            holder.display()
+        )
+    })?;
+    sync_dir(path.parent().ok_or("Invalid folder")?)?;
+    Ok(format!(
+        "Original backup of {} deleted. Copies made before encryption may still exist in your school's server backups.",
+        path.display()
+    ))
+}
 fn mkdir(path: &Path) -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(path).map_err(err)
 }

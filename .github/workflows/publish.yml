@@ -16,7 +16,7 @@ jobs:
   fmt:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Select Rust
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt
@@ -29,7 +29,7 @@ jobs:
   clippy:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -39,17 +39,22 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
       # Keeps compiled dependencies between runs; only BeauCold is rebuilt.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy
         run: cargo clippy --locked --all-targets
 
-  publish:
+  # Compiling runs code from every dependency (build scripts, procedural
+  # macros, tests), so this job gets no secrets at all: it hands the packaged
+  # files to the publish job, which signs and uploads them without compiling.
+  build:
     needs: fmt
     runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          fetch-depth: 0
+          persist-credentials: false
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -60,32 +65,18 @@ jobs:
           rustup default stable
       # Keeps compiled dependencies between runs; only BeauCold is rebuilt.
       # Saved even when tests fail, so the next run still starts warm.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
-      - name: Require the update signing key
+      - name: Read the update public key
         # A release without the public key could never verify its next update.
         env:
           UPDATE_PUBLIC_KEY: ${{ vars.BEAUCOLD_UPDATE_PUBLIC_KEY }}
-          UPDATE_SIGNING_KEY: ${{ secrets.BEAUCOLD_UPDATE_SIGNING_KEY }}
-          KEY_SAVED_AS_SECRET: ${{ secrets.BEAUCOLD_UPDATE_PUBLIC_KEY != '' }}
         run: |
           # Forgive pasted spaces, newlines and upper-case hex.
           key=$(printf '%s' "$UPDATE_PUBLIC_KEY" | tr -d '[:space:]' | tr 'A-F' 'a-f')
-          if [[ -z "$key" && "$KEY_SAVED_AS_SECRET" == "true" ]]; then
-            echo "::error::BEAUCOLD_UPDATE_PUBLIC_KEY was saved as a secret. Move it to the Variables tab (Settings > Secrets and variables > Actions > Variables)."
-            exit 1
-          fi
-          if [[ -z "$key" ]]; then
-            echo "::error::The BEAUCOLD_UPDATE_PUBLIC_KEY repository variable is missing. Add it under Settings > Secrets and variables > Actions > Variables."
-            exit 1
-          fi
           if [[ ! "$key" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "::error::BEAUCOLD_UPDATE_PUBLIC_KEY must be 64 hex characters (0-9, a-f); it has ${#key}."
-            exit 1
-          fi
-          if [[ -z "$UPDATE_SIGNING_KEY" ]]; then
-            echo "::error::The BEAUCOLD_UPDATE_SIGNING_KEY secret is missing. Add the whole .pem file under Settings > Secrets and variables > Actions > Secrets."
+            echo "::error::The BEAUCOLD_UPDATE_PUBLIC_KEY repository variable must be 64 hex characters (0-9, a-f); it has ${#key}. Add it under Settings > Secrets and variables > Actions > Variables."
             exit 1
           fi
           echo "UPDATE_PUBLIC_KEY_HEX=$key" >> "$GITHUB_ENV"
@@ -100,6 +91,7 @@ jobs:
           SCREENGUARD_BUILD: ${{ github.run_number }}
         run: BEAUCOLD_UPDATE_KEY="$UPDATE_PUBLIC_KEY_HEX" cargo test --release --locked
       - name: Package
+        id: version
         run: |
           set -euo pipefail
           mkdir -p dist legacy
@@ -108,6 +100,59 @@ jobs:
           # expect a program called `screenguard` inside: same program, old name.
           cp target/release/beaucold legacy/screenguard
           tar -czf dist/screenguard-linux-x86_64.tar.gz -C legacy screenguard
+          version=$(cargo metadata --locked --offline --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "beaucold").version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: packages
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Holds the signing key and the R2 credentials. It never compiles or runs
+  # code from the repository's dependencies, and uses no cache.
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: packages
+          path: dist
+      - name: Require the update signing key
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.BEAUCOLD_UPDATE_PUBLIC_KEY }}
+          UPDATE_SIGNING_KEY: ${{ secrets.BEAUCOLD_UPDATE_SIGNING_KEY }}
+          KEY_SAVED_AS_SECRET: ${{ secrets.BEAUCOLD_UPDATE_PUBLIC_KEY != '' }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          key=$(printf '%s' "$UPDATE_PUBLIC_KEY" | tr -d '[:space:]' | tr 'A-F' 'a-f')
+          if [[ -z "$key" && "$KEY_SAVED_AS_SECRET" == "true" ]]; then
+            echo "::error::BEAUCOLD_UPDATE_PUBLIC_KEY was saved as a secret. Move it to the Variables tab (Settings > Secrets and variables > Actions > Variables)."
+            exit 1
+          fi
+          if [[ ! "$key" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::BEAUCOLD_UPDATE_PUBLIC_KEY must be 64 hex characters (0-9, a-f); it has ${#key}."
+            exit 1
+          fi
+          if [[ -z "$UPDATE_SIGNING_KEY" ]]; then
+            echo "::error::The BEAUCOLD_UPDATE_SIGNING_KEY secret is missing. Add the whole .pem file under Settings > Secrets and variables > Actions > Secrets."
+            exit 1
+          fi
+          # The version comes from the build job; accept only a plain version.
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Unexpected version from the build job: $VERSION"
+            exit 1
+          fi
+          echo "UPDATE_PUBLIC_KEY_HEX=$key" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Checksums
+        run: |
+          set -euo pipefail
           cd dist
           sha256sum beaucold-linux-x86_64.tar.gz > beaucold-linux-x86_64.tar.gz.sha256
           # Older updaters accept exactly one line here, for the old file name.
@@ -168,7 +213,7 @@ jobs:
           UPDATE_SIGNING_KEY: ${{ secrets.BEAUCOLD_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          version=$(cargo metadata --locked --offline --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "beaucold").version')
+          version="$VERSION"
           # RELEASE.v2 describes the beaucold download (current updaters);
           # RELEASE keeps format 1 for the screenguard download (older updaters).
           record() {
@@ -219,8 +264,7 @@ jobs:
           R2_BUCKET: ${{ vars.R2_BUCKET }}
         run: |
           aws s3 cp dist/ "s3://${R2_BUCKET}/builds/${GITHUB_SHA}/" --recursive --endpoint-url "$R2_ENDPOINT"
-          version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "beaucold"))')
-          printf '%s %s %s\n' "${{ github.run_number }}" "$GITHUB_SHA" "$version" > latest.txt
+          printf '%s %s %s\n' "$GITHUB_RUN_NUMBER" "$GITHUB_SHA" "$VERSION" > latest.txt
           aws s3 cp latest.txt "s3://${R2_BUCKET}/latest.txt" --cache-control "no-store" --content-type "text/plain" --endpoint-url "$R2_ENDPOINT"
       - name: Mirror face models
         # Face unlock downloads these from R2 first and OpenCV's model zoo second.
@@ -252,12 +296,12 @@ jobs:
 
   github-release:
     name: Publish GitHub Release
-    needs: publish
+    needs: [build, publish]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -265,10 +309,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           R2_PUBLIC_URL: https://pub-1f3576770af447e9a331ae414103bab0.r2.dev
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
           tag="build-$GITHUB_RUN_NUMBER"
-          version=$(cargo metadata --locked --offline --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "beaucold").version')
+          version="$VERSION"
           title="BeauCold $version (build $GITHUB_RUN_NUMBER)"
           downloads="$R2_PUBLIC_URL/builds/$GITHUB_SHA"
           previous=$(git tag --merged "$GITHUB_SHA" --list 'build-[0-9]*' --sort=-version:refname | awk -F- -v build="$GITHUB_RUN_NUMBER" '$2 ~ /^[0-9]+$/ && $2+0 < build+0 {print; exit}')
