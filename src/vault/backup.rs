@@ -189,8 +189,11 @@ pub(super) fn recorded(p: &AppPaths, root: &Path) -> Option<PathBuf> {
     );
     let parent = local_disk(p)?.join(BACKUPS);
     let pm = fs::symlink_metadata(&parent).ok()?;
-    let inside = plain && dir.parent() == Some(parent.as_path())
-        && pm.is_dir() && pm.uid() == unsafe { libc::geteuid() } && pm.mode() & 0o077 == 0;
+    let inside = plain
+        && dir.parent() == Some(parent.as_path())
+        && pm.is_dir()
+        && pm.uid() == unsafe { libc::geteuid() }
+        && pm.mode() & 0o077 == 0;
     let m = fs::symlink_metadata(&dir).ok()?;
     (inside && m.is_dir() && m.uid() == unsafe { libc::geteuid() }).then_some(dir)
 }

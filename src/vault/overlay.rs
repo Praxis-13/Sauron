@@ -312,7 +312,11 @@ pub(super) fn unmount(path: &Path, tag: &str) -> Result<()> {
     Ok(())
 }
 pub(super) fn sync_contents(from: &Path, to: &Path, verify: bool) -> Result<()> {
-    let mode = if verify { SyncMode::Verify } else { SyncMode::CopyPlain };
+    let mode = if verify {
+        SyncMode::Verify
+    } else {
+        SyncMode::CopyPlain
+    };
     sync_files(from, to, &[], mode)
 }
 
@@ -332,7 +336,11 @@ pub(super) fn sync_excluding(
     verify: bool,
     excludes: &[String],
 ) -> Result<()> {
-    let mode = if verify { SyncMode::Verify } else { SyncMode::CopyEncrypted };
+    let mode = if verify {
+        SyncMode::Verify
+    } else {
+        SyncMode::CopyEncrypted
+    };
     sync_files(from, to, excludes, mode)
 }
 
@@ -648,11 +656,18 @@ fn import(p: &AppPaths, path: &Path, pass: &str, plan: backup::Plan) -> Result<V
                 if store(p, path).try_exists().map_err(err)?
                     || fs::read_dir(path).map_err(err)?.next().is_some()
                 {
-                    return Err(format!("{e} Your original backup is at {}.", kept.display()));
+                    return Err(format!(
+                        "{e} Your original backup is at {}.",
+                        kept.display()
+                    ));
                 }
                 let restored = backup::copy_checked(&kept, path);
                 return Err(match restored {
-                    Ok(()) => format!("{e} Your files are back in {}. The backup at {} is retained for retry.", path.display(), kept.display()),
+                    Ok(()) => format!(
+                        "{e} Your files are back in {}. The backup at {} is retained for retry.",
+                        path.display(),
+                        kept.display()
+                    ),
                     Err(r) => format!(
                         "{e} Putting the files back failed too ({r}); they are safe in {}.",
                         kept.display()

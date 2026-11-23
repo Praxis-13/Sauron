@@ -96,7 +96,11 @@ fn filesystem_space(dst: &Path) -> Result<libc::statvfs> {
 pub(super) fn sizes(source: &Path, dst: &Path) -> Result<Estimate> {
     let stat = filesystem_space(dst)?;
     let mut estimate = Estimate::default();
-    estimate.include(source, stat.f_frsize.max(1), fs::metadata(dst).map_err(err)?.dev())?;
+    estimate.include(
+        source,
+        stat.f_frsize.max(1),
+        fs::metadata(dst).map_err(err)?.dev(),
+    )?;
     Ok(estimate)
 }
 

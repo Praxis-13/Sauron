@@ -3884,15 +3884,19 @@ mod tests {
     fn other_open_profiles_preserve_the_existing_browser_subscription() {
         use std::hash::Hasher;
         let ids = |profiles: &[&str]| {
-            Subscription::batch(profiles.iter().map(|path| browser_watch(PathBuf::from(path))))
-                .into_recipes()
-                .into_iter()
-                .map(|recipe| {
-                    let mut hash = iced::advanced::Hasher::default();
-                    recipe.hash(&mut hash);
-                    hash.finish()
-                })
-                .collect::<Vec<_>>()
+            Subscription::batch(
+                profiles
+                    .iter()
+                    .map(|path| browser_watch(PathBuf::from(path))),
+            )
+            .into_recipes()
+            .into_iter()
+            .map(|recipe| {
+                let mut hash = iced::advanced::Hasher::default();
+                recipe.hash(&mut hash);
+                hash.finish()
+            })
+            .collect::<Vec<_>>()
         };
         let single = ids(&["firefox"]);
         let both = ids(&["chromium", "firefox"]);
