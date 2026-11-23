@@ -84,12 +84,29 @@ fn new_backup_dir(p: &AppPaths, path: &Path) -> Result<PathBuf> {
 
 /// Decide what to do with the originals of `dirs` before encrypting them.
 pub(super) fn plan(p: &AppPaths, dirs: &[&Path], allow_no_backup: bool) -> Result<Plan> {
-    let (encrypted, plain) = space::sizes(dirs.iter().copied(), &p.vault_dir)?;
     let home_free = space::free_bytes(&p.vault_dir)?;
-    // Some room to spare on the local disk for its own block rounding.
+    let mut encrypted = 0u64;
+    let mut plain = 0u64;
+    let mut reclaimed = 0u64;
+    let mut move_fits = true;
+    let mut new_backup = false;
+    for &dir in dirs {
+        let original = space::sizes(dir, &p.vault_dir)?;
+        let needed = if let Some(kept) = overlay::pending_backup(p, dir)? {
+            space::sizes(&kept, &p.vault_dir)?.bytes
+        } else {
+            new_backup = true;
+            plain = plain.saturating_add(original.plain);
+            original.bytes
+        };
+        encrypted = encrypted.saturating_add(needed);
+        reclaimed = reclaimed.saturating_add(original.reclaimable);
+        // A later folder has not freed any blocks when this import runs.
+        move_fits &= encrypted <= home_free.saturating_add(reclaimed);
+    }
     let disk_free = local_disk(p).and_then(|d| space::free_bytes(d).ok());
-    let disk_fits =
-        disk_free.is_some_and(|free| plain.saturating_add(plain / 20 + (1 << 20)) <= free);
+    let disk_fits = !new_backup
+        || disk_free.is_some_and(|free| plain.saturating_add(plain / 20 + (1 << 20)) <= free);
     if encrypted <= home_free {
         return if disk_fits {
             Ok(Plan::BackupAfter)
@@ -100,7 +117,7 @@ pub(super) fn plan(p: &AppPaths, dirs: &[&Path], allow_no_backup: bool) -> Resul
         };
     }
     // Moving the originals off the home folder frees their space.
-    if disk_fits && encrypted <= home_free.saturating_add(plain) {
+    if disk_fits && move_fits {
         return Ok(Plan::MoveFirst);
     }
     Err(NO_SPACE.into())
@@ -170,7 +187,10 @@ pub(super) fn recorded(p: &AppPaths, root: &Path) -> Option<PathBuf> {
         dir.components().next_back(),
         Some(std::path::Component::Normal(_))
     );
-    let inside = plain && dir.parent() == Some(p.local_disk.join(BACKUPS).as_path());
+    let parent = local_disk(p)?.join(BACKUPS);
+    let pm = fs::symlink_metadata(&parent).ok()?;
+    let inside = plain && dir.parent() == Some(parent.as_path())
+        && pm.is_dir() && pm.uid() == unsafe { libc::geteuid() } && pm.mode() & 0o077 == 0;
     let m = fs::symlink_metadata(&dir).ok()?;
     (inside && m.is_dir() && m.uid() == unsafe { libc::geteuid() }).then_some(dir)
 }

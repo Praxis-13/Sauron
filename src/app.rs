@@ -1346,12 +1346,12 @@ impl Application for App {
                 Subscription::none()
             },
             // A protected browser closing locks its folder.
-            browser_watch(
+            Subscription::batch(
                 self.open_dirs
                     .iter()
                     .filter(|d| beaucold::browsers::for_profile(&self.p.home_dir, d).is_some())
                     .cloned()
-                    .collect(),
+                    .map(browser_watch),
             ),
             // The setup waits for chosen browsers to close.
             if matches!(self.modal, Some(Modal::BrowserSetup(Guide::Check)))
@@ -3733,40 +3733,27 @@ fn running_browsers(
         .collect()
 }
 
-/// Open browser profiles, checked every two seconds on their own thread: when
-/// a browser that was running stops, its folder is reported for locking.
-fn browser_watch(profiles: Vec<PathBuf>) -> Subscription<Msg> {
-    if profiles.is_empty() {
-        return Subscription::none();
-    }
+/// Keep each profile's last observation while other profiles lock or unlock.
+fn browser_watch(profile: PathBuf) -> Subscription<Msg> {
     iced::subscription::unfold(
-        ("open browsers", profiles.clone()),
-        BTreeSet::<PathBuf>::new(),
-        move |mut running| {
-            let profiles = profiles.clone();
+        ("open browser", profile.clone()),
+        false,
+        move |mut was_running| {
+            let profile = profile.clone();
             async move {
                 loop {
-                    let checked = profiles.clone();
-                    let now: BTreeSet<PathBuf> = off_runtime("browser watch", move || {
-                        checked
-                            .into_iter()
-                            .filter(|p| {
-                                !beaucold::browsers::users_of(std::path::Path::new("/proc"), p)
-                                    .is_empty()
-                            })
-                            .collect()
+                    let checked = profile.clone();
+                    if let Ok(running) = off_runtime("browser watch", move || {
+                        !beaucold::browsers::users_of(std::path::Path::new("/proc"), &checked)
+                            .is_empty()
                     })
                     .await
-                    .unwrap_or_default();
-                    // One closed browser per message; the others stay in
-                    // `running` until their turn, the next time round.
-                    let closed: Vec<PathBuf> = running.difference(&now).cloned().collect();
-                    if let Some((first, rest)) = closed.split_first() {
-                        running = now;
-                        running.extend(rest.iter().cloned());
-                        return (Msg::BrowserClosed(first.clone()), running);
+                    {
+                        if was_running && !running {
+                            return (Msg::BrowserClosed(profile), false);
+                        }
+                        was_running = running;
                     }
-                    running = now;
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
@@ -3893,6 +3880,26 @@ fn check_updates(auto: bool) -> Command<Msg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn other_open_profiles_preserve_the_existing_browser_subscription() {
+        use std::hash::Hasher;
+        let ids = |profiles: &[&str]| {
+            Subscription::batch(profiles.iter().map(|path| browser_watch(PathBuf::from(path))))
+                .into_recipes()
+                .into_iter()
+                .map(|recipe| {
+                    let mut hash = iced::advanced::Hasher::default();
+                    recipe.hash(&mut hash);
+                    hash.finish()
+                })
+                .collect::<Vec<_>>()
+        };
+        let single = ids(&["firefox"]);
+        let both = ids(&["chromium", "firefox"]);
+        assert_eq!(single[0], both[1]);
+        assert_ne!(both[0], both[1]);
+    }
+
     #[test]
     fn setup_prompts_after_install_and_skips_an_existing_install() {
         let home = std::env::temp_dir().join(format!("sg-setup-{}", std::process::id()));

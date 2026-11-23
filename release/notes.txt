@@ -1,6 +1,6 @@
-# User-facing "What's new" lines for BeauCold 0.6.1-alpha.
+# User-facing "What's new" lines for BeauCold 0.6.2-alpha.
 # Blank lines and "#" comments are ignored; see MAINTAINERS.md for details.
 
-- Browser encryption: protect your browser's passwords, history and cookies with an encrypted folder, set up in a few guided steps
-- Detectors were optimized: faster and lighter monitoring
-- A lot of bugs were sent STRAIGHT TO HELL
+- Closing a protected browser now locks its profile even when another browser profile has just locked or unlocked.
+- Before moving files to /goinfre for encryption, BeauCold checks how much home space the move can free, including for sparse files.
+- If a move to /goinfre was interrupted, retrying uses the verified backup. Recovery pauses if it finds new or edited files in the original folder.

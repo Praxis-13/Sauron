@@ -22,6 +22,22 @@ fn backup(path: &Path) -> PathBuf {
 fn move_journal(p: &AppPaths, path: &Path) -> PathBuf {
     p.vault_dir.join(format!(".move-{}", id(path)))
 }
+/// An interrupted move must use the original verified copy, including when
+/// the source was partly emptied or the user retries on another workstation.
+pub(super) fn pending_backup(p: &AppPaths, path: &Path) -> Result<Option<PathBuf>> {
+    let journal = move_journal(p, path);
+    match fs::symlink_metadata(&journal) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(err(e)),
+        Ok(m) if m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0 => {
+            backup::recorded(p, &journal).map(Some).ok_or_else(|| format!(
+                "An interrupted import of {} needs its original backup. Retry on the computer holding the backup recorded in {}.",
+                path.display(), journal.display()
+            ))
+        }
+        Ok(_) => Err(format!("Unsafe recovery directory: {}", journal.display())),
+    }
+}
 pub fn retained_backup(p: &AppPaths, path: &Path) -> Option<PathBuf> {
     let root = store(p, path);
     if let Some(kept) = backup::recorded(p, &root) {
@@ -296,7 +312,8 @@ pub(super) fn unmount(path: &Path, tag: &str) -> Result<()> {
     Ok(())
 }
 pub(super) fn sync_contents(from: &Path, to: &Path, verify: bool) -> Result<()> {
-    sync_excluding(from, to, verify, &[])
+    let mode = if verify { SyncMode::Verify } else { SyncMode::CopyPlain };
+    sync_files(from, to, &[], mode)
 }
 
 /// What a browser profile leaves out when encrypted: its cache folders,
@@ -315,17 +332,37 @@ pub(super) fn sync_excluding(
     verify: bool,
     excludes: &[String],
 ) -> Result<()> {
+    let mode = if verify { SyncMode::Verify } else { SyncMode::CopyEncrypted };
+    sync_files(from, to, excludes, mode)
+}
+
+#[derive(Clone, Copy)]
+enum SyncMode {
+    CopyPlain,
+    CopyEncrypted,
+    Verify,
+    VerifyRemaining,
+}
+
+fn sync_files(from: &Path, to: &Path, excludes: &[String], mode: SyncMode) -> Result<()> {
     let mut cmd = crate::tools::command("rsync");
     for pattern in excludes {
         cmd.arg(format!("--exclude={pattern}"));
     }
-    // Not -S (--sparse): rsync then writes around every run of zeros in
-    // tiny pieces, which through gocryptfs made copying about 8 times
-    // slower (a 97 MB browser profile: 4.5 s instead of 0.6 s). Files with
-    // holes simply take their full size in the encrypted copy.
     cmd.arg("-aHAX").arg("--numeric-ids");
+    let verify = matches!(mode, SyncMode::Verify | SyncMode::VerifyRemaining);
+    if matches!(mode, SyncMode::CopyPlain) {
+        cmd.arg("--sparse");
+    }
     if verify {
-        cmd.args(["--dry-run", "--checksum", "--delete", "--itemize-changes"]);
+        cmd.args(["--dry-run", "--checksum", "--itemize-changes"]);
+        if matches!(mode, SyncMode::VerifyRemaining) {
+            // Deleting some entries changes directory timestamps. Every
+            // surviving file must still match its counterpart in the backup.
+            cmd.arg("--omit-dir-times");
+        } else {
+            cmd.arg("--delete");
+        }
     }
     let out = cmd
         .arg("--")
@@ -565,6 +602,12 @@ pub(super) fn unlock(p: &AppPaths, pass: &str) -> Result<()> {
 /// Encrypt a new folder, putting its original where `plan` says. Returns
 /// what the person should know.
 fn import(p: &AppPaths, path: &Path, pass: &str, plan: backup::Plan) -> Result<Vec<String>> {
+    let pending = pending_backup(p, path)?;
+    let plan = if pending.is_some() {
+        backup::Plan::MoveFirst
+    } else {
+        plan
+    };
     match plan {
         backup::Plan::MoveFirst => {
             // Not enough room at home for both: the original moves to the
@@ -575,34 +618,41 @@ fn import(p: &AppPaths, path: &Path, pass: &str, plan: backup::Plan) -> Result<V
                     path.display()
                 ));
             }
-            let kept = backup::to_local_disk(p, path, path)?;
-            // Note where the copy is before anything is deleted, and check
-            // nothing changed while copying: what's deleted is exactly what
-            // was copied.
             let journal = move_journal(p, path);
-            let noted = mkdir(&journal)
-                .and_then(|_| backup::record(&journal, &kept))
-                .and_then(|_| sync_dir(&p.vault_dir))
-                .and_then(|_| sync_contents(path, &kept, true));
-            if let Err(e) = noted {
-                let _ = remove_staged_tree(&kept);
-                let _ = remove_staged_tree(&journal);
-                return Err(format!(
-                    "{} changed while it was being copied, so nothing was changed. Close what's using it and try again. ({e})",
-                    path.display()
-                ));
-            }
+            let kept = if let Some(kept) = pending {
+                removable_tree(&kept)?;
+                sync_files(path, &kept, &[], SyncMode::VerifyRemaining).map_err(|e| format!(
+                    "Recovery paused. Compare {} with its original backup at {} before retrying. {e}",
+                    path.display(), kept.display()
+                ))?;
+                kept
+            } else {
+                let kept = backup::to_local_disk(p, path, path)?;
+                let noted = (|| -> Result<()> {
+                    sync_contents(path, &kept, true)?;
+                    let stage = Temp::new(&p.vault_dir)?;
+                    backup::record(&stage.0, &kept)?;
+                    move_new(&stage.0, &journal)
+                })();
+                if let Err(e) = noted {
+                    let _ = remove_staged_tree(&kept);
+                    return Err(e);
+                }
+                kept
+            };
+            sync_dir(&p.vault_dir)?;
             backup::empty(path)?;
             if let Err(e) = enroll(p, path, pass, &kept, true) {
-                // Put the files back where they were.
+                // A published registration is resumed by finish_import. Keep
+                // newer files written into the mount point during the import.
+                if store(p, path).try_exists().map_err(err)?
+                    || fs::read_dir(path).map_err(err)?.next().is_some()
+                {
+                    return Err(format!("{e} Your original backup is at {}.", kept.display()));
+                }
                 let restored = backup::copy_checked(&kept, path);
                 return Err(match restored {
-                    Ok(()) => {
-                        // Back in place and checked: the copy isn't needed.
-                        let _ = remove_staged_tree(&kept);
-                        let _ = remove_staged_tree(&journal);
-                        format!("{e} Your files are back in {}.", path.display())
-                    }
+                    Ok(()) => format!("{e} Your files are back in {}. The backup at {} is retained for retry.", path.display(), kept.display()),
                     Err(r) => format!(
                         "{e} Putting the files back failed too ({r}); they are safe in {}.",
                         kept.display()
@@ -1156,6 +1206,31 @@ mod tests {
             unmount(folder, &id(folder)).unwrap();
         }
         fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn interrupted_move_reuses_its_backup_and_preserves_new_writes() {
+        let work = Temp::new(&std::env::temp_dir()).unwrap();
+        let mut p = AppPaths::from_home(work.0.clone());
+        p.local_disk = work.0.join("goinfre");
+        mkdir(&p.local_disk).unwrap();
+        private_tree(&p).unwrap();
+        let src = work.0.join("Notes");
+        mkdir(&src).unwrap();
+        fs::write(src.join("one"), b"original").unwrap();
+        fs::write(src.join("two"), b"also original").unwrap();
+        let kept = backup::to_local_disk(&p, &src, &src).unwrap();
+        let journal = move_journal(&p, &src);
+        mkdir(&journal).unwrap();
+        backup::record(&journal, &kept).unwrap();
+        fs::remove_file(src.join("two")).unwrap();
+        sync_files(&src, &kept, &[], SyncMode::VerifyRemaining).unwrap();
+        fs::write(src.join("one"), b"edited later").unwrap();
+        let error = import(&p, &src, "pw", backup::Plan::NoBackup).unwrap_err();
+        assert!(error.contains("Recovery paused"), "{error}");
+        assert_eq!(retained_backup(&p, &src).as_ref(), Some(&kept));
+        assert_eq!(fs::read(src.join("one")).unwrap(), b"edited later");
+        assert_eq!(fs::read(kept.join("two")).unwrap(), b"also original");
     }
 
     #[test]
