@@ -141,18 +141,28 @@ fn invalid() -> String {
 /// disk image on a server) may still keep older copies; no program running
 /// as you can reach those.
 fn wipe(path: &Path) -> Result<()> {
-    let len = match fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() => m.len() as usize,
-        Ok(_) => return Err(format!("Not a regular file: {}", path.display())),
+    // Opened once, never through a link, and checked to be a plain file:
+    // both passes then write to that same file.
+    let mut file = match OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(err(e)),
     };
+    let m = file.metadata().map_err(err)?;
+    if !m.is_file() {
+        return Err(format!("Not a regular file: {}", path.display()));
+    }
+    let len = m.len() as usize;
     let mut noise = vec![0; len];
     File::open("/dev/urandom")
         .and_then(|mut r| io::Read::read_exact(&mut r, &mut noise))
         .map_err(err)?;
     for pass in [noise, vec![0; len]] {
-        let mut file = OpenOptions::new().write(true).open(path).map_err(err)?;
+        io::Seek::seek(&mut file, io::SeekFrom::Start(0)).map_err(err)?;
         file.write_all(&pass)
             .and_then(|_| file.sync_all())
             .map_err(err)?;
@@ -498,7 +508,25 @@ pub fn confirm_owner_with(p: &AppPaths, audit: Option<&AuditLogger>, eyes: &Eyes
     if !enrolled(p) {
         return Err(keyring::NO_PROFILE.into());
     }
-    check_face(p, audit, eyes)
+    // Only a face set up with the folder password counts: enrolling alone
+    // needs no password, so anyone at the unlocked desktop could do it.
+    let not_saved = |e: String| {
+        if e == keyring::NOT_SET_UP {
+            PASSWORD_NOT_SAVED.to_string()
+        } else {
+            e
+        }
+    };
+    keyring_saved(p).map_err(not_saved)?;
+    check_face(p, audit, eyes)?;
+    let mut dirs = overlay::registered(p).unwrap_or_default();
+    dirs.sort();
+    let value = keyring_read(p).map_err(not_saved)?;
+    let saved = value.split_once('\n').map(|(bound, _)| bound);
+    if saved != Some(binding(p, &dirs)?.as_str()) {
+        return Err(PASSWORD_NOT_SAVED.into());
+    }
+    Ok(())
 }
 
 pub fn unlock(p: &AppPaths, audit: Option<&AuditLogger>) -> Result<VaultOutcome> {
@@ -587,6 +615,14 @@ mod tests {
         // No face enrolled: nothing to confirm with.
         assert!(confirm_owner_with(&p, None, &seen).is_err());
         save_profile(&p, &unit(1)).unwrap();
+        // Enrolled, but never confirmed with the folder password: refused.
+        assert_eq!(
+            confirm_owner_with(&p, None, &seen).unwrap_err(),
+            PASSWORD_NOT_SAVED
+        );
+        let mut value = binding(&p, &[]).unwrap();
+        value.push_str("\nsecret");
+        keyring::store(vault_key(&p).unwrap(), value.as_bytes()).unwrap();
         confirm_owner_with(&p, None, &seen).unwrap();
         // A hidden camera isn't a failed try.
         for _ in 0..MAX_FAILURES {

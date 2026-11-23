@@ -1,5 +1,5 @@
 //! Other accounts active on this computer: anyone else's process on a
-//! terminal (an administrator's SSH shell, say), and anyone else running a
+//! terminal (an administrator's SSH shell, or a text console), and anyone else running a
 //! tool that watches the screen, the keyboard, programs or the network.
 //! Each is reported once, with its account, process ID, terminal and full
 //! command line.
@@ -51,6 +51,9 @@ pub struct Activity {
     /// The full command line, as run.
     pub command: String,
     pub reason: Reason,
+    /// Set when this is probably normal (the desktop's own console, the
+    /// login screen): still reported, marked as a possible false positive.
+    pub maybe_normal: Option<&'static str>,
 }
 
 impl Activity {
@@ -58,7 +61,7 @@ impl Activity {
     /// drown it.
     pub fn summary(&self) -> String {
         let command = readable(&self.command);
-        match &self.reason {
+        let text = match &self.reason {
             Reason::Terminal => format!(
                 "{} is active on terminal {} of this computer (pid {}): {command}",
                 self.user, self.tty, self.pid
@@ -67,17 +70,39 @@ impl Activity {
                 "{} is running {tool} (pid {}, terminal {}): {command}",
                 self.user, self.pid, self.tty
             ),
+        };
+        match self.maybe_normal {
+            Some(why) => format!("{text}\nCould be a false positive: {why}."),
+            None => text,
         }
     }
 
-    /// For the logs: everything, the full command included.
-    pub fn record(&self) -> String {
+    /// For the plain audit log: who and where, without the command (it can
+    /// hold passwords or private addresses; it's kept in the encrypted
+    /// detailed log only).
+    pub fn audit(&self) -> String {
         let why = match &self.reason {
             Reason::Terminal => "process on a terminal".to_string(),
             Reason::Tool(tool) => format!("watching tool: {tool}"),
         };
         format!(
-            "{why}; user={} uid={} pid={} tty={} cmd='{}'",
+            "{why}; user={} uid={} pid={} tty={}",
+            self.user, self.uid, self.pid, self.tty
+        )
+    }
+
+    /// For the detailed log: everything, the full command included.
+    pub fn record(&self) -> String {
+        let why = match &self.reason {
+            Reason::Terminal => "process on a terminal".to_string(),
+            Reason::Tool(tool) => format!("watching tool: {tool}"),
+        };
+        let note = self
+            .maybe_normal
+            .map(|why| format!("; could be a false positive: {why}"))
+            .unwrap_or_default();
+        format!(
+            "{why}; user={} uid={} pid={} tty={} cmd='{}'{note}",
             self.user, self.uid, self.pid, self.tty, self.command
         )
     }
@@ -179,8 +204,20 @@ impl Names {
 
 /// Every reportable process under `proc` now: other accounts' processes on
 /// a terminal, and other accounts' watching tools.
+/// Display servers: the console they run on is a desktop's own (`tty7`),
+/// not a text login.
+const DISPLAY_SERVERS: &[&str] = &["Xorg", "X", "Xwayland"];
+const DESKTOP_CONSOLE: &str =
+    "this console runs the desktop's display server (normally Xorg as root), not a text login";
+const LOGIN_SCREEN: &str = "this account runs the login screen";
+
+/// Accounts that run the login screen.
+const DISPLAY_MANAGERS: &[&str] = &["lightdm", "gdm", "gdm3", "Debian-gdm", "sddm"];
+
 pub fn scan(proc: &Path, own_uid: u32, names: &mut Names) -> Vec<Activity> {
     let mut found = Vec::new();
+    // Consoles a desktop runs on, from wherever its display server runs.
+    let mut desktops = HashSet::new();
     for entry in fs::read_dir(proc).into_iter().flatten().flatten() {
         let Some(pid) = entry
             .file_name()
@@ -193,9 +230,6 @@ pub fn scan(proc: &Path, own_uid: u32, names: &mut Names) -> Vec<Activity> {
         let Ok(meta) = fs::metadata(&dir) else {
             continue;
         };
-        if meta.uid() == own_uid {
-            continue;
-        }
         let Ok(stat) = fs::read_to_string(dir.join("stat")) else {
             continue;
         };
@@ -206,29 +240,42 @@ pub fn scan(proc: &Path, own_uid: u32, names: &mut Names) -> Vec<Activity> {
             .and_then(|t| t.parse::<i64>().ok())
             .unwrap_or(0);
         let tty = tty_name(tty_nr);
+        let name = stat
+            .split_once('(')
+            .and_then(|(_, rest)| rest.rsplit_once(')'))
+            .map_or("", |(name, _)| name);
+        if DISPLAY_SERVERS.contains(&name) && tty.starts_with("tty") {
+            desktops.insert(tty.clone());
+        }
+        if meta.uid() == own_uid {
+            continue;
+        }
         let command = fs::read(dir.join("cmdline"))
             .map(|raw| {
                 String::from_utf8_lossy(&raw)
                     .trim_end_matches('\0')
                     .replace('\0', " ")
                     .chars()
-                    .filter(|c| !c.is_control())
+                    // Tabs and other control characters separate words too.
+                    .map(|c| if c.is_control() { ' ' } else { c })
                     .collect::<String>()
             })
             .unwrap_or_default();
-        let reason = if tty.starts_with("pts/") {
-            Reason::Terminal
-        } else if let Some(tool) = watching_tool(&command) {
+        // Any terminal: SSH and terminal windows (pts) and the text
+        // consoles (Ctrl+Alt+F1…F6, tty).
+        let login_screen = DISPLAY_MANAGERS.contains(&names.get(meta.uid()).as_str());
+        // A watching tool first, on any terminal or none: on a console it
+        // would otherwise count as quiet console activity. Its process name
+        // too, for a command line made to look like something else.
+        let reason = if let Some(tool) = watching_tool(&command).or_else(|| watching_tool(name)) {
             Reason::Tool(tool)
+        } else if tty.starts_with("pts/") || tty.starts_with("tty") {
+            Reason::Terminal
         } else {
             continue;
         };
         let command = if command.is_empty() {
             // Like ps, show the name of a process without a command line.
-            let name = stat
-                .split_once('(')
-                .and_then(|(_, rest)| rest.rsplit_once(')'))
-                .map_or("", |(name, _)| name);
             format!("[{name}]")
         } else {
             command
@@ -240,7 +287,15 @@ pub fn scan(proc: &Path, own_uid: u32, names: &mut Names) -> Vec<Activity> {
             tty,
             command,
             reason,
+            maybe_normal: login_screen.then_some(LOGIN_SCREEN),
         });
+    }
+    // A desktop's console holds its display server and login screen, not a
+    // text login: still reported, marked as probably normal.
+    for a in &mut found {
+        if a.reason == Reason::Terminal && desktops.contains(&a.tty) && a.maybe_normal.is_none() {
+            a.maybe_normal = Some(DESKTOP_CONSOLE);
+        }
     }
     found.sort_by_key(|a| a.pid);
     found
@@ -265,7 +320,7 @@ pub fn watch(send: impl Fn(Activity) + Send + 'static) -> Result<Watcher, String
     let stopped = Arc::clone(&stop);
     let own = unsafe { libc::getuid() };
     std::thread::Builder::new()
-        .name("other accounts".into())
+        .name(crate::THREAD_NAME.into())
         .spawn(move || {
             let mut names = Names::default();
             let mut seen: HashSet<(u32, u32, String)> = HashSet::new();
@@ -337,6 +392,7 @@ mod tests {
             tty: "pts/0".into(),
             command: format!("bash -c echo {hash}"),
             reason: Reason::Terminal,
+            maybe_normal: None,
         };
         let summary = activity.summary();
         assert!(summary.contains("bocal is active on terminal pts/0"));
@@ -362,6 +418,17 @@ mod tests {
         make(10, 136 << 8, "-bash");
         make(11, 0, "strace -p 1");
         make(12, 0, "sleep 100");
+        make(13, (4 << 8) | 3, "-bash"); // root at a text console (tty3)
+                                         // The X server on the desktop's console (tty7) is the desktop itself.
+        let xorg = proc.join("14");
+        fs::create_dir_all(&xorg).unwrap();
+        fs::write(
+            xorg.join("stat"),
+            format!("14 (Xorg) S 1 1 1 {} 0 0", (4 << 8) | 7),
+        )
+        .unwrap();
+        fs::write(xorg.join("cmdline"), "/usr/lib/xorg/Xorg\0-core\0:0\0vt7").unwrap();
+        make(15, (4 << 8) | 7, "/usr/sbin/lightdm --session-child 12 21");
         // Everything here belongs to this test's account: as someone else's
         // they'd be reported, as our own none are.
         let mut names = Names::default();
@@ -369,11 +436,24 @@ mod tests {
         assert!(scan(&proc, me, &mut names).is_empty());
         let other = scan(&proc, me + 1, &mut names);
         let pids: Vec<u32> = other.iter().map(|a| a.pid).collect();
-        assert_eq!(pids, [10, 11]);
+        assert_eq!(pids, [10, 11, 13, 14, 15]);
+        // The desktop's console is shown, marked as maybe normal; the rest aren't.
+        let marked: Vec<u32> = other
+            .iter()
+            .filter(|a| a.maybe_normal.is_some())
+            .map(|a| a.pid)
+            .collect();
+        assert_eq!(marked, [14, 15]);
+        assert!(other[3].summary().contains("Could be a false positive"));
+        assert!(other[3].record().contains("could be a false positive"));
         assert_eq!(other[0].reason, Reason::Terminal);
         assert_eq!(other[0].tty, "pts/0");
         assert_eq!(other[1].reason, Reason::Tool("strace"));
         assert_eq!(other[1].command, "strace -p 1");
+        assert_eq!(
+            (other[2].reason.clone(), other[2].tty.as_str()),
+            (Reason::Terminal, "tty3")
+        );
         fs::remove_dir_all(&proc).unwrap();
     }
 }

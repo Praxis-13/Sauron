@@ -1,4 +1,9 @@
+/// The name every background thread gets, so ps and top don't describe
+/// what BeauCold is doing.
+pub const THREAD_NAME: &str = "worker";
+
 pub mod audit;
+pub mod browsers;
 pub mod cli;
 pub mod config;
 pub mod desktop;

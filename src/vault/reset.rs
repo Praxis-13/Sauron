@@ -110,6 +110,15 @@ fn erase_with(p: &AppPaths, mounts: impl FnOnce() -> Result<Vec<(PathBuf, String
     for (point, tag) in internal {
         overlay::unmount(point, tag)?;
     }
+    // The locked folders' empty mount points are closed (mode 000): open
+    // them again, so the folders (a browser's profile, say) work as new.
+    for path in overlay::registered(p).unwrap_or_default() {
+        if fs::read_dir(&path).is_ok_and(|mut d| d.next().is_none())
+            || fs::symlink_metadata(&path).is_ok_and(|m| m.mode() & 0o777 == 0)
+        {
+            overlay::guard(&path, false)?;
+        }
+    }
     removable_tree(vault)?;
     // Move the whole store aside first, so an interruption never leaves a half-deleted vault.
     let doomed = p.data_dir.join(format!(".vault-erased-{}", unique()));

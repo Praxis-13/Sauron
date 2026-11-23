@@ -2,7 +2,7 @@
 //!
 //! Animations are pure functions of time: each frame reads `App::clock` (or an
 //! event's own timestamp) and derives sizes, colors and offsets from it.
-use super::{halo, App, FaceCheck, FeedItem, Modal, Msg, Setup, Switch};
+use super::{halo, story, App, FaceCheck, FeedItem, Guide, Modal, Msg, Setup, Switch};
 use crate::{
     icons::{icon, Icon},
     layers::Layers,
@@ -377,6 +377,9 @@ impl App {
                     if self.unseen == 1 { "" } else { "s" }
                 ),
             )
+        } else if self.log_unread > 0 {
+            // Something new was written down: just the dot says so.
+            (k.danger, "Watching".into())
         } else if self.limited_coverage() {
             (k.warning, "Limited coverage".into())
         } else {
@@ -387,8 +390,24 @@ impl App {
                 row![
                     strong(title, 13, k.text),
                     fill_w(),
-                    dot(color, 7.),
-                    label(state, 12, k.secondary)
+                    // The status dot opens the detailed log.
+                    mouse_area(
+                        row![dot(color, 7.), label(state, 12, k.secondary)]
+                            .spacing(7)
+                            .align_items(Alignment::Center),
+                    )
+                    // Only while red: new entries are waiting.
+                    .on_press(if self.log_unread > 0 {
+                        Msg::ShowLog
+                    } else {
+                        Msg::Frame
+                    })
+                    // A pointer only when there's something to open.
+                    .interaction(if self.log_unread > 0 {
+                        mouse::Interaction::Pointer
+                    } else {
+                        mouse::Interaction::Idle
+                    }),
                 ]
                 .spacing(7)
                 .align_items(Alignment::Center),
@@ -526,7 +545,7 @@ impl App {
             (
                 k.accent,
                 Icon::Eye,
-                "Nobody is watching".to_string(),
+                "Your post is quiet".to_string(),
                 format!("{on} detectors on{checked}{coverage}"),
             )
         };
@@ -988,6 +1007,80 @@ impl App {
         if !self.dir_error.is_empty() {
             page = page.push(label(&self.dir_error, 12, k.danger));
         }
+        if !self.browsers.is_empty() {
+            let mut list: Vec<El> = Vec::new();
+            for info in &self.browsers {
+                let (browser, size) = (info.browser, &info.size);
+                // Its whole profile, or parts of it encrypted by hand.
+                let folders = &info.folders;
+                let protected = !folders.is_empty();
+                let open = folders.iter().all(|f| self.open_dirs.contains(f));
+                let state = if open { "unlocked" } else { "locked" };
+                let (status, color) = match (protected, size) {
+                    // Only part of the profile (encrypted by hand): its
+                    // cookies or history may still be readable.
+                    (true, _) if !info.whole => (
+                        format!("Partly protected · {state}: only part of its data is encrypted"),
+                        k.warning,
+                    ),
+                    (true, _) => (format!("Protected · {state}"), k.success),
+                    (false, Some(bytes)) => (
+                        format!("Not protected · {:.0} MB", *bytes as f64 / 1_048_576.0),
+                        k.warning,
+                    ),
+                    (false, None) => ("Open it once to create its profile".to_string(), k.tertiary),
+                };
+                let action: El = if protected {
+                    Space::new(0, 0).into()
+                } else {
+                    btn(
+                        k,
+                        Btn::Push,
+                        Some(Icon::ShieldLock),
+                        "Protect",
+                        (!locked && size.is_some() && !self.busy)
+                            .then_some(Msg::ProtectBrowser(browser.id)),
+                    )
+                    .into()
+                };
+                list.push(
+                    container(
+                        row![
+                            icon(Icon::World, 18).style(k.accent),
+                            column![strong(browser.name, 13, k.text), label(status, 12, color),]
+                                .spacing(2)
+                                .width(Length::Fill),
+                            action,
+                        ]
+                        .spacing(10)
+                        .align_items(Alignment::Center),
+                    )
+                    .padding([8, 12])
+                    .into(),
+                );
+            }
+            page = page
+                .push(
+                    row![
+                        column![
+                            strong("Browsers", 12, k.secondary),
+                            label("Passwords, history and cookies", 12, k.tertiary),
+                        ]
+                        .spacing(1),
+                        fill_w(),
+                        btn(
+                            k,
+                            Btn::Push,
+                            Some(Icon::ShieldLock),
+                            "Browser setup",
+                            (!self.busy).then_some(Msg::BrowserGuide(None)),
+                        ),
+                    ]
+                    .align_items(Alignment::Center)
+                    .padding([6, 4, 0, 4]),
+                )
+                .push(group(k, list));
+        }
         if let (Some(reason), false) = (&self.helper_refused, self.installing_helper) {
             // Not "missing": a copy is there but unsafe, possibly tampered with.
             let mut banner = row![
@@ -1097,15 +1190,19 @@ impl App {
                 10.,
             )));
         }
-        for dir in &self.c.encrypt_dirs {
-            if let Some(backup) = vault::retained_backup(&self.p, dir) {
+        for (dir, backup) in &self.backups {
+            {
                 page = page.push(
                     container(
                         row![
                             icon(Icon::AlertCircle, 18).style(k.warning),
                             column![
-                                strong(format!("Original backup of {} is still here", dir.display()), 13, k.text),
-                                label("This unencrypted copy from setup is not protected: anyone who can read your home folder, including the school's administrators, can open it. Check your unlocked files, then delete it.", 12, k.secondary),
+                                strong(format!("Unencrypted backup of {} still exists", dir.display()), 13, k.text),
+                                label(if backup.starts_with(&self.p.local_disk) {
+                                    "It's only on this computer's local disk: the school may clear it, and administrators can read it. Upload it somewhere safe, then delete it."
+                                } else {
+                                    "This unencrypted copy from setup is not protected: anyone who can read your home folder, including the school's administrators, can open it. Check your unlocked files, then delete it."
+                                }, 12, k.secondary),
                                 mono(backup.display(), k.secondary),
                             ]
                             .spacing(3)
@@ -1250,21 +1347,7 @@ impl App {
             ],
         );
 
-        let mut port_rows: Vec<El> = vec![setting(
-            k,
-            "x11vnc log",
-            Some("Read to catch VNC viewers. Press Return to save.".into()),
-            row![
-                field(k, beaucold::config::DEFAULT_VNC_LOG, &self.vnc_log)
-                    .on_input(Msg::VncLog)
-                    .on_submit(Msg::Save)
-                    .width(220),
-                btn(k, Btn::Push, None, "Save", Some(Msg::Save)),
-            ]
-            .spacing(6)
-            .align_items(Alignment::Center)
-            .into(),
-        )];
+        let mut port_rows: Vec<El> = Vec::new();
         for (port, name) in &self.c.custom_ports {
             port_rows.push(setting(
                 k,
@@ -1438,31 +1521,20 @@ impl App {
             .map(|(n, m)| (n, Msg::SetTheme(m), self.c.theme == m))
             .collect(),
         );
-        let update_text = if self.update_status.is_empty() {
-            format!("BeauCold {}", beaucold::updates::installed())
+        // The details (versions, notes, progress) are in the pop-up, where
+        // long version numbers have room.
+        let (update_text, update_style) = if self.update_release.is_some() {
+            ("A new version is ready", Btn::Primary)
         } else {
-            self.update_status.clone()
+            ("Signed releases only", Btn::Push)
         };
-        let mut update_buttons = Row::new().spacing(6).push(btn(
+        let update_buttons = btn(
             k,
-            Btn::Push,
+            update_style,
             Some(Icon::Refresh),
-            "Check",
-            (!self.update_busy && !self.update_checking).then_some(Msg::CheckUpdates),
-        ));
-        if self.update_release.is_some() {
-            update_buttons = update_buttons.push(btn(
-                k,
-                Btn::Primary,
-                Some(Icon::Download),
-                "Install and restart",
-                (!self.busy
-                    && !self.installing_helper
-                    && !self.update_busy
-                    && !self.update_checking)
-                    .then_some(Msg::DownloadUpdate),
-            ));
-        }
+            "Updates…",
+            Some(Msg::ShowUpdates),
+        );
         let general = group(
             k,
             vec![
@@ -1478,7 +1550,7 @@ impl App {
                 setting(
                     k,
                     "Software update",
-                    Some(format!("{update_text} · signed releases only")),
+                    Some(update_text.into()),
                     update_buttons.into(),
                 ),
                 setting(
@@ -1502,25 +1574,6 @@ impl App {
                 ),
             ],
         );
-        let records = group(
-            k,
-            vec![setting(
-                k,
-                "Detailed log",
-                Some(format!(
-                    "What happened on your post, in detail. {}",
-                    self.log_status
-                )),
-                btn(
-                    k,
-                    Btn::Push,
-                    Some(Icon::Lock),
-                    "Show…",
-                    (!self.busy).then_some(Msg::ShowLog),
-                )
-                .into(),
-            )],
-        );
         column![
             caption(k, "Protection"),
             protection,
@@ -1528,8 +1581,6 @@ impl App {
             group(k, port_rows),
             caption(k, "Encryption"),
             encryption,
-            caption(k, "Records"),
-            records,
             caption(k, "General"),
             general,
         ]
@@ -1542,7 +1593,7 @@ impl App {
     fn sheet(&self, k: Colors, m: &Modal) -> El<'_> {
         let alert = Self::is_alert(Some(m));
         let update = matches!(m, Modal::Update);
-        let log = matches!(m, Modal::DetailedLog);
+        let log = matches!(m, Modal::DetailedLog | Modal::BrowserSetup(_));
         let body = match m {
             Modal::Threat(..)
             | Modal::Session(_)
@@ -1602,6 +1653,401 @@ impl App {
 
     /// The guided face unlock setup: what it is and stores, then download,
     /// enroll and turn on, one step at a time.
+    /// The browser protection setup: explanations with little animations,
+    /// the choice of browsers, the space check, the password, the work and
+    /// the result.
+    fn browser_setup(&self, k: Colors, step: Guide) -> El<'_> {
+        let title = |s: &str| strong(s, 17, k.text);
+        let para = |s: &str| label(s, 12, k.secondary);
+        let current = match step {
+            Guide::Vault | Guide::Browsers => 0,
+            Guide::Choose => 1,
+            Guide::Check => 2,
+            Guide::Password | Guide::Working => 3,
+            Guide::Done => 4,
+        };
+        let mut bar = Row::new().spacing(6).align_items(Alignment::Center);
+        for (i, name) in ["Learn", "Choose", "Check", "Protect"]
+            .into_iter()
+            .enumerate()
+        {
+            let color = match i.cmp(&current) {
+                std::cmp::Ordering::Less => k.success,
+                std::cmp::Ordering::Equal => k.accent,
+                std::cmp::Ordering::Greater => k.secondary,
+            };
+            let mark: El = if i < current {
+                icon(Icon::Check, 12).style(color).into()
+            } else {
+                strong(i + 1, 11, color).into()
+            };
+            if i > 0 {
+                bar = bar.push(
+                    container(Space::new(Length::Fill, 1))
+                        .width(Length::Fill)
+                        .style(fill(if i <= current { k.success } else { k.separator }, 0.)),
+                );
+            }
+            bar = bar.push(
+                row![
+                    container(mark)
+                        .width(20)
+                        .height(20)
+                        .center_x()
+                        .center_y()
+                        .style(boxed(k.tint(color), color, 1., 10.)),
+                    strong(name, 12, color),
+                ]
+                .spacing(6)
+                .align_items(Alignment::Center),
+            );
+        }
+        let story = |scene: story::Scene| -> El {
+            container(
+                iced::widget::canvas(story::Story {
+                    scene,
+                    t: self.t(),
+                    k,
+                    motion: self.motion(),
+                })
+                .width(Length::Fill)
+                .height(story::HEIGHT),
+            )
+            .style(boxed(k.window, k.separator, 0.5, 10.))
+            .into()
+        };
+        let fact = |glyph: Icon, heading: &str, text: String| -> El {
+            row![
+                icon(glyph, 18).style(k.accent),
+                column![strong(heading, 13, k.text), label(text, 12, k.secondary)]
+                    .spacing(2)
+                    .width(Length::Fill)
+            ]
+            .spacing(10)
+            .into()
+        };
+        let idle = !self.busy;
+        let back = btn(k, Btn::Push, None, "Back", idle.then_some(Msg::GuideBack));
+        let cancel = btn(k, Btn::Push, None, "Cancel", idle.then_some(Msg::Close));
+        let next = |label: &'static str, ready: bool| {
+            btn(
+                k,
+                Btn::Primary,
+                None,
+                label,
+                (ready && idle).then_some(Msg::GuideNext),
+            )
+        };
+        let mut body = Column::new()
+            .spacing(12)
+            .push(
+                row![
+                    icon(Icon::World, 22).style(k.accent),
+                    title("Protect your browsers")
+                ]
+                .spacing(8)
+                .align_items(Alignment::Center),
+            )
+            .push(bar)
+            .push(hline(k));
+        let disk = self
+            .p
+            .local_disk
+            .join("beaucold-backups")
+            .display()
+            .to_string();
+        match step {
+            Guide::Vault => {
+                body = body
+                    .push(story(story::Scene::Vault))
+                    .push(strong("How encrypted folders work", 14, k.text))
+                    .push(fact(Icon::Lock, "Locked", "Your files are stored scrambled with your password. Without it they're unreadable, to other students, to anyone with a copy of your home folder, and to the school's backups.".into()))
+                    .push(fact(Icon::LockOpen, "Unlocked", "Enter your password (or use face unlock) and the files are back at their usual place, readable as normal, for as long as you need them.".into()))
+                    .push(fact(Icon::Key, "Your password", "It's never saved anywhere unless you turn on face unlock. Forget it and the files can't be recovered, so choose one you'll remember.".into()))
+                    .push(row![fill_w(), cancel, next("Next", true)].spacing(8));
+            }
+            Guide::Browsers => {
+                body = body
+                    .push(story(story::Scene::Browser))
+                    .push(strong("Why protect your browser", 14, k.text))
+                    .push(fact(Icon::Key, "What's inside", "Your saved passwords, logged-in sessions (cookies), history and autofill all live in the browser's profile folder. Whoever copies it can be you on every site.".into()))
+                    .push(fact(Icon::World, "Using it", "Open the browser as usual. If its profile is locked, BeauCold asks for your password or face first, then opens it. When you close the browser, its profile locks again and its cache is cleared.".into()))
+                    .push(fact(Icon::Trash, "Caches stay out", "Cached pages are left out of the encrypted copy (the browser rebuilds them), which keeps it small and fast, and they're deleted every time it locks.".into()))
+                    .push(row![fill_w(), back, next("Next", true)].spacing(8));
+            }
+            Guide::Choose => {
+                let locked = self.count != Ok(0);
+                body = body.push(para(
+                    "Choose the browsers to protect. Close them before going on.",
+                ));
+                if locked {
+                    body = body.push(label("Your encrypted folders are locked. Unlock them first, then start this setup again.", 12, k.warning))
+                        .push(btn(k, Btn::Push, Some(Icon::LockOpen), "Unlock folders", Some(Msg::Open(Mode::Decrypt))));
+                }
+                let mut list: Vec<El> = Vec::new();
+                for info in &self.browsers {
+                    let (browser, size) = (info.browser, &info.size);
+                    let protected = !info.folders.is_empty();
+                    let picked = self.guide_picked.contains(browser.id);
+                    let (status, usable) = match (protected, size) {
+                        (true, _) if !info.whole => (
+                            "Partly protected by hand: remove that encryption first to protect all of it".to_string(),
+                            false,
+                        ),
+                        (true, _) => ("Already protected".to_string(), false),
+                        (false, Some(bytes)) => (
+                            format!("{:.0} MB of browser data", *bytes as f64 / 1_048_576.0),
+                            !locked,
+                        ),
+                        (false, None) => (
+                            "Open it once first, so it creates its profile".to_string(),
+                            false,
+                        ),
+                    };
+                    let id = browser.id;
+                    let toggle: El = if usable {
+                        switch(k, picked, 16, move |on| Msg::GuidePick(id, on))
+                    } else if protected {
+                        icon(Icon::Check, 16).style(k.success).into()
+                    } else {
+                        Space::new(0, 0).into()
+                    };
+                    // The browser's own icon, when the system has one.
+                    let badge: El = match &info.icon {
+                        Some(file) => {
+                            iced::widget::image(iced::widget::image::Handle::from_path(file))
+                                .width(30)
+                                .height(30)
+                                .into()
+                        }
+                        None => icon(Icon::World, 22)
+                            .style(if usable { k.accent } else { k.tertiary })
+                            .into(),
+                    };
+                    list.push(
+                        container(
+                            row![
+                                badge,
+                                column![
+                                    strong(browser.name, 13, k.text),
+                                    label(status, 12, k.secondary)
+                                ]
+                                .spacing(2)
+                                .width(Length::Fill),
+                                toggle,
+                            ]
+                            .spacing(10)
+                            .align_items(Alignment::Center),
+                        )
+                        .padding([8, 12])
+                        .into(),
+                    );
+                }
+                if list.is_empty() {
+                    list.push(
+                        container(para("No supported browser is installed."))
+                            .padding([8, 12])
+                            .into(),
+                    );
+                }
+                // Folders chosen by hand: any other browser, or anything else.
+                for (i, folder) in self.guide_folders.iter().enumerate() {
+                    list.push(
+                        container(
+                            row![
+                                container(icon(Icon::Folder, 22).style(k.accent))
+                                    .width(30)
+                                    .center_x(),
+                                column![
+                                    strong(
+                                        folder.file_name().map_or_else(
+                                            || folder.display().to_string(),
+                                            |n| n.to_string_lossy().into_owned()
+                                        ),
+                                        13,
+                                        k.text
+                                    ),
+                                    mono(folder.display(), k.secondary).size(11),
+                                ]
+                                .spacing(2)
+                                .width(Length::Fill),
+                                btn(
+                                    k,
+                                    Btn::Plain,
+                                    Some(Icon::X),
+                                    "",
+                                    idle.then_some(Msg::GuideDropFolder(i))
+                                )
+                                .padding([2, 4]),
+                            ]
+                            .spacing(10)
+                            .align_items(Alignment::Center),
+                        )
+                        .padding([8, 12])
+                        .into(),
+                    );
+                }
+                list.push(
+                    container(
+                        row![
+                            container(icon(Icon::FolderOpen, 22).style(k.secondary))
+                                .width(30)
+                                .center_x(),
+                            column![
+                                strong("Another folder…", 13, k.text),
+                                label(
+                                    "Another browser's profile, or any folder in your home",
+                                    12,
+                                    k.secondary
+                                ),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                            btn(
+                                k,
+                                Btn::Push,
+                                Some(Icon::Plus),
+                                "Choose…",
+                                (idle && !locked && !self.choosing_folder)
+                                    .then_some(Msg::GuideChooseFolder)
+                            ),
+                        ]
+                        .spacing(10)
+                        .align_items(Alignment::Center),
+                    )
+                    .padding([8, 12])
+                    .into(),
+                );
+                if !self.error.is_empty() {
+                    body = body.push(label(&self.error, 12, k.danger));
+                }
+                let any = !self.guide_picked.is_empty() || !self.guide_folders.is_empty();
+                body = body
+                    .push(group(k, list))
+                    .push(row![fill_w(), back, next("Next", any && !locked)].spacing(8));
+            }
+            Guide::Check => {
+                let names = self.guide_names().join(" and ");
+                let running: Vec<&str> = self
+                    .guide_open
+                    .iter()
+                    .filter_map(|(id, _)| {
+                        beaucold::browsers::BROWSERS
+                            .iter()
+                            .find(|b| b.id == *id)
+                            .map(|b| b.name)
+                    })
+                    .collect();
+                let (glyph, heading, text, ok) = match &self.guide_plan {
+                    None => (
+                        Icon::Refresh,
+                        "Checking the space…",
+                        format!("Measuring {names} and the free space at home and on this computer's local disk."),
+                        false,
+                    ),
+                    Some(Ok(vault::SpacePlan::BackupAfter)) => (
+                        Icon::Download,
+                        "There's room for everything",
+                        format!("{names} will be encrypted in your home folder. The unencrypted original then moves to this computer's local disk as a backup, in {disk}. That backup is only on this computer, the school may clear it, and administrators can read it: upload it somewhere safe, then delete it. BeauCold reminds you until you do."),
+                        true,
+                    ),
+                    Some(Ok(vault::SpacePlan::MoveFirst)) => (
+                        Icon::Download,
+                        "Your home folder is short of space",
+                        format!("{names}'s data first moves to this computer's local disk ({disk}), then is encrypted from there into your home folder. The copy on the local disk stays as your backup: upload it somewhere safe, then delete it."),
+                        true,
+                    ),
+                    Some(Ok(vault::SpacePlan::NoBackup)) => (
+                        Icon::AlertTriangle,
+                        "No backup",
+                        "The originals will be deleted once the encrypted copy is checked.".into(),
+                        true,
+                    ),
+                    Some(Err(e)) if e == vault::NO_BACKUP => (
+                        Icon::AlertTriangle,
+                        "No room for a backup",
+                        e.to_string(),
+                        true,
+                    ),
+                    Some(Err(e)) => (Icon::AlertTriangle, "Can't go on", e.clone(), false),
+                };
+                body = body.push(fact(glyph, heading, text));
+                if matches!(&self.guide_plan, Some(Err(e)) if e == vault::NO_BACKUP) {
+                    let mut word = field(
+                        k,
+                        "Type DELETE to go on without a backup",
+                        &self.erase_confirm,
+                    );
+                    if idle {
+                        word = word.on_input(Msg::EraseText).on_submit(Msg::GuideNext);
+                    }
+                    body = body.push(word);
+                }
+                if !running.is_empty() {
+                    body = body
+                        .push(label(
+                            format!("Close {} first: it's running.", running.join(" and ")),
+                            12,
+                            k.warning,
+                        ))
+                        .push(btn(
+                            k,
+                            Btn::Push,
+                            Some(Icon::X),
+                            "Close it for me",
+                            Some(Msg::GuideCloseBrowsers),
+                        ));
+                }
+                if !self.error.is_empty() {
+                    body = body.push(label(&self.error, 12, k.danger));
+                }
+                body = body.push(row![fill_w(), back, next("Next", ok)].spacing(8));
+            }
+            Guide::Password => {
+                let first_time = !self.has_encrypted_folders();
+                body = body.push(para(if first_time {
+                    "Choose your folder password. You'll use it (or your face) to open your protected browsers and folders."
+                } else {
+                    "Enter your folder password, the one you already use for your encrypted folders."
+                }));
+                body = body.push(self.secret(k, "Folder password", &self.pass, Msg::Pass));
+                if first_time {
+                    body = body.push(self.secret(k, "Confirm password", &self.again, Msg::Again));
+                }
+                if !self.error.is_empty() {
+                    body = body.push(label(&self.error, 12, k.danger));
+                }
+                body = body.push(row![fill_w(), back, next("Protect", true)].spacing(8));
+            }
+            Guide::Working => {
+                body = body
+                    .push(story(story::Scene::Working))
+                    .push(strong(format!("Protecting {}…", self.guide_names().join(" and ")), 14, k.text))
+                    .push(para("Copying the browser data into encrypted storage, checking every byte, then putting the original in the backup. Don't open the browsers until this finishes."))
+                    .push(self.working_bar(k));
+            }
+            Guide::Done => {
+                let names = self.guide_names().join(" and ");
+                body = body
+                    .push(story(story::Scene::Done))
+                    .push(strong(format!("{names} protected"), 14, k.text))
+                    .push(fact(Icon::World, "Open them as usual", "From the dock, the app menu or a link. When a protected browser's data is locked, BeauCold asks for your password or face first.".into()))
+                    .push(fact(Icon::Lock, "Closing locks them", "When you close the browser, its data locks again and its cache is cleared.".into()));
+                for note in &self.guide_notes {
+                    body = body.push(fact(Icon::AlertCircle, "Your backup", note.clone()));
+                }
+                body = body.push(
+                    row![
+                        fill_w(),
+                        btn(k, Btn::Primary, None, "Done", Some(Msg::Close))
+                    ]
+                    .spacing(8),
+                );
+            }
+        }
+        body.into()
+    }
+
     fn face_setup(&self, k: Colors, step: Setup) -> El<'_> {
         let title = |s: &str| strong(s, 17, k.text);
         let para = |s: &str| label(s, 12, k.secondary);
@@ -2085,14 +2531,18 @@ impl App {
                         if !self.error.is_empty() && self.halo.is_none() {
                             body = body.push(label(&self.error, 12, k.danger));
                         }
+                        let (confirm, style) = if !self.has_encrypted_folders() {
+                            body = body.push(para(beaucold::vault::log::NEEDS_VAULT));
+                            ("Set up encrypted folders", Btn::Primary)
+                        } else if self.busy {
+                            ("Opening…", Btn::Primary)
+                        } else {
+                            ("Show log", Btn::Primary)
+                        };
                         body = body.push(self.buttons(
                             k,
                             ("Cancel", Msg::Close),
-                            (
-                                if self.busy { "Opening…" } else { "Show log" },
-                                Btn::Primary,
-                                Msg::Confirm,
-                            ),
+                            (confirm, style, Msg::Confirm),
                         ));
                     }
                     Some(report) => {
@@ -2101,10 +2551,18 @@ impl App {
                                 row![
                                     icon(Icon::ShieldLock, 16).style(k.success),
                                     label(
-                                        format!(
-                                            "Intact: {} entries, none removed or changed.",
-                                            report.entries.len()
-                                        ),
+                                        if report.starts_at > 0 {
+                                            format!(
+                                                "Intact: {} entries, none removed or changed. Entries before #{} were cleared to save space.",
+                                                report.entries.len(),
+                                                report.starts_at
+                                            )
+                                        } else {
+                                            format!(
+                                                "Intact: {} entries, none removed or changed.",
+                                                report.entries.len()
+                                            )
+                                        },
                                         12,
                                         k.text
                                     ),
@@ -2168,9 +2626,31 @@ impl App {
                         if !self.error.is_empty() {
                             body = body.push(label(&self.error, 12, k.danger));
                         }
+                        if self.log_confirm_clear {
+                            body = body
+                                .push(strong("Clear the detailed log?", 13, k.danger))
+                                .push(para(
+                                    "Every entry is deleted for good and a new, empty log starts.",
+                                ))
+                                .push(self.buttons(
+                                    k,
+                                    ("Keep it", Msg::ClearLogCancel),
+                                    (
+                                        if self.busy {
+                                            "Clearing…"
+                                        } else {
+                                            "Clear log"
+                                        },
+                                        Btn::Destructive,
+                                        Msg::ClearLog,
+                                    ),
+                                ));
+                            return body.into();
+                        }
                         body = body.push(para("Open in text editor shows every entry in full. That copy is deleted when BeauCold quits.")).push(
                             row![
                                 fill_w(),
+                                btn(k, Btn::Destructive, Some(Icon::Trash), "Clear log…", (!self.busy).then_some(Msg::ClearLogAsk)),
                                 btn(k, Btn::Push, Some(Icon::ExternalLink), "Open in text editor", Some(Msg::LogInEditor)),
                                 btn(k, Btn::Primary, None, "Close", Some(Msg::Close)),
                             ]
@@ -2297,7 +2777,7 @@ impl App {
                 let (glyph, heading, explanation) = match mode {
                     Mode::Startup => (Icon::LockOpen, "Unlock your encrypted folders", "Opens your protected folders at their usual paths, or recovers an older archive."),
                     Mode::Decrypt => (Icon::LockOpen, "Unlock encrypted folders", "Enter your folder password to open your folders."),
-                    Mode::Encrypt if setup => (Icon::ShieldLock, "Set up folder encryption", "Choose folders and a password. Use your current password when adding to an existing set. Close apps using these folders first. BeauCold keeps an unencrypted backup of each original for you to review."),
+                    Mode::Encrypt if setup => (Icon::ShieldLock, "Set up folder encryption", "Choose folders and a password. Use your current password when adding to an existing set. Close apps using these folders first. The unencrypted originals go to this computer's local disk (/goinfre) as a backup, to upload somewhere safe or delete."),
                     Mode::Encrypt => (Icon::Lock, "Lock folders", "Close apps using these folders before they're locked."),
                 };
                 body = body
@@ -2414,6 +2894,28 @@ impl App {
                 if !self.error.is_empty() {
                     body = body.push(label(&self.error, 12, k.danger));
                 }
+                // Programs keep folders from locking: offer to close them.
+                if !self.close_pids.is_empty() && self.error.starts_with("Close ") {
+                    body = body.push(btn(
+                        k,
+                        Btn::Push,
+                        Some(Icon::X),
+                        "Close them for me",
+                        Some(Msg::CloseUsers),
+                    ));
+                }
+                // No room for a backup: only a typed DELETE goes ahead.
+                if self.no_backup_asked && *mode == Mode::Encrypt {
+                    let mut word = field(
+                        k,
+                        "Type DELETE to encrypt without a backup",
+                        &self.erase_confirm,
+                    );
+                    if !self.busy {
+                        word = word.on_input(Msg::EraseText).on_submit(Msg::Confirm);
+                    }
+                    body = body.push(word);
+                }
                 let confirm = match mode {
                     Mode::Startup | Mode::Decrypt => "Unlock",
                     Mode::Encrypt if setup => "Protect",
@@ -2518,6 +3020,7 @@ impl App {
                     .into();
             }
             Modal::FaceSetup(step) => return self.face_setup(k, *step),
+            Modal::BrowserSetup(step) => return self.browser_setup(k, *step),
             Modal::Update
             | Modal::Threat(..)
             | Modal::Session(_)
@@ -2533,9 +3036,70 @@ impl App {
         body.into()
     }
 
+    /// The update pop-up while no newer release is known: the installed
+    /// version and a way to check.
+    fn update_check_sheet(&self, k: Colors) -> El<'_> {
+        let emblem = container(icon(Icon::Snowflake, 26).style(k.accent))
+            .width(50)
+            .height(50)
+            .center_x()
+            .center_y()
+            .style(boxed(k.tint(k.accent), alpha(k.accent, 0.35), 0.75, 14.));
+        let status = if self.update_status.is_empty() {
+            "BeauCold only installs releases signed by its maintainers."
+        } else {
+            self.update_status.as_str()
+        };
+        let mut content = column![
+            emblem,
+            strong("Software update", 16, k.text),
+            mono(
+                format!("BeauCold {}", beaucold::updates::installed()),
+                k.secondary
+            )
+            .size(12),
+        ]
+        .spacing(8)
+        .width(Length::Fill)
+        .align_items(Alignment::Center);
+        if self.update_checking {
+            content = content.push(
+                container(column![label(status, 12, k.text), self.working_bar(k)].spacing(8))
+                    .width(Length::Fill)
+                    .padding([10, 12])
+                    .style(boxed(k.window, k.separator, 0.5, 8.)),
+            );
+        } else {
+            content = content.push(
+                label(status, 12, k.secondary)
+                    .width(Length::Fill)
+                    .horizontal_alignment(alignment::Horizontal::Center),
+            );
+        }
+        let actions = row![
+            fill_w(),
+            btn(k, Btn::Push, None, "Close", Some(Msg::Close)),
+            btn(
+                k,
+                Btn::Primary,
+                Some(Icon::Refresh),
+                "Check for updates",
+                (!self.update_busy && !self.update_checking).then_some(Msg::CheckUpdates),
+            ),
+        ]
+        .spacing(8)
+        .align_items(Alignment::Center);
+        container(column![content, actions].spacing(16))
+            .padding([22, 22, 20, 22])
+            .into()
+    }
+
     /// Style A update popup: full-bleed hero banner from R2 when available,
     /// falling back to a centered Snowflake hero, above a grouped changelog.
     fn update_sheet(&self, k: Colors) -> El<'_> {
+        if self.update_release.is_none() {
+            return self.update_check_sheet(k);
+        }
         let (version, build, notes) = self
             .update_release
             .as_ref()

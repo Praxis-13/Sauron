@@ -19,6 +19,14 @@ fn main() -> ExitCode {
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     // Internal: the always-on-top alert window the running app opens.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // A protected browser's app menu entry: `--browser <id> [arguments]`.
+    if args.first().map(String::as_str) == Some("--browser") {
+        match open_browser(&args[1..]) {
+            Some(code) => return code,
+            // Locked, and BeauCold isn't running: start it to unlock.
+            None => return run_gui(Tab::Monitor),
+        }
+    }
     match &args[..] {
         [flag, mode] if flag == "--alert" => return popup::run(mode, "OK"),
         [flag, mode, button] if flag == "--alert" => return popup::run(mode, button),
@@ -29,98 +37,149 @@ fn main() -> ExitCode {
             println!("{}", version_text());
             ExitCode::SUCCESS
         }
-        Ok(CliAction::RunGui { initial_tab }) => {
-            // One BeauCold per account. After an update, the new copy starts
-            // (with --settings) while the old one is still closing: wait for
-            // it. At login, leave a running copy alone; otherwise show it.
-            let restarting =
-                std::env::var_os("BEAUCOLD_RESTART").is_some() || initial_tab == Tab::Settings;
-            let login =
-                std::env::var_os("SCREENGUARD_LOGIN").as_deref() == Some(std::ffi::OsStr::new("1"));
-            let wait = Duration::from_secs(if restarting { 15 } else { 0 });
-            match beaucold::instance::claim(wait, !login) {
-                Ok(beaucold::instance::Start::First) => (),
-                Ok(beaucold::instance::Start::Running { asked_to_show }) => {
-                    if asked_to_show {
-                        eprintln!("BeauCold is already running; its window was brought forward.");
-                    } else {
-                        eprintln!("BeauCold is already running.");
-                    }
-                    return ExitCode::SUCCESS;
-                }
-                // Running matters more than being the only copy.
-                Err(e) => eprintln!("Warning: {e}; not checking for other running copies"),
-            }
-            let (paths, moved) = match AppPaths::from_env() {
-                Ok(p) => p.migrate_legacy(),
-                Err(e) => {
-                    eprintln!("{e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            // Show BeauCold's icon for its program file in Files; off the
-            // main thread, since it starts a program and may write a file.
-            {
-                let home = paths.home_dir.clone();
-                let _ = std::thread::Builder::new()
-                    .name("file icon".into())
-                    .spawn(move || beaucold::desktop::show_icon_in_files(&home));
-            }
-            for note in &moved {
-                eprintln!("{note}");
-                let _ =
-                    AuditLogger::new(paths.audit_log.clone()).log_event("FOLDER_MIGRATION", note);
-            }
-            let config = match Config::load_with_fallback(&paths) {
-                Ok((c, warnings)) => {
-                    if !warnings.is_empty() {
-                        for w in &warnings {
-                            eprintln!("Config warning: {w}");
-                        }
-                        let _ = AuditLogger::new(paths.audit_log.clone())
-                            .log_event("CONFIG_WARNING", &warnings.join("; "));
-                    }
-                    c
-                }
-                Err(e) => {
-                    eprintln!("Warning: {e}; using default configuration");
-                    let _ = AuditLogger::new(paths.audit_log.clone())
-                        .log_event("CONFIG_WARNING", &e.to_string());
-                    Config::default()
-                }
-            };
-            let mut settings = iced::Settings::with_flags((paths, config, initial_tab));
-            settings.window.size = iced::Size::new(980., 640.);
-            settings.window.min_size = Some(iced::Size::new(780., 520.));
-            // BeauCold draws its own macOS-style title bar.
-            settings.window.decorations = false;
-            settings
-                .fonts
-                .push(std::borrow::Cow::Borrowed(icons::FONT_BYTES));
-            settings.window.position = iced::window::Position::Centered;
-            // 128×128 RGBA, generated from assets/beaucold.png.
-            settings.window.icon = iced::window::icon::from_rgba(
-                include_bytes!("../assets/beaucold-128.rgba").to_vec(),
-                128,
-                128,
-            )
-            .ok();
-            // Lets the desktop match this window to beaucold.desktop and its icon.
-            settings.window.platform_specific.application_id = "beaucold".into();
-            settings.window.exit_on_close_request = false;
-            settings.default_font = iced::Font::with_name(theme::choose_fonts());
-            settings.default_text_size = iced::Pixels(13.);
-            match app::App::run(settings) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("{e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        Ok(CliAction::RunGui { initial_tab }) => run_gui(initial_tab),
         Err(err) => {
             eprintln!("Error: {err}");
             ExitCode::from(2)
         }
     }
+}
+
+/// Start the window, unless another copy is already running for this account.
+fn run_gui(initial_tab: Tab) -> ExitCode {
+    // One BeauCold per account. After an update, the new copy starts
+    // (with --settings) while the old one is still closing: wait for
+    // it. At login, leave a running copy alone; otherwise show it.
+    let restarting = std::env::var_os("BEAUCOLD_RESTART").is_some() || initial_tab == Tab::Settings;
+    let login = std::env::var_os("SCREENGUARD_LOGIN").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let wait = Duration::from_secs(if restarting { 15 } else { 0 });
+    match beaucold::instance::claim(wait, !login) {
+        Ok(beaucold::instance::Start::First) => (),
+        Ok(beaucold::instance::Start::Running { asked_to_show }) => {
+            if asked_to_show {
+                eprintln!("BeauCold is already running; its window was brought forward.");
+            } else {
+                eprintln!("BeauCold is already running.");
+            }
+            return ExitCode::SUCCESS;
+        }
+        // Running matters more than being the only copy.
+        Err(e) => eprintln!("Warning: {e}; not checking for other running copies"),
+    }
+    let (paths, moved) = match AppPaths::from_env() {
+        Ok(p) => p.migrate_legacy(),
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Show BeauCold's icon for its program file in Files; off the
+    // main thread, since it starts a program and may write a file.
+    {
+        let home = paths.home_dir.clone();
+        let _ = std::thread::Builder::new()
+            .name(beaucold::THREAD_NAME.into())
+            .spawn(move || beaucold::desktop::show_icon_in_files(&home));
+    }
+    for note in &moved {
+        eprintln!("{note}");
+        let _ = AuditLogger::new(paths.audit_log.clone()).log_event("FOLDER_MIGRATION", note);
+    }
+    let config = match Config::load_with_fallback(&paths) {
+        Ok((c, warnings)) => {
+            if !warnings.is_empty() {
+                for w in &warnings {
+                    eprintln!("Config warning: {w}");
+                }
+                let _ = AuditLogger::new(paths.audit_log.clone())
+                    .log_event("CONFIG_WARNING", &warnings.join("; "));
+            }
+            c
+        }
+        Err(e) => {
+            eprintln!("Warning: {e}; using default configuration");
+            let _ = AuditLogger::new(paths.audit_log.clone())
+                .log_event("CONFIG_WARNING", &e.to_string());
+            Config::default()
+        }
+    };
+    let mut settings = iced::Settings::with_flags((paths, config, initial_tab));
+    settings.window.size = iced::Size::new(980., 640.);
+    settings.window.min_size = Some(iced::Size::new(780., 520.));
+    // BeauCold draws its own macOS-style title bar.
+    settings.window.decorations = false;
+    settings
+        .fonts
+        .push(std::borrow::Cow::Borrowed(icons::FONT_BYTES));
+    settings.window.position = iced::window::Position::Centered;
+    // 128×128 RGBA, generated from assets/beaucold.png.
+    settings.window.icon = iced::window::icon::from_rgba(
+        include_bytes!("../assets/beaucold-128.rgba").to_vec(),
+        128,
+        128,
+    )
+    .ok();
+    // Lets the desktop match this window to beaucold.desktop and its icon.
+    settings.window.platform_specific.application_id = "beaucold".into();
+    settings.window.exit_on_close_request = false;
+    settings.default_font = iced::Font::with_name(theme::choose_fonts());
+    settings.default_text_size = iced::Pixels(13.);
+    match app::App::run(settings) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// A protected browser's app menu entry (`--browser <id> [arguments]`): open
+/// the browser if its profile is unlocked (or not protected); if it's
+/// locked, ask the running BeauCold to unlock it and open the browser.
+/// `None` when BeauCold isn't running: it has to start, to do just that.
+fn open_browser(args: &[String]) -> Option<ExitCode> {
+    let Some((id, rest)) = args.split_first() else {
+        eprintln!("--browser needs a browser name, like --browser firefox.");
+        return Some(ExitCode::from(2));
+    };
+    let Some(browser) = beaucold::browsers::BROWSERS.iter().find(|b| b.id == id) else {
+        eprintln!("Unknown browser: {id}");
+        return Some(ExitCode::from(2));
+    };
+    let paths = match AppPaths::from_env() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    // Its data: the whole profile, or parts of it encrypted by hand.
+    // Unreadable: never take the browser for unprotected; BeauCold handles
+    // it (and says what's wrong).
+    let folders = beaucold::vault::browser_folders(&paths, browser);
+    let open = match &folders {
+        Ok(folders) => {
+            folders.is_empty()
+                || beaucold::vault::unlocked_dirs(&paths)
+                    .is_ok_and(|dirs| folders.iter().all(|f| dirs.contains(f)))
+        }
+        Err(_) => false,
+    };
+    if open {
+        return Some(match browser.launch(&paths.home_dir, rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+    if beaucold::instance::ask_to_open_browser(id, rest) {
+        return Some(ExitCode::SUCCESS);
+    }
+    std::env::set_var(
+        "BEAUCOLD_OPEN_BROWSER",
+        beaucold::instance::encode_browser(id, rest),
+    );
+    None
 }

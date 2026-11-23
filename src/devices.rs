@@ -582,7 +582,7 @@ pub fn watch(send: impl Fn(Event) + Send + 'static) -> Result<Watcher, String> {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = std::sync::Arc::clone(&stop);
     std::thread::Builder::new()
-        .name("camera and microphone".into())
+        .name(crate::THREAD_NAME.into())
         .spawn(move || {
             let (sys, proc) = (Path::new("/sys"), Path::new("/proc"));
             let mut announcements = Announcements::start();

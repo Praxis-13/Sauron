@@ -61,6 +61,16 @@ impl Shot {
         };
         format!("{} took a picture of your screen ({who})", self.program)
     }
+
+    /// For a request to record the screen.
+    pub fn recording_detail(&self) -> String {
+        let who = match (self.pid, self.uid) {
+            (Some(pid), Some(uid)) => format!("pid {pid}, uid {uid}"),
+            (Some(pid), None) => format!("pid {pid}"),
+            _ => "connected over the network".into(),
+        };
+        format!("{} asked to record your screen ({who})", self.program)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +84,8 @@ pub enum Event {
     Notice(String),
     /// GNOME saved a screenshot or started saving a screen recording.
     Saved(Saved),
+    /// A program asked GNOME (or the desktop portal) to record the screen.
+    RecordingAsked(Shot),
 }
 
 /// A screenshot or screen recording GNOME Shell made itself (the PrintScreen
@@ -380,7 +392,7 @@ pub fn watch(send: impl Fn(Event) + Send + 'static) -> Result<Watcher, String> {
     let own_pid = std::process::id();
     let compositor_selection = format!("_NET_WM_CM_S{screen}");
     std::thread::Builder::new()
-        .name("screenshot watch".into())
+        .name(crate::THREAD_NAME.into())
         .spawn(move || {
             let replies = match data.record_enable_context(context) {
                 Ok(replies) => replies,
@@ -440,10 +452,23 @@ pub fn watch(send: impl Fn(Event) + Send + 'static) -> Result<Watcher, String> {
 }
 
 /// Requests that make GNOME take a screenshot for the caller.
-const SCREENSHOT_CALLS: [&str; 2] = [
+const SCREENSHOT_CALLS: [&str; 4] = [
     "type='method_call',interface='org.freedesktop.portal.Screenshot',member='Screenshot'",
     "type='method_call',interface='org.gnome.Shell.Screenshot'",
+    // Screen recordings: GNOME's own (which can save anywhere, not only to
+    // the Videos folder watched for new files), and the portal's.
+    "type='method_call',interface='org.gnome.Shell.Screencast'",
+    "type='method_call',interface='org.freedesktop.portal.ScreenCast',member='Start'",
 ];
+
+/// Whether a watched call asks to record the screen rather than take a
+/// picture of it.
+fn records(interface: Option<&str>) -> bool {
+    matches!(
+        interface,
+        Some("org.gnome.Shell.Screencast" | "org.freedesktop.portal.ScreenCast")
+    )
+}
 
 /// The desktop portal's backends, which pass portal requests on to GNOME Shell.
 const PORTAL_BACKENDS: [&str; 2] = [
@@ -512,13 +537,18 @@ pub async fn watch_dbus(send: impl Fn(Event)) {
         if pid == Some(std::process::id()) || !reportable_caller(exe.as_deref(), interface) {
             continue;
         }
-        send(Event::Shot(Shot {
+        let shot = Shot {
             pid,
             uid,
             program,
             width: 0,
             height: 0,
-        }));
+        };
+        send(if records(interface) {
+            Event::RecordingAsked(shot)
+        } else {
+            Event::Shot(shot)
+        });
     }
 }
 
@@ -590,7 +620,7 @@ pub fn watch_saved(
     let stopped = Arc::clone(&stop);
     let home = home.to_path_buf();
     std::thread::Builder::new()
-        .name("screenshot files".into())
+        .name(crate::THREAD_NAME.into())
         .spawn(move || {
             let mut watched: HashMap<i32, std::path::PathBuf> = HashMap::new();
             let mut next_refresh = Instant::now();

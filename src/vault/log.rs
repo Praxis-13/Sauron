@@ -1,4 +1,4 @@
-//! The detailed log (`manik.txt`) and its key in BeauCold's keyring.
+//! The detailed log and its key in BeauCold's keyring.
 use super::*;
 use crate::{face::keyring, manik};
 use zeroize::Zeroize;
@@ -42,6 +42,12 @@ pub fn open(p: &AppPaths) -> Result<(manik::Writer, Option<String>)> {
     let dir = folder(p)?;
     let vault = face::vault_key(p)?;
     let (key, note) = match keyring::read_log_key(vault) {
+        // The key is there, so a log was started: with no files left, it
+        // was deleted while BeauCold wasn't running. Say so in the new one.
+        Ok(bytes) if !manik::exists(dir) => (
+            key_from(&bytes)?,
+            Some("The detailed log was deleted while BeauCold wasn't running: everything recorded before is gone. A new log was started.".to_string()),
+        ),
         Ok(bytes) => (key_from(&bytes)?, None),
         Err(e) if e == keyring::NO_LOG_KEY => {
             let note = if manik::exists(dir) {
@@ -70,14 +76,32 @@ pub fn open(p: &AppPaths) -> Result<(manik::Writer, Option<String>)> {
 pub fn show(p: &AppPaths, pass: &str) -> Result<manik::Report> {
     {
         let _lock = operation_lock(p)?;
+        require_vault(p)?;
         face::authorize(p, pass)?;
     }
     report(p)
 }
 
+/// Shown when there's no folder password to check yet.
+pub const NEEDS_VAULT: &str = "Set up encrypted folders with a password to view the detailed log. It keeps recording meanwhile.";
+
+/// Viewing needs a folder password, so encrypted folders must exist.
+fn require_vault(p: &AppPaths) -> Result<()> {
+    let set_up = p.vault_dir.try_exists().map_err(err)? && !overlay::registered(p)?.is_empty();
+    if set_up {
+        Ok(())
+    } else {
+        Err(NEEDS_VAULT.into())
+    }
+}
+
 /// Read and check the whole log after a face check instead of the folder
 /// password.
 pub fn show_with_face(p: &AppPaths, audit: Option<&AuditLogger>) -> Result<manik::Report> {
+    {
+        let _lock = operation_lock(p)?;
+        require_vault(p)?;
+    }
     face::confirm_owner(p, audit)?;
     report(p)
 }
@@ -88,7 +112,7 @@ pub fn show_with_face(p: &AppPaths, audit: Option<&AuditLogger>) -> Result<manik
 pub fn export_for_reading(report: &manik::Report) -> Result<PathBuf> {
     let dir = crate::instance::folder()?;
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let path = dir.join(format!("detailed-log-{stamp}.txt"));
+    let path = dir.join(format!("view-{stamp}.txt"));
     let _ = fs::remove_file(&path);
     let mut file = OpenOptions::new()
         .write(true)
@@ -112,7 +136,7 @@ pub fn remove_exports() {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("detailed-log-") && name.ends_with(".txt") {
+        if name.starts_with("view-") && name.ends_with(".txt") {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -146,7 +170,9 @@ mod tests {
         let (mut writer, note) = open(&p).unwrap();
         assert!(note.is_none(), "the same key is used again");
         writer.write("test", "second run").unwrap();
-        let report = show(&p, "").unwrap();
+        // No encrypted folders: there's no password to check, so it stays shut.
+        assert_eq!(show(&p, "").unwrap_err(), NEEDS_VAULT);
+        let report = super::report(&p).unwrap();
         assert!(report.problems.is_empty(), "{:?}", report.problems);
         let details: Vec<&str> = report.entries.iter().map(|e| e.detail.as_str()).collect();
         assert_eq!(details, ["first run", "second run"]);
@@ -159,7 +185,7 @@ mod tests {
         // A log whose key is lost is set aside, and a new one starts.
         keyring::forget_log_key(face::vault_key(&p).unwrap()).unwrap();
         let (_, note) = open(&p).unwrap();
-        assert!(note.unwrap().contains("manik.unreadable-"));
+        assert!(note.unwrap().contains("index.unreadable-"));
         fs::remove_dir_all(home).unwrap();
     }
 }

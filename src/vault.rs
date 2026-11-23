@@ -23,14 +23,15 @@ pub use installer::{
     check_gocryptfs, executable as gocryptfs_path, install_gocryptfs, GocryptfsStatus,
     GocryptfsVersion, MIN_VERSION as MIN_GOCRYPTFS_VERSION,
 };
+mod backup;
 pub mod face;
 pub mod log;
 mod overlay;
 mod reset;
 mod space;
 pub use overlay::{
-    change_password, delete_backup, heal_missing, managed, removal_paths, remove_encryption,
-    retained_backup, unlocked_dirs,
+    change_password, delete_backup, heal_missing, in_use, lock_folder, managed, removal_paths,
+    remove_encryption, retained_backup, unlocked_dirs, STILL_OPEN,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -575,12 +576,89 @@ fn operation_lock(p: &AppPaths) -> Result<File> {
     Ok(lock)
 }
 
+pub use backup::{reminder as backup_reminder, Plan as SpacePlan, NO_BACKUP, NO_SPACE};
+
+/// The encrypted folders holding `browser`'s data: its whole profile, or
+/// parts of it that someone encrypted by hand.
+pub fn browser_folders(p: &AppPaths, browser: &crate::browsers::Browser) -> Result<Vec<PathBuf>> {
+    Ok(browser_folders_in(
+        &registered_folders(p)?,
+        &p.home_dir,
+        browser,
+    ))
+}
+
+/// Every encrypted folder; read once and passed to [`browser_folders_in`]
+/// when several browsers are checked. An error means the list can't be
+/// trusted: then nothing should be treated as unprotected.
+pub fn registered_folders(p: &AppPaths) -> Result<Vec<PathBuf>> {
+    match p.vault_dir.try_exists() {
+        Ok(true) => overlay::registered(p),
+        Ok(false) => Ok(Vec::new()),
+        Err(e) => Err(err(e)),
+    }
+}
+
+/// [`browser_folders`] out of an already-read list of encrypted folders:
+/// the ones inside its profile, or holding it (all of `~/.config`, say).
+pub fn browser_folders_in(
+    registered: &[PathBuf],
+    home: &Path,
+    browser: &crate::browsers::Browser,
+) -> Vec<PathBuf> {
+    let profile = browser.profile_dir(home);
+    registered
+        .iter()
+        .filter(|folder| folder.starts_with(&profile) || profile.starts_with(folder))
+        .cloned()
+        .collect()
+}
+
+/// Whether `folders` (from [`browser_folders_in`]) cover the browser's
+/// whole profile, rather than only part of it.
+pub fn covers_profile(
+    folders: &[PathBuf],
+    home: &Path,
+    browser: &crate::browsers::Browser,
+) -> bool {
+    let profile = browser.profile_dir(home);
+    folders.iter().any(|folder| profile.starts_with(folder))
+}
+
+/// What encrypting `dirs` would do with their originals, without doing it:
+/// back them up on the local disk after, move them there first, or (only
+/// with `allow_no_backup`) delete them. Errors with [`NO_BACKUP`] or
+/// [`NO_SPACE`] like encrypting would.
+pub fn space_plan(p: &AppPaths, dirs: &[PathBuf], allow_no_backup: bool) -> Result<SpacePlan> {
+    private_tree(p)?;
+    let new: Vec<&Path> = dirs
+        .iter()
+        .filter(|d| !managed(p, d))
+        .map(PathBuf::as_path)
+        .collect();
+    backup::plan(p, &new, allow_no_backup)
+}
+
 pub fn execute(
     p: &AppPaths,
     mode: Mode,
     dirs: &[PathBuf],
     pass: Zeroizing<String>,
     audit: Option<&AuditLogger>,
+) -> Result<VaultOutcome> {
+    execute_with(p, mode, dirs, pass, audit, false)
+}
+
+/// Like [`execute`]; `allow_no_backup` is the person's confirmation that new
+/// folders may be encrypted without a backup when the local disk has no room
+/// (otherwise that case returns [`NO_BACKUP`]).
+pub fn execute_with(
+    p: &AppPaths,
+    mode: Mode,
+    dirs: &[PathBuf],
+    pass: Zeroizing<String>,
+    audit: Option<&AuditLogger>,
+    allow_no_backup: bool,
 ) -> Result<VaultOutcome> {
     let _lock = operation_lock(p)?;
     let legacy = legacy_count(p)? > 0;
@@ -627,7 +705,7 @@ pub fn execute(
         outcome.decrypted = true;
         audit_best_effort(audit, &mut outcome, "VAULT_UNLOCKED", "Vault mounts opened");
     } else {
-        outcome.warnings = overlay::lock(p, planned, &pass)?;
+        outcome.warnings = overlay::lock(p, planned, &pass, allow_no_backup)?;
         outcome.encrypted = true;
         audit_best_effort(audit, &mut outcome, "VAULT_LOCKED", "Vault mounts closed");
     }

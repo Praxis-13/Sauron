@@ -20,6 +20,9 @@ pub struct AppPaths {
     pub manifest_file: PathBuf,
     /// Face-unlock environment, models and profile.
     pub face_dir: PathBuf,
+    /// This computer's own disk (`/goinfre/<user>` on 42 posts), for
+    /// unencrypted backups and copies that don't fit in the home folder.
+    pub local_disk: PathBuf,
 }
 
 /// Folder names used before the BeauCold rename, moved on first start.
@@ -39,7 +42,9 @@ impl AppPaths {
 
     fn with_dirs(home: PathBuf, config_dir: PathBuf, data_dir: PathBuf, face_dir: PathBuf) -> Self {
         let vault_dir = data_dir.join("vault");
+        let user = home.file_name().map(PathBuf::from).unwrap_or_default();
         Self {
+            local_disk: Path::new("/goinfre").join(user),
             home_dir: home,
             settings_file: config_dir.join("settings.ini"),
             audit_log: data_dir.join("audit.log"),
@@ -202,6 +207,9 @@ pub struct Config {
     pub auto_alert_modal: bool,
     /// Turn interface animations off (accessibility and lowest CPU use).
     pub reduce_motion: bool,
+    /// The browser encryption setup was finished once, so its explanation
+    /// is skipped from then on.
+    pub browser_intro_seen: bool,
     pub encrypt_dirs: Vec<PathBuf>,
 }
 
@@ -226,6 +234,7 @@ impl Default for Config {
             vnc_log: PathBuf::from(DEFAULT_VNC_LOG),
             auto_alert_modal: true,
             reduce_motion: false,
+            browser_intro_seen: false,
             encrypt_dirs: Vec::new(),
         }
     }
@@ -448,6 +457,7 @@ impl Config {
         let mut parsed_screenshot_alerts: Option<bool> = None;
         let mut parsed_device_alerts: Option<bool> = None;
         let mut parsed_reduce_motion: Option<bool> = None;
+        let mut parsed_browser_intro_seen: Option<bool> = None;
         let mut parsed_vnc_log: Option<PathBuf> = None;
         let mut parsed_encrypt_dirs: Option<Vec<PathBuf>> = None;
 
@@ -554,6 +564,13 @@ impl Config {
                     }
                     Err(err) => return Err(err),
                 },
+                "browser_intro_seen" => match parse_bool(val_bytes, line_num) {
+                    Ok(v) => parsed_browser_intro_seen = Some(v),
+                    Err(err) if lenient => {
+                        warnings.push(format!("{err}; using default browser_intro_seen"))
+                    }
+                    Err(err) => return Err(err),
+                },
                 "reduce_motion" => match parse_bool(val_bytes, line_num) {
                     Ok(v) => parsed_reduce_motion = Some(v),
                     Err(err) if lenient => {
@@ -657,6 +674,9 @@ impl Config {
         if let Some(v) = parsed_reduce_motion {
             cfg.reduce_motion = v;
         }
+        if let Some(v) = parsed_browser_intro_seen {
+            cfg.browser_intro_seen = v;
+        }
         if let Some(v) = parsed_vnc_log {
             cfg.vnc_log = v;
         }
@@ -708,6 +728,9 @@ impl Config {
         out.extend_from_slice(format!("screenshot_alerts={}\n", self.screenshot_alerts).as_bytes());
         out.extend_from_slice(format!("device_alerts={}\n", self.device_alerts).as_bytes());
         out.extend_from_slice(format!("reduce_motion={}\n", self.reduce_motion).as_bytes());
+        out.extend_from_slice(
+            format!("browser_intro_seen={}\n", self.browser_intro_seen).as_bytes(),
+        );
         let log = self
             .vnc_log
             .to_str()

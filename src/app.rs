@@ -1,4 +1,5 @@
 mod halo;
+mod story;
 mod view;
 
 use crate::theme::Colors;
@@ -47,12 +48,10 @@ pub enum Msg {
     /// Another account on a terminal, or running a watching tool.
     Foreign(beaucold::foreign::Activity),
     Processes(u64, Result<Scan, ()>),
-    VncLog(String),
     Frame,
     Focus(bool),
     Toggle(Switch, bool),
     Preset(SecurityPreset),
-    Save,
     Simulate,
     Clear,
     Close,
@@ -81,6 +80,8 @@ pub enum Msg {
     RuleLabel(String),
     SaveRule,
     CheckUpdates,
+    /// Open the software update pop-up.
+    ShowUpdates,
     /// Background check: on startup and every 30 minutes. Stays quiet unless
     /// a new release is found.
     AutoCheckUpdates,
@@ -151,7 +152,7 @@ pub enum Msg {
     /// An unencrypted face profile from an earlier version was moved into
     /// the keyring (true), there was none (false), or moving it failed.
     ProfileSecured(Result<bool, String>),
-    /// The detailed log (manik.txt) is ready to write, with a note to record.
+    /// The detailed log (index.dat) is ready to write, with a note to record.
     LogOpened(Result<(LogWriter, Option<String>), String>),
     /// Try opening the detailed log again (the keyring was locked).
     LogRetry,
@@ -159,6 +160,47 @@ pub enum Msg {
     ShowLog,
     /// Open the detailed log with face unlock instead of the password.
     LogFace,
+    /// The detailed log needs encrypted folders: go and set them up.
+    LogSetUpVault,
+    /// Remind about unencrypted backups still around (at most once a day).
+    BackupReminder,
+    /// Installed browsers, sized in the background.
+    BrowsersMeasured(Vec<BrowserInfo>),
+    /// Vault tab: protect this browser's profile (by its id).
+    ProtectBrowser(&'static str),
+    /// The setup's space plan and running browsers, worked out in the background.
+    GuideChecked(
+        Result<vault::SpacePlan, String>,
+        Vec<(&'static str, Vec<u32>)>,
+    ),
+    /// Look again for the chosen browsers running (while they're open).
+    GuideRecheck,
+    GuideRunning(Vec<(&'static str, Vec<u32>)>),
+    /// Close the chosen browsers that are running.
+    GuideCloseBrowsers,
+    /// Close the programs keeping folders from locking.
+    CloseUsers,
+    /// Open a browser (by id, with its arguments), unlocking its profile first.
+    OpenBrowser(String, Vec<String>),
+    /// Start the browser protection setup, maybe with one browser chosen.
+    BrowserGuide(Option<&'static str>),
+    GuideNext,
+    GuideBack,
+    /// Choose (or not) a browser to protect.
+    GuidePick(&'static str, bool),
+    GuideDone(Result<vault::VaultOutcome, String>),
+    /// Setup: add a folder of your own choosing; it was chosen; drop it.
+    GuideChooseFolder,
+    GuideFolderChosen(Result<Option<String>, String>),
+    GuideDropFolder(usize),
+    /// A protected browser closed: lock its folder.
+    BrowserClosed(PathBuf),
+    BrowserLocked(PathBuf, Result<(), String>),
+    /// Viewer: ask before clearing the log; changed your mind; clear it.
+    ClearLogAsk,
+    ClearLogCancel,
+    ClearLog,
+    LogCleared(Result<(), String>),
     /// Settings: save the app's logs for a bug report.
     BugReport,
     BugReportSaved(Result<PathBuf, String>),
@@ -189,6 +231,39 @@ enum Setup {
     Enroll,
     /// Saving the folder password, which turns face unlock on.
     Password,
+    Done,
+}
+
+/// An installed browser, as the Vault tab shows it. Worked out in the
+/// background (sizing a profile reads every file in it), then only read.
+#[derive(Clone, Debug)]
+pub struct BrowserInfo {
+    browser: &'static beaucold::browsers::Browser,
+    /// Bytes in its profile; None when it has none yet.
+    size: Option<u64>,
+    /// The encrypted folders holding its data (none: not protected).
+    folders: Vec<PathBuf>,
+    /// They cover its whole profile, not only part of it.
+    whole: bool,
+    /// Its own icon, if the system has one.
+    icon: Option<PathBuf>,
+}
+
+/// The steps of the browser protection setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Guide {
+    /// How encrypted folders work.
+    Vault,
+    /// What a browser profile holds, and how a protected browser behaves.
+    Browsers,
+    /// Which browsers to protect.
+    Choose,
+    /// Room on disk, where the originals go, and browsers to close.
+    Check,
+    /// The folder password.
+    Password,
+    /// Encrypting.
+    Working,
     Done,
 }
 
@@ -227,6 +302,8 @@ enum Modal {
     EraseVault,
     /// Guided face unlock setup.
     FaceSetup(Setup),
+    /// Guided browser protection setup.
+    BrowserSetup(Guide),
     /// A new release is available (details in `App::update_release`).
     Update,
 }
@@ -246,19 +323,30 @@ pub struct App {
     user_name: String,
     /// The detailed log, once its key is out of the keyring.
     detailed_log: Option<LogWriter>,
-    /// Entries waiting for the detailed log to open (at most 1000).
-    log_queue: Vec<(String, String)>,
+    /// Entries waiting for the detailed log to open (at most 1000), with
+    /// when they happened.
+    log_queue: Vec<(String, String, chrono::DateTime<chrono::Local>)>,
+    /// Entries that didn't fit in the queue: how many, first and last time.
+    log_dropped: Option<(
+        u64,
+        chrono::DateTime<chrono::Local>,
+        chrono::DateTime<chrono::Local>,
+    )>,
     /// Opening the detailed log is under way.
     log_opening: bool,
     /// What Settings says about the detailed log.
     log_status: String,
     /// The detailed log, read back for the viewer.
     log_report: Option<beaucold::manik::Report>,
+    /// Entries written since the detailed log was last viewed: the status
+    /// dot turns red while there are any.
+    log_unread: usize,
+    /// The viewer is asking whether to clear the log.
+    log_confirm_clear: bool,
     sharers: BTreeSet<Sharer>,
     process_generation: u64,
     processes_unavailable: bool,
     processes_hidden: bool,
-    vnc_log: String,
     system_theme: ThemeMode,
     focused: bool,
     rule_port: String,
@@ -349,6 +437,30 @@ pub struct App {
     window_size: Size,
     /// What the person typed to confirm erasing the vault.
     erase_confirm: String,
+    /// There was no room for a backup: encrypting again needs a typed DELETE.
+    no_backup_asked: bool,
+    /// When the last reminder about unencrypted backups was shown.
+    backup_reminded: Option<Instant>,
+    /// Installed browsers and the size of their profile (None: no profile
+    /// yet), for the Vault tab; refreshed when it's opened.
+    browsers: Vec<BrowserInfo>,
+    /// Unencrypted backups still around, by folder; worked out with the
+    /// vault state rather than on every redraw.
+    backups: Vec<(PathBuf, PathBuf)>,
+    /// Programs found keeping folders from locking, to close on request.
+    close_pids: Vec<u32>,
+    /// A browser to open once its profile is unlocked.
+    pending_browser: Option<(String, Vec<String>)>,
+    /// Browser setup: the chosen browsers, what encrypting them would do
+    /// with the originals, and what to tell the person at the end.
+    guide_picked: BTreeSet<&'static str>,
+    guide_plan: Option<Result<vault::SpacePlan, String>>,
+    /// The chosen browsers running now (id, processes), checked in the
+    /// background while the setup shows its check step.
+    guide_open: Vec<(&'static str, Vec<u32>)>,
+    guide_notes: Vec<String>,
+    /// Folders chosen by hand in the setup, protected with the browsers.
+    guide_folders: Vec<PathBuf>,
 }
 
 /// One line of the activity feed.
@@ -440,26 +552,204 @@ impl App {
         }
     }
     fn log(&mut self, event: &str, detail: &str) {
-        if let Err(e) = self.audit.log_event(event, detail) {
+        self.log_split(event, detail, detail);
+    }
+    /// Log with a shorter text for the plain audit log (`audit`) than for
+    /// the encrypted detailed log (`detail`), for details such as other
+    /// people's commands that must stay out of plain files.
+    fn log_split(&mut self, event: &str, audit: &str, detail: &str) {
+        if let Err(e) = self.audit.log_event(event, audit) {
             self.notice = format!("Audit log: {e}");
         }
         self.record(event, detail);
     }
     /// Add an entry to the detailed log, or keep it until the log opens.
     fn record(&mut self, kind: &str, detail: &str) {
+        self.record_at(kind, detail, chrono::Local::now());
+    }
+    fn record_at(&mut self, kind: &str, detail: &str, when: chrono::DateTime<chrono::Local>) {
+        self.log_unread = self.log_unread.saturating_add(1);
         let Some(writer) = &self.detailed_log else {
             if self.log_queue.len() < 1000 {
-                self.log_queue.push((kind.to_owned(), detail.to_owned()));
+                self.log_queue
+                    .push((kind.to_owned(), detail.to_owned(), when));
+            } else {
+                let (count, first, _) = self.log_dropped.unwrap_or((0, when, when));
+                self.log_dropped = Some((count + 1, first, when));
             }
             return;
         };
         let written = writer
             .lock()
             .map_err(|_| "busy".to_string())
-            .and_then(|mut w| w.write(kind, detail).map_err(|e| e.to_string()));
+            .and_then(|mut w| w.write_at(kind, detail, when).map_err(|e| e.to_string()));
         if let Err(e) = written {
             self.log_status = format!("Couldn't write the last entry: {e}");
         }
+    }
+    /// Protected browsers open through BeauCold from the app menu (so a
+    /// locked profile is unlocked first); the others open as installed.
+    fn sync_launchers(&self) {
+        let Ok(program) = std::fs::read_link("/proc/self/exe") else {
+            return;
+        };
+        // Replaced on disk while running ("… (deleted)"): entries would
+        // point at nothing.
+        if !program.is_file() {
+            return;
+        }
+        let home = &self.p.home_dir;
+        // Unreadable: leave every entry as it is rather than unwrap one
+        // whose browser is protected.
+        let Ok(registered) = vault::registered_folders(&self.p) else {
+            return;
+        };
+        beaucold::browsers::sync_launchers(home, &program, |b| {
+            !vault::browser_folders_in(&registered, home, b).is_empty()
+        });
+    }
+    /// The chosen browsers' profile folders.
+    fn guide_profiles(&self) -> Vec<PathBuf> {
+        self.guide_browsers()
+            .map(|b| b.profile_dir(&self.p.home_dir))
+            .collect()
+    }
+    /// Everything the setup will protect: the browsers' profiles and the
+    /// folders chosen by hand.
+    fn guide_targets(&self) -> Vec<PathBuf> {
+        let mut all = self.guide_profiles();
+        all.extend(self.guide_folders.iter().cloned());
+        all
+    }
+    fn guide_browsers(&self) -> impl Iterator<Item = &'static beaucold::browsers::Browser> + '_ {
+        beaucold::browsers::BROWSERS
+            .iter()
+            .filter(|b| self.guide_picked.contains(b.id))
+    }
+    fn guide_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.guide_browsers().map(|b| b.name.to_string()).collect();
+        names.extend(self.guide_folders.iter().map(|f| {
+            f.file_name().map_or_else(
+                || f.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            )
+        }));
+        names
+    }
+    /// Look for the chosen browsers running, in the background.
+    fn guide_recheck(&self) -> Command<Msg> {
+        let home = self.p.home_dir.clone();
+        let picked: Vec<_> = self.guide_browsers().collect();
+        Command::perform(
+            off_runtime("running browsers", move || running_browsers(&home, &picked)),
+            |found| Msg::GuideRunning(found.unwrap_or_default()),
+        )
+    }
+    /// Encrypt the chosen browsers (with any folders already set up), then
+    /// open everything again with the same password, so the browsers work
+    /// straight away.
+    fn guide_run(&mut self) -> Command<Msg> {
+        let first_time = !self.has_encrypted_folders();
+        if self.pass.is_empty() {
+            self.error = "Enter your folder password.".into();
+            return Command::none();
+        }
+        if first_time && self.pass != self.again {
+            self.error = "The passwords don't match.".into();
+            return Command::none();
+        }
+        // Checked here, but added to the saved folder list only once they're
+        // really encrypted (in GuideDone): a failed or cancelled setup leaves
+        // nothing behind for a later Lock to encrypt.
+        let mut targets: Vec<PathBuf> = Vec::new();
+        for profile in self.guide_targets() {
+            if self.c.encrypt_dirs.contains(&profile) {
+                targets.push(profile);
+                continue;
+            }
+            let mut taken = self.c.encrypt_dirs.clone();
+            taken.extend(targets.iter().cloned());
+            match vault::add_path(&self.p, &profile.to_string_lossy(), &taken) {
+                Ok(path) => targets.push(path),
+                Err(e) => {
+                    self.error = e;
+                    return Command::none();
+                }
+            }
+        }
+        let allow_no_backup = matches!(&self.guide_plan, Some(Err(e)) if e == vault::NO_BACKUP)
+            && self.erase_confirm.trim() == "DELETE";
+        // Only what the setup showed (and sized, and asked DELETE for), with
+        // the folders already encrypted; never other folders waiting in the
+        // list.
+        let mut dirs = match vault::registered_folders(&self.p) {
+            Ok(dirs) => dirs,
+            Err(e) => {
+                self.error = e;
+                return Command::none();
+            }
+        };
+        for target in targets {
+            if !dirs.contains(&target) {
+                dirs.push(target);
+            }
+        }
+        let (p, audit) = (self.p.clone(), self.audit.clone());
+        let pass = std::mem::take(&mut self.pass);
+        self.again.zeroize();
+        self.busy = true;
+        self.modal = Some(Modal::BrowserSetup(Guide::Working));
+        Command::perform(
+            off_runtime_result("browser setup", move || {
+                let again = Zeroizing::new(pass.to_string());
+                let mut outcome = vault::execute_with(
+                    &p,
+                    Mode::Encrypt,
+                    &dirs,
+                    pass,
+                    Some(&audit),
+                    allow_no_backup,
+                )?;
+                let opened = vault::execute(&p, Mode::Decrypt, &[], again, Some(&audit))?;
+                outcome.warnings.extend(opened.warnings);
+                Ok(outcome)
+            }),
+            Msg::GuideDone,
+        )
+    }
+    /// Which browsers are installed, and how big their profiles are.
+    /// Work out the installed browsers in the background; the screen keeps
+    /// showing the last result meanwhile.
+    fn refresh_browsers(&mut self) -> Command<Msg> {
+        let p = self.p.clone();
+        Command::perform(
+            off_runtime("browsers", move || {
+                let home = &p.home_dir;
+                let registered = vault::registered_folders(&p)?;
+                Ok::<Vec<BrowserInfo>, String>(
+                    beaucold::browsers::BROWSERS
+                        .iter()
+                        .filter(|b| b.installed(home))
+                        .map(|browser| {
+                            let profile = browser.profile_dir(home);
+                            let folders = vault::browser_folders_in(&registered, home, browser);
+                            BrowserInfo {
+                                browser,
+                                size: profile.is_dir().then(|| beaucold::browsers::size(&profile)),
+                                whole: vault::covers_profile(&folders, home, browser),
+                                folders,
+                                icon: browser.icon_file(home),
+                            }
+                        })
+                        .collect(),
+                )
+            }),
+            // The encrypted folder list unreadable: keep what's shown.
+            |found| match found {
+                Ok(Ok(list)) => Msg::BrowsersMeasured(list),
+                _ => Msg::Frame,
+            },
+        )
     }
     /// Open the detailed log in the background.
     fn open_log(&mut self) -> Command<Msg> {
@@ -511,6 +801,12 @@ impl App {
         }
         self.count = vault::count(&self.p);
         self.open_dirs = vault::unlocked_dirs(&self.p).unwrap_or_default();
+        self.backups = self
+            .c
+            .encrypt_dirs
+            .iter()
+            .filter_map(|dir| vault::retained_backup(&self.p, dir).map(|b| (dir.clone(), b)))
+            .collect();
     }
     /// True when at least one encrypted folder exists (locked or unlocked),
     /// or when the vault state could not be read.
@@ -720,6 +1016,8 @@ impl App {
                 .is_some_and(|(_, since, _)| since.elapsed() < Duration::from_secs(1))
             || (matches!(self.modal, Some(Modal::FaceSetup(Setup::Done)))
                 && self.opened.elapsed() < Duration::from_secs(1))
+            // The setup's little stories move the whole time it's open.
+            || matches!(self.modal, Some(Modal::BrowserSetup(_)))
             || self
                 .flash
                 .is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(3))
@@ -741,6 +1039,9 @@ impl App {
         self.error.clear();
         self.opened = Instant::now();
         self.halo = None;
+        self.log_confirm_clear = false;
+        self.no_backup_asked = false;
+        self.erase_confirm.clear();
         self.modal = Some(m);
     }
     fn next(&mut self) {
@@ -848,7 +1149,6 @@ impl Application for App {
         let audit = AuditLogger::new(p.audit_log.clone());
         let open_dirs = vault::unlocked_dirs(&p).unwrap_or_default();
         let face_enrolled = vault::face::enrolled(&p);
-        let vnc_log = c.vnc_log.display().to_string();
         let helper = vault::gocryptfs_path(&p);
         let helper_ready = helper.is_ok();
         let helper_status = helper
@@ -884,7 +1184,6 @@ impl Application for App {
             halo: None,
             current_password: Zeroizing::default(),
             installing_helper: false,
-            vnc_log,
             p,
             c,
             tab,
@@ -899,9 +1198,12 @@ impl Application for App {
             user_name: beaucold::logins::own_user(),
             detailed_log: None,
             log_queue: Vec::new(),
+            log_dropped: None,
             log_opening: false,
             log_status: "Opening…".into(),
             log_report: None,
+            log_unread: 0,
+            log_confirm_clear: false,
             sharers: BTreeSet::new(),
             process_generation: 0,
             processes_unavailable: false,
@@ -935,6 +1237,17 @@ impl Application for App {
             resizing: false,
             window_size: Size::new(980., 640.),
             erase_confirm: String::new(),
+            no_backup_asked: false,
+            backup_reminded: None,
+            browsers: Vec::new(),
+            backups: Vec::new(),
+            close_pids: Vec::new(),
+            pending_browser: None,
+            guide_picked: BTreeSet::new(),
+            guide_plan: None,
+            guide_open: Vec::new(),
+            guide_notes: Vec::new(),
+            guide_folders: Vec::new(),
         };
         // Repair deleted folders before anything shows the vault state.
         app.refresh_vault();
@@ -952,18 +1265,53 @@ impl Application for App {
             Command::none()
         };
         let check = Command::perform(async {}, |_| Msg::AutoCheckUpdates);
+        let remind = Command::perform(async {}, |_| Msg::BackupReminder);
+        app.sync_launchers();
+        // Started by a browser's app menu entry with nothing running yet.
+        let pending = match std::env::var("BEAUCOLD_OPEN_BROWSER") {
+            Ok(request) => {
+                std::env::remove_var("BEAUCOLD_OPEN_BROWSER");
+                match beaucold::instance::decode_browser(&request) {
+                    Some((id, args)) => Command::perform(async {}, move |_| {
+                        Msg::OpenBrowser(id.clone(), args.clone())
+                    }),
+                    None => Command::none(),
+                }
+            }
+            Err(_) => Command::none(),
+        };
         let gocryptfs = app.check_gocryptfs();
         // Earlier versions saved the face profile unencrypted; move it into
         // the keyring and wipe the file.
         let paths = app.p.clone();
         let secure_job = move || vault::face::secure_legacy_profile(&paths);
+        // Debug builds only: open the browser setup at a step, for recording
+        // its animations (BEAUCOLD_PREVIEW=vault|browsers|choose|working|done).
+        #[allow(unused_mut)]
+        let mut preview = Command::none();
+        #[cfg(debug_assertions)]
+        if let Ok(step) = std::env::var("BEAUCOLD_PREVIEW") {
+            let step = match step.as_str() {
+                "browsers" => Guide::Browsers,
+                "choose" => Guide::Choose,
+                "working" => Guide::Working,
+                "done" => Guide::Done,
+                _ => Guide::Vault,
+            };
+            preview = app.refresh_browsers();
+            app.guide_picked = ["firefox", "chrome"].into_iter().collect();
+            app.modal = Some(Modal::BrowserSetup(step));
+        }
         // Plain-text copies of the detailed log left by a crash.
         beaucold::vault::log::remove_exports();
         let secure = Command::perform(
             off_runtime_result("face profile", secure_job),
             Msg::ProfileSecured,
         );
-        (app, Command::batch([startup, check, gocryptfs, secure]))
+        (
+            app,
+            Command::batch([startup, check, remind, pending, gocryptfs, secure, preview]),
+        )
     }
     fn title(&self) -> String {
         "BeauCold".into()
@@ -997,12 +1345,32 @@ impl Application for App {
             } else {
                 Subscription::none()
             },
+            // A protected browser closing locks its folder.
+            browser_watch(
+                self.open_dirs
+                    .iter()
+                    .filter(|d| beaucold::browsers::for_profile(&self.p.home_dir, d).is_some())
+                    .cloned()
+                    .collect(),
+            ),
+            // The setup waits for chosen browsers to close.
+            if matches!(self.modal, Some(Modal::BrowserSetup(Guide::Check)))
+                && !self.guide_open.is_empty()
+            {
+                iced::time::every(Duration::from_secs(2)).map(|_| Msg::GuideRecheck)
+            } else {
+                Subscription::none()
+            },
+            // Unencrypted backups: a reminder at most once a day.
+            iced::time::every(Duration::from_secs(3600)).map(|_| Msg::BackupReminder),
             // Another launch of BeauCold asking this copy to show itself. The
             // wait never ends on its own, so it runs on its own thread: on
             // Tokio's blocking pool it would hold up quitting forever.
             iced::subscription::unfold("other copies", (), |()| async {
-                match off_runtime("other copies", beaucold::instance::wait_for_show).await {
-                    Ok(Some(())) => (Msg::ShowWindow, ()),
+                use beaucold::instance::Request;
+                match off_runtime("other copies", beaucold::instance::wait_for_request).await {
+                    Ok(Some(Request::Show)) => (Msg::ShowWindow, ()),
+                    Ok(Some(Request::Browser(id, args))) => (Msg::OpenBrowser(id, args), ()),
                     // Not listening: never produce anything.
                     _ => std::future::pending().await,
                 }
@@ -1124,6 +1492,13 @@ impl Application for App {
                 self.update_status = "Checking for updates…".into();
                 return check_updates(false);
             }
+            Msg::ShowUpdates => {
+                self.open(Modal::Update);
+                // Nothing known yet: look right away.
+                if self.update_release.is_none() && self.update_status.is_empty() {
+                    return self.update(Msg::CheckUpdates);
+                }
+            }
             Msg::AutoCheckUpdates => {
                 // Never interrupt a manual check or an install in progress.
                 if self.update_busy || self.update_checking {
@@ -1186,7 +1561,10 @@ impl Application for App {
             Msg::UpdateDownloaded(result) => {
                 self.update_busy = false;
                 self.update_status = match result {
-                    Ok(()) => return iced::window::close(iced::window::Id::MAIN),
+                    Ok(()) => {
+                        beaucold::vault::log::remove_exports();
+                        return iced::window::close(iced::window::Id::MAIN);
+                    }
                     Err(error) => error,
                 };
             }
@@ -1412,7 +1790,10 @@ impl Application for App {
                     self.tab_changed = Instant::now();
                 }
                 self.tab = t;
-                self.notice.clear()
+                self.notice.clear();
+                if t == Tab::Vault {
+                    return self.refresh_browsers();
+                }
             }
             Msg::Toggle(key, v) => {
                 if matches!(key, Switch::Monitoring | Switch::Sessions) {
@@ -1465,19 +1846,6 @@ impl Application for App {
                 if !self.c.auto_alert_modal {
                     self.pending.clear()
                 }
-            }
-            Msg::VncLog(v) => self.vnc_log = v,
-            Msg::Save => {
-                let log = self.vnc_log.trim();
-                if let Err(e) = Config::valid_vnc_log(log) {
-                    self.notice = format!("x11vnc log: {e}.");
-                    return Command::none();
-                }
-                if self.c.vnc_log.as_path() != std::path::Path::new(log) {
-                    self.c.vnc_log = PathBuf::from(log);
-                    self.reset_watch();
-                }
-                self.save()
             }
             Msg::Path(s) => {
                 self.dir_error.clear();
@@ -1577,6 +1945,8 @@ impl Application for App {
             Msg::EncryptionRemoved(path, result) => {
                 self.busy = false;
                 self.refresh_vault();
+                self.sync_launchers();
+                let measure = self.refresh_browsers();
                 match result {
                     Ok(message) => {
                         self.c.encrypt_dirs.retain(|dir| dir != &path);
@@ -1587,6 +1957,7 @@ impl Application for App {
                         self.error = error;
                     }
                 }
+                return measure;
             }
             Msg::Sessions(generation, result) => {
                 if generation != self.session_generation
@@ -1634,7 +2005,14 @@ impl Application for App {
                     return Command::none();
                 }
                 // The log keeps the whole command; the alert a readable one.
-                self.log("foreign_activity", &activity.record());
+                self.log_split("foreign_activity", &activity.audit(), &activity.record());
+                // Console (tty) activity goes to the detailed log only: the
+                // status dot turns red, with no alert or activity line.
+                let console = activity.reason == beaucold::foreign::Reason::Terminal
+                    && activity.tty.starts_with("tty");
+                if console {
+                    return Command::none();
+                }
                 let detail = activity.summary();
                 self.alert(detail.clone(), Detector::Sessions);
                 if self.c.auto_alert_modal {
@@ -1846,7 +2224,14 @@ impl Application for App {
             }
             Msg::Clear => self.feed.clear(),
             Msg::Close => {
-                if !self.busy {
+                // Not while an update installs: BeauCold restarts at its end.
+                if !self.busy && !self.update_busy {
+                    // Plain-text copies of the detailed log made for the
+                    // text editor go with the log's sheet.
+                    if matches!(self.modal, Some(Modal::DetailedLog)) {
+                        beaucold::vault::log::remove_exports();
+                    }
+                    self.pending_browser = None;
                     let was_alert = Self::is_alert(self.modal.as_ref());
                     self.next();
                     if was_alert && !Self::is_alert(self.modal.as_ref()) {
@@ -1894,6 +2279,19 @@ impl Application for App {
                                 Modal::Screenshot(detail)
                             };
                             return Command::batch([note, self.raise(alert)]);
+                        }
+                    }
+                    Event::RecordingAsked(shot) => {
+                        let detail = shot.recording_detail();
+                        self.alert(detail.clone(), Detector::Screenshots);
+                        self.log("screen_recording", &detail);
+                        if self.c.auto_alert_modal {
+                            let note = if self.focused {
+                                Command::none()
+                            } else {
+                                notify(vec![detail.clone()])
+                            };
+                            return Command::batch([note, self.raise(Modal::Recording(detail))]);
                         }
                     }
                     Event::Unavailable(why) => {
@@ -2143,8 +2541,19 @@ impl Application for App {
                             "detailed_log",
                             "BeauCold started; this run's entries follow.",
                         );
-                        for (kind, detail) in std::mem::take(&mut self.log_queue) {
-                            self.record(&kind, &detail);
+                        for (kind, detail, when) in std::mem::take(&mut self.log_queue) {
+                            self.record_at(&kind, &detail, when);
+                        }
+                        if let Some((count, first, last)) = self.log_dropped.take() {
+                            let format = "%Y-%m-%d %H:%M:%S";
+                            self.record(
+                                "detailed_log",
+                                &format!(
+                                    "{count} entries were lost while the keyring was locked, between {} and {}.",
+                                    first.format(format),
+                                    last.format(format)
+                                ),
+                            );
                         }
                         if let Some(note) = note {
                             self.entry(note.clone());
@@ -2153,18 +2562,350 @@ impl Application for App {
                     }
                     Err(e) => {
                         self.log_status = format!(
-                            "Waiting for the keyring ({e}). Events are kept until it opens."
+                            "Waiting for the keyring ({e}). Up to 1,000 events are kept until it opens."
                         );
                     }
                 }
             }
             Msg::LogRetry => return self.open_log(),
             Msg::ShowLog => {
+                // The red status dot is the only way in.
+                if self.busy || self.log_unread == 0 {
+                    return Command::none();
+                }
                 self.log_report = None;
                 self.open(Modal::DetailedLog);
-                if !self.has_encrypted_folders() {
-                    return self.update(Msg::Confirm);
+            }
+            Msg::ClearLogAsk => {
+                if self.log_report.is_some() && matches!(self.modal, Some(Modal::DetailedLog)) {
+                    self.log_confirm_clear = true;
                 }
+            }
+            Msg::ClearLogCancel => self.log_confirm_clear = false,
+            Msg::ClearLog => {
+                // Only from the open viewer, after the password or face check.
+                if !self.log_confirm_clear || self.log_report.is_none() || self.busy {
+                    return Command::none();
+                }
+                let Some(writer) = self.detailed_log.clone() else {
+                    self.error = "The detailed log isn't open yet. Try again in a moment.".into();
+                    return Command::none();
+                };
+                self.busy = true;
+                return Command::perform(
+                    off_runtime_result("detailed log", move || {
+                        beaucold::vault::log::remove_exports();
+                        writer
+                            .lock()
+                            .map_err(|_| "The detailed log is busy.".to_string())?
+                            .clear()
+                            .map_err(|e| format!("Couldn't clear the detailed log: {e}"))
+                    }),
+                    Msg::LogCleared,
+                );
+            }
+            Msg::LogCleared(result) => {
+                self.busy = false;
+                self.log_confirm_clear = false;
+                match result {
+                    Ok(()) => {
+                        // The fresh log starts by saying so; that note alone
+                        // doesn't turn the dot red.
+                        self.record("log_cleared", "You cleared the detailed log.");
+                        self.log_unread = 0;
+                        self.log_report = None;
+                        self.next();
+                        self.notice = "Detailed log cleared.".into();
+                    }
+                    Err(e) => self.error = e,
+                }
+            }
+            Msg::OpenBrowser(id, args) => {
+                let Some(browser) = beaucold::browsers::BROWSERS.iter().find(|b| b.id == id) else {
+                    return Command::none();
+                };
+                self.refresh_vault();
+                // Its data: the whole profile, or parts of it encrypted by hand.
+                let folders = match vault::browser_folders(&self.p, browser) {
+                    Ok(folders) => folders,
+                    Err(e) => {
+                        self.notice = format!(
+                            "{} wasn't opened: your encrypted folders can't be read ({e}).",
+                            browser.name
+                        );
+                        return Command::none();
+                    }
+                };
+                if folders.iter().all(|f| self.open_dirs.contains(f)) {
+                    if let Err(e) = browser.launch(&self.p.home_dir, &args) {
+                        self.notice = e;
+                    }
+                    return Command::none();
+                }
+                // Locked: unlock first, then it opens by itself.
+                self.pending_browser = Some((id, args));
+                self.focused = true;
+                if !self.busy {
+                    self.open(Modal::Pass(Mode::Decrypt));
+                    self.notice = format!("Unlock to open {}.", browser.name);
+                }
+                return Command::batch([
+                    iced::window::minimize(iced::window::Id::MAIN, false),
+                    iced::window::gain_focus(iced::window::Id::MAIN),
+                ]);
+            }
+            Msg::CloseUsers => {
+                beaucold::browsers::close(&std::mem::take(&mut self.close_pids));
+                self.error = "Closing them… Press Lock again in a moment.".into();
+            }
+            Msg::BrowserClosed(path) => {
+                if !self.open_dirs.contains(&path) {
+                    return Command::none();
+                }
+                // Busy with something else: try again shortly, never drop it.
+                if self.busy {
+                    return Command::perform(
+                        tokio::time::sleep(Duration::from_secs(2)),
+                        move |_| Msg::BrowserClosed(path.clone()),
+                    );
+                }
+                let paths = self.p.clone();
+                let folder = path.clone();
+                return Command::perform(
+                    off_runtime_result("lock browser", move || vault::lock_folder(&paths, &folder)),
+                    move |result| Msg::BrowserLocked(path.clone(), result),
+                );
+            }
+            // Opened again before it was locked: it stays open, and is
+            // locked when it closes next.
+            Msg::BrowserLocked(_, Err(e)) if e == vault::STILL_OPEN => self.refresh_vault(),
+            Msg::BrowserLocked(path, result) => {
+                self.refresh_vault();
+                let name = beaucold::browsers::for_profile(&self.p.home_dir, &path)
+                    .map_or("The browser", |b| b.name);
+                let note = match result {
+                    Ok(()) => {
+                        format!("{name} closed, so its data is locked again and its cache cleared.")
+                    }
+                    Err(e) => format!("{name} closed, but its data couldn't be locked: {e}"),
+                };
+                self.entry(note.clone());
+                self.log("browser_locked", &note);
+            }
+            Msg::ProtectBrowser(id) => return self.update(Msg::BrowserGuide(Some(id))),
+            Msg::BrowsersMeasured(found) => self.browsers = found,
+            Msg::BrowserGuide(picked) => {
+                let measure = self.refresh_browsers();
+                self.refresh_vault();
+                self.guide_picked = picked.into_iter().collect();
+                self.guide_folders.clear();
+                self.guide_plan = None;
+                self.guide_notes.clear();
+                // The explanation the first time; once the setup was finished,
+                // straight to choosing.
+                self.open(Modal::BrowserSetup(if self.c.browser_intro_seen {
+                    Guide::Choose
+                } else {
+                    Guide::Vault
+                }));
+                return measure;
+            }
+            Msg::GuideChooseFolder => {
+                if self.choosing_folder || self.busy {
+                    return Command::none();
+                }
+                self.choosing_folder = true;
+                self.error.clear();
+                let home = self.p.home_dir.clone();
+                return Command::perform(
+                    off_runtime_result("folder picker", move || {
+                        crate::picker::choose_folder(&home)
+                    }),
+                    Msg::GuideFolderChosen,
+                );
+            }
+            Msg::GuideFolderChosen(result) => {
+                self.choosing_folder = false;
+                match result {
+                    // Checked as any added folder is, against everything chosen so far.
+                    Ok(Some(path)) => {
+                        let mut taken = self.c.encrypt_dirs.clone();
+                        taken.extend(self.guide_profiles());
+                        taken.extend(self.guide_folders.iter().cloned());
+                        match vault::add_path(&self.p, &path, &taken) {
+                            Ok(folder) => self.guide_folders.push(folder),
+                            Err(e) => self.error = e,
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(e) => self.error = e,
+                }
+            }
+            Msg::GuideDropFolder(i) => {
+                if i < self.guide_folders.len() {
+                    self.guide_folders.remove(i);
+                }
+            }
+            Msg::GuidePick(id, on) => {
+                if on {
+                    self.guide_picked.insert(id);
+                } else {
+                    self.guide_picked.remove(id);
+                }
+            }
+            Msg::GuideChecked(plan, open) => {
+                if matches!(self.modal, Some(Modal::BrowserSetup(Guide::Check))) {
+                    self.guide_plan = Some(plan);
+                    self.guide_open = open;
+                }
+            }
+            Msg::GuideRecheck => return self.guide_recheck(),
+            Msg::GuideRunning(open) => {
+                self.guide_open = open;
+                if self.guide_open.is_empty() && self.error.starts_with("Clos") {
+                    self.error.clear();
+                }
+            }
+            Msg::GuideCloseBrowsers => {
+                // Looked up again now, so only the browsers running at this
+                // moment are asked to close.
+                let picked: Vec<_> = self.guide_browsers().collect();
+                for (_, pids) in running_browsers(&self.p.home_dir, &picked) {
+                    beaucold::browsers::close(&pids);
+                }
+                self.error = "Closing them…".into();
+                return self.guide_recheck();
+            }
+            Msg::GuideBack => {
+                if let Some(Modal::BrowserSetup(step)) = self.modal {
+                    let back = match step {
+                        Guide::Browsers => Guide::Vault,
+                        Guide::Choose => Guide::Browsers,
+                        Guide::Check => Guide::Choose,
+                        Guide::Password => Guide::Check,
+                        other => other,
+                    };
+                    self.error.clear();
+                    self.modal = Some(Modal::BrowserSetup(back));
+                }
+            }
+            Msg::GuideNext => {
+                let Some(Modal::BrowserSetup(step)) = self.modal else {
+                    return Command::none();
+                };
+                if self.busy {
+                    return Command::none();
+                }
+                self.error.clear();
+                let next = match step {
+                    Guide::Vault => Guide::Browsers,
+                    Guide::Browsers => Guide::Choose,
+                    Guide::Choose => {
+                        if self.guide_picked.is_empty() && self.guide_folders.is_empty() {
+                            return Command::none();
+                        }
+                        // Sizing folders and looking through running
+                        // programs takes a while: in the background.
+                        self.guide_plan = None;
+                        self.guide_open.clear();
+                        self.modal = Some(Modal::BrowserSetup(Guide::Check));
+                        let (p, targets) = (self.p.clone(), self.guide_targets());
+                        let picked: Vec<_> = self.guide_browsers().collect();
+                        return Command::perform(
+                            off_runtime("setup check", move || {
+                                let open = running_browsers(&p.home_dir, &picked);
+                                (vault::space_plan(&p, &targets, false), open)
+                            }),
+                            |checked| match checked {
+                                Ok((plan, open)) => Msg::GuideChecked(plan, open),
+                                Err(e) => Msg::GuideChecked(Err(e), Vec::new()),
+                            },
+                        );
+                    }
+                    Guide::Check => {
+                        // No backup possible: only a typed DELETE goes on.
+                        let no_backup =
+                            matches!(&self.guide_plan, Some(Err(e)) if e == vault::NO_BACKUP);
+                        if no_backup && self.erase_confirm.trim() != "DELETE" {
+                            self.error = "Type DELETE to go on without a backup.".into();
+                            return Command::none();
+                        }
+                        if self.guide_plan.is_none()
+                            || matches!(&self.guide_plan, Some(Err(e)) if !no_backup || e.is_empty())
+                        {
+                            return Command::none();
+                        }
+                        if !self.guide_open.is_empty() {
+                            self.error = "Close the browsers listed above first.".into();
+                            return Command::none();
+                        }
+                        Guide::Password
+                    }
+                    Guide::Password => return self.guide_run(),
+                    Guide::Working | Guide::Done => return Command::none(),
+                };
+                self.modal = Some(Modal::BrowserSetup(next));
+            }
+            Msg::GuideDone(result) => {
+                self.busy = false;
+                // Whatever got encrypted, even part way, is in the list now.
+                let mut added = false;
+                for folder in vault::registered_folders(&self.p).unwrap_or_default() {
+                    if !self.c.encrypt_dirs.contains(&folder) {
+                        self.c.encrypt_dirs.push(folder);
+                        added = true;
+                    }
+                }
+                if added {
+                    self.save();
+                }
+                self.refresh_vault();
+                self.sync_launchers();
+                let measure = self.refresh_browsers();
+                match result {
+                    Ok(outcome) => {
+                        self.guide_notes = outcome.warnings;
+                        let names = self.guide_names().join(" and ");
+                        self.log("browsers_protected", &format!("Protected {names}."));
+                        if !self.c.browser_intro_seen {
+                            self.c.browser_intro_seen = true;
+                            self.save();
+                        }
+                        self.modal = Some(Modal::BrowserSetup(Guide::Done));
+                    }
+                    Err(e) => {
+                        self.log("vault_error", &e);
+                        self.error = e;
+                        self.modal = Some(Modal::BrowserSetup(Guide::Password));
+                    }
+                }
+                return measure;
+            }
+            Msg::BackupReminder => {
+                let due = self
+                    .backup_reminded
+                    .map_or(true, |t| t.elapsed() >= Duration::from_secs(24 * 3600));
+                let notes: Vec<String> = self
+                    .c
+                    .encrypt_dirs
+                    .iter()
+                    .filter_map(|dir| {
+                        vault::retained_backup(&self.p, dir)
+                            .map(|b| vault::backup_reminder(dir, &b))
+                    })
+                    .collect();
+                if due && !notes.is_empty() {
+                    self.backup_reminded = Some(Instant::now());
+                    for note in &notes {
+                        self.entry(note.clone());
+                    }
+                    return notify(notes);
+                }
+            }
+            Msg::LogSetUpVault => {
+                self.next();
+                self.tab = Tab::Vault;
+                self.tab_changed = Instant::now();
             }
             Msg::BugReport => {
                 let on = |ok: bool| if ok { "working" } else { "unavailable" };
@@ -2271,6 +3012,8 @@ impl Application for App {
                         self.halo = None;
                         self.error.clear();
                         self.log_report = Some(report);
+                        // Seen: the status dot goes back to green.
+                        self.log_unread = 0;
                     }
                     Err(e) => {
                         self.error = e;
@@ -2460,6 +3203,9 @@ impl Application for App {
                 if let Ok(saved) = Config::load(&self.p) {
                     self.c.encrypt_dirs = saved.encrypt_dirs;
                 }
+                // Browsers that were protected open as installed again.
+                self.sync_launchers();
+                let measure = self.refresh_browsers();
                 match result {
                     Ok(message) => {
                         self.log("vault_reset", &message);
@@ -2472,6 +3218,7 @@ impl Application for App {
                         self.error = error;
                     }
                 }
+                return measure;
             }
             Msg::Confirm => {
                 if self.update_busy {
@@ -2566,7 +3313,10 @@ impl Application for App {
                     if self.busy || self.log_report.is_some() {
                         return Command::none();
                     }
-                    if self.has_encrypted_folders() && self.pass.is_empty() {
+                    if !self.has_encrypted_folders() {
+                        return self.update(Msg::LogSetUpVault);
+                    }
+                    if self.pass.is_empty() {
                         self.error = "Enter your folder password.".into();
                         return Command::none();
                     }
@@ -2661,16 +3411,55 @@ impl Application for App {
                     if self.busy {
                         return Command::none();
                     }
+                    // Programs with files open in a folder keep it from locking:
+                    // say which, and offer to close them.
+                    if mode == Mode::Encrypt && !self.open_dirs.is_empty() {
+                        let busy = vault::in_use(&self.p).unwrap_or_default();
+                        if !busy.is_empty() {
+                            let names: Vec<String> = busy
+                                .iter()
+                                .map(|(folder, users)| {
+                                    match beaucold::browsers::for_profile(&self.p.home_dir, folder)
+                                    {
+                                        Some(b) => b.name.to_string(),
+                                        None => {
+                                            let mut programs: Vec<&str> =
+                                                users.iter().map(|(_, n)| n.as_str()).collect();
+                                            programs.dedup();
+                                            format!(
+                                                "{} (in {})",
+                                                programs.join(", "),
+                                                folder.display()
+                                            )
+                                        }
+                                    }
+                                })
+                                .collect();
+                            self.close_pids = busy
+                                .iter()
+                                .flat_map(|(_, users)| users.iter().map(|(pid, _)| *pid))
+                                .collect();
+                            self.error = format!(
+                                "Close {} first: it still has files open.",
+                                names.join(" and ")
+                            );
+                            return Command::none();
+                        }
+                    }
                     if mode == Mode::Encrypt && self.c.encrypt_dirs.is_empty() {
                         self.error = "Add a directory before confirming.".into();
                         return Command::none();
                     }
                     let needs_pass = self.needs_passphrase(mode);
+                    let allow_no_backup = self.no_backup_asked && mode == Mode::Encrypt;
                     if needs_pass && self.pass.is_empty() {
                         self.error = "Enter a passphrase.".into()
                     } else if needs_pass && !mode.decrypting() && self.pass != self.again {
                         self.error = "The passphrases do not match.".into()
+                    } else if allow_no_backup && self.erase_confirm.trim() != "DELETE" {
+                        self.error = "Type DELETE to encrypt without a backup.".into()
                     } else {
+                        self.erase_confirm.clear();
                         self.busy = true;
                         self.error.clear();
                         let p = self.p.clone();
@@ -2681,7 +3470,14 @@ impl Application for App {
                         return Command::perform(
                             async move {
                                 tokio::task::spawn_blocking(move || {
-                                    vault::execute(&p, mode, &dirs, pass, Some(&audit))
+                                    vault::execute_with(
+                                        &p,
+                                        mode,
+                                        &dirs,
+                                        pass,
+                                        Some(&audit),
+                                        allow_no_backup,
+                                    )
                                 })
                                 .await
                                 .map_err(|e| e.to_string())?
@@ -2694,8 +3490,20 @@ impl Application for App {
             Msg::Done(result) => {
                 self.busy = false;
                 self.refresh_vault();
+                self.sync_launchers();
+                let measure = self.refresh_browsers();
                 match result {
                     Ok(outcome) => {
+                        let mut launch_error = None;
+                        if outcome.decrypted {
+                            if let Some((id, args)) = self.pending_browser.take() {
+                                if let Some(b) =
+                                    beaucold::browsers::BROWSERS.iter().find(|b| b.id == id)
+                                {
+                                    launch_error = b.launch(&self.p.home_dir, &args).err();
+                                }
+                            }
+                        }
                         if outcome.encrypted && !outcome.warnings.is_empty() {
                             self.tab = Tab::Vault;
                         }
@@ -2704,14 +3512,33 @@ impl Application for App {
                         } else {
                             outcome.warnings.join(" | ")
                         };
-                        self.next()
+                        // Shown rather than covered by the line above.
+                        if let Some(e) = launch_error {
+                            self.notice = e;
+                        }
+                        self.next();
+                        // A browser asked for while something else was
+                        // running: ask for the password for it now.
+                        if !outcome.decrypted && self.modal.is_none() {
+                            if let Some((id, _)) = &self.pending_browser {
+                                let name = beaucold::browsers::BROWSERS
+                                    .iter()
+                                    .find(|b| b.id == *id)
+                                    .map_or("the browser", |b| b.name);
+                                self.notice = format!("Unlock to open {name}.");
+                                self.open(Modal::Pass(Mode::Decrypt));
+                            }
+                        }
                     }
                     Err(e) => {
                         self.log("vault_error", &e);
+                        // Ask for a typed DELETE before going on without a backup.
+                        self.no_backup_asked = e == vault::NO_BACKUP;
                         self.error = e;
                         self.halo_failed();
                     }
                 }
+                return measure;
             }
         }
         Command::none()
@@ -2890,6 +3717,63 @@ fn foreign_watch() -> Subscription<Msg> {
     })
 }
 
+/// Which of `browsers` are running (have files open in their profile), with
+/// their processes.
+fn running_browsers(
+    home: &std::path::Path,
+    browsers: &[&'static beaucold::browsers::Browser],
+) -> Vec<(&'static str, Vec<u32>)> {
+    browsers
+        .iter()
+        .filter_map(|b| {
+            let pids =
+                beaucold::browsers::users_of(std::path::Path::new("/proc"), &b.profile_dir(home));
+            (!pids.is_empty()).then_some((b.id, pids))
+        })
+        .collect()
+}
+
+/// Open browser profiles, checked every two seconds on their own thread: when
+/// a browser that was running stops, its folder is reported for locking.
+fn browser_watch(profiles: Vec<PathBuf>) -> Subscription<Msg> {
+    if profiles.is_empty() {
+        return Subscription::none();
+    }
+    iced::subscription::unfold(
+        ("open browsers", profiles.clone()),
+        BTreeSet::<PathBuf>::new(),
+        move |mut running| {
+            let profiles = profiles.clone();
+            async move {
+                loop {
+                    let checked = profiles.clone();
+                    let now: BTreeSet<PathBuf> = off_runtime("browser watch", move || {
+                        checked
+                            .into_iter()
+                            .filter(|p| {
+                                !beaucold::browsers::users_of(std::path::Path::new("/proc"), p)
+                                    .is_empty()
+                            })
+                            .collect()
+                    })
+                    .await
+                    .unwrap_or_default();
+                    // One closed browser per message; the others stay in
+                    // `running` until their turn, the next time round.
+                    let closed: Vec<PathBuf> = running.difference(&now).cloned().collect();
+                    if let Some((first, rest)) = closed.split_first() {
+                        running = now;
+                        running.extend(rest.iter().cloned());
+                        return (Msg::BrowserClosed(first.clone()), running);
+                    }
+                    running = now;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        },
+    )
+}
+
 /// Logins recorded in /var/log/wtmp, the moment they're recorded.
 fn login_watch(user: String) -> Subscription<Msg> {
     use iced::futures::SinkExt;
@@ -2913,12 +3797,13 @@ fn login_watch(user: String) -> Subscription<Msg> {
 /// Run blocking work on its own thread instead of Tokio's blocking pool, so
 /// dropping the Tokio runtime on quit never waits for it.
 async fn off_runtime<T: Send + 'static>(
-    name: &'static str,
+    _purpose: &'static str,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
-        .name(name.into())
+        // What it's for stays in the code; ps and top see a neutral name.
+        .name(beaucold::THREAD_NAME.into())
         .spawn(move || {
             let _ = tx.send(f());
         })
@@ -3264,10 +4149,48 @@ mod tests {
         ))));
         assert!(app.log_queue.is_empty());
         app.log("camera", "cheese is using your camera");
-        let report = beaucold::manik::read(&dir, &key);
-        assert!(report.problems.is_empty(), "{:?}", report.problems);
-        let kinds: Vec<&str> = report.entries.iter().map(|e| e.kind.as_str()).collect();
-        assert_eq!(kinds, ["detailed_log", "screenshot", "alert", "camera"]);
+        // New entries turn the status dot red until the log is viewed.
+        assert!(app.log_unread > 0);
+        let _ = app.update(Msg::LogShown(Ok(beaucold::manik::Report::default())));
+        assert_eq!(app.log_unread, 0);
+        // A green dot opens nothing: the red dot is the only way in.
+        let _ = app.update(Msg::ShowLog);
+        assert!(app.modal.is_none());
+        // Red again; with no encrypted folders it asks to set them up.
+        app.log("camera", "cheese is using your camera again");
+        let _ = app.update(Msg::ShowLog);
+        assert!(matches!(app.modal, Some(Modal::DetailedLog)));
+        let _ = app.update(Msg::Confirm);
+        assert!(app.modal.is_none() && app.tab == Tab::Vault);
+        // Clearing happens only from the open viewer, after confirming.
+        app.log_report = Some(beaucold::manik::Report::default());
+        app.modal = Some(Modal::DetailedLog);
+        let _ = app.update(Msg::ClearLog);
+        assert!(!app.busy, "not without the confirmation");
+        let _ = app.update(Msg::ClearLogAsk);
+        assert!(app.log_confirm_clear);
+        let before = beaucold::manik::read(&dir, &key);
+        let kinds: Vec<&str> = before.entries.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["detailed_log", "screenshot", "alert", "camera", "camera"]
+        );
+        let _ = app.update(Msg::ClearLog);
+        assert!(app.busy);
+        // What the background job does, then its result.
+        app.detailed_log
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .clear()
+            .unwrap();
+        let _ = app.update(Msg::LogCleared(Ok(())));
+        assert!(!app.busy && app.modal.is_none() && app.log_unread == 0);
+        let after = beaucold::manik::read(&dir, &key);
+        assert!(after.problems.is_empty(), "{:?}", after.problems);
+        let kinds: Vec<&str> = after.entries.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["log_cleared"]);
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -3286,6 +4209,7 @@ mod tests {
             tty: "pts/0".into(),
             command: format!("bash -c curl {hash}"),
             reason: beaucold::foreign::Reason::Terminal,
+            maybe_normal: None,
         };
         let before = app.unseen;
         let _ = app.update(Msg::Foreign(activity));
@@ -3296,9 +4220,94 @@ mod tests {
         let queued = app
             .log_queue
             .iter()
-            .find(|(kind, _)| kind == "foreign_activity")
+            .find(|(kind, _, _)| kind == "foreign_activity")
             .unwrap();
         assert!(queued.1.contains(&hash), "the log keeps everything");
+        let plain = std::fs::read_to_string(&app.p.audit_log).unwrap_or_default();
+        assert!(plain.contains("bocal"), "{plain}");
+        assert!(
+            !plain.contains("curl"),
+            "the command stays out of the plain audit log"
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_browser_setup_walks_through_its_steps() {
+        let home = std::env::temp_dir().join(format!("sg-guide-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let paths = AppPaths::from_home(home.clone());
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Vault));
+        let _ = app.update(Msg::BrowserGuide(None));
+        assert!(matches!(app.modal, Some(Modal::BrowserSetup(Guide::Vault))));
+        let _ = app.update(Msg::GuideNext);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::BrowserSetup(Guide::Browsers))
+        ));
+        let _ = app.update(Msg::GuideNext);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::BrowserSetup(Guide::Choose))
+        ));
+        // Nothing chosen: no going on.
+        let _ = app.update(Msg::GuideNext);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::BrowserSetup(Guide::Choose))
+        ));
+        // Until the setup was finished once, a browser's card starts with
+        // the explanation too.
+        let _ = app.update(Msg::Close);
+        let _ = app.update(Msg::BrowserGuide(Some("firefox")));
+        assert!(matches!(app.modal, Some(Modal::BrowserSetup(Guide::Vault))));
+        // After that it starts at choosing, already picked.
+        let _ = app.update(Msg::Close);
+        app.c.browser_intro_seen = true;
+        let _ = app.update(Msg::BrowserGuide(Some("firefox")));
+        assert!(matches!(
+            app.modal,
+            Some(Modal::BrowserSetup(Guide::Choose))
+        ));
+        assert!(app.guide_picked.contains("firefox"));
+        let _ = app.update(Msg::GuidePick("firefox", false));
+        assert!(app.guide_picked.is_empty());
+        let _ = app.update(Msg::GuideBack);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::BrowserSetup(Guide::Browsers))
+        ));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn console_activity_only_reaches_the_detailed_log() {
+        let home = std::env::temp_dir().join(format!("sg-console-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let paths = AppPaths::from_home(home.clone());
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Monitor));
+        let (unseen, feed, unread) = (app.unseen, app.feed.len(), app.log_unread);
+        let xorg = beaucold::foreign::Activity {
+            user: "root".into(),
+            uid: 0,
+            pid: 3049762,
+            tty: "tty7".into(),
+            command: "/usr/lib/xorg/Xorg -core :0 vt7".into(),
+            reason: beaucold::foreign::Reason::Terminal,
+            maybe_normal: Some("the desktop's display server"),
+        };
+        let _ = app.update(Msg::Foreign(xorg));
+        assert_eq!(
+            (app.unseen, app.feed.len()),
+            (unseen, feed),
+            "no alert, no feed line"
+        );
+        assert!(app.alert.is_none() && app.modal.is_none());
+        assert_eq!(app.log_unread, unread + 1, "the dot turns red");
+        assert!(app
+            .log_queue
+            .iter()
+            .any(|(kind, text, _)| kind == "foreign_activity" && text.contains("tty=tty7")));
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -3373,7 +4382,7 @@ mod tests {
         assert!(!app.limited_coverage());
         assert!(app.alert.is_none() && app.modal.is_none());
         let _ = app.update(Msg::Toggle(Switch::Sessions, false));
-        let _ = app.update(Msg::Save);
+        app.save();
         assert!(!Config::load(&app.p).unwrap().watch_sessions);
         let _ = app.update(Msg::Toggle(Switch::Sessions, true));
         let _ = app.update(sample);
@@ -3434,6 +4443,11 @@ mod tests {
         assert!(folder.is_dir(), "the deleted folder is back");
         assert!(app.feed.iter().any(|f| f.text.contains("put it back")));
         assert_eq!(app.count, Ok(1));
+        // Still locked, so the recreated folder is closed until unlocked.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(home).unwrap();
     }
 

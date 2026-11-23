@@ -16,8 +16,20 @@ fn backup(path: &Path) -> PathBuf {
         .unwrap()
         .join(format!(".screenguard-original-{}", id(path)))
 }
+/// Where an original moved to the local disk is noted before the folder is
+/// emptied, until its encrypted copy is set up: if anything stops it half
+/// way, the copy can still be found.
+fn move_journal(p: &AppPaths, path: &Path) -> PathBuf {
+    p.vault_dir.join(format!(".move-{}", id(path)))
+}
 pub fn retained_backup(p: &AppPaths, path: &Path) -> Option<PathBuf> {
     let root = store(p, path);
+    if let Some(kept) = backup::recorded(p, &root) {
+        return Some(kept);
+    }
+    if let Some(kept) = backup::recorded(p, &move_journal(p, path)) {
+        return Some(kept);
+    }
     let source_id = fs::read_to_string(root.join("source-id")).ok()?;
     let saved = backup(path).join("original");
     (identity(&saved).ok()? == source_id).then_some(saved)
@@ -41,7 +53,15 @@ pub fn delete_backup(p: &AppPaths, selected: &Path, pass: &str) -> Result<String
         let work = Temp::new(&p.vault_dir)?;
         rewrap_copy(p, &path, &gocryptfs_path(p)?, &work.0, pass, pass)?;
     }
-    let holder = backup(&path);
+    // A backup on the local disk is its own folder; one kept at home sits
+    // inside the hidden folder next to the encrypted one.
+    let journal = move_journal(p, &path);
+    let on_disk = backup::recorded(p, &root).is_some() || backup::recorded(p, &journal).is_some();
+    let holder = if on_disk {
+        saved.clone()
+    } else {
+        backup(&path)
+    };
     let m = fs::symlink_metadata(&holder).map_err(err)?;
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } {
         return Err(format!("Unsafe backup directory: {}", holder.display()));
@@ -57,7 +77,15 @@ pub fn delete_backup(p: &AppPaths, selected: &Path, pass: &str) -> Result<String
             holder.display()
         )
     })?;
-    sync_dir(path.parent().ok_or("Invalid folder")?)?;
+    if on_disk {
+        if root.join(backup::RECORD).try_exists().map_err(err)? {
+            fs::remove_file(root.join(backup::RECORD)).map_err(err)?;
+            sync_dir(&root)?;
+        }
+        let _ = remove_staged_tree(&journal);
+    } else {
+        sync_dir(path.parent().ok_or("Invalid folder")?)?;
+    }
     Ok(format!(
         "Original backup of {} deleted. Copies made before encryption may still exist in your school's server backups.",
         path.display()
@@ -151,6 +179,7 @@ pub fn heal_missing(p: &AppPaths) -> Result<Vec<PathBuf>> {
     for path in missing {
         if gone(&path) {
             ensure_mount_point(p, &path)?;
+            guard(&path, true)?;
             healed.push(path);
         }
     }
@@ -221,6 +250,38 @@ fn crypt(p: &AppPaths, cipher: &Path, target: Option<&Path>, tag: &str, pass: &s
     }
     Ok(())
 }
+/// While a folder is locked its empty mount point is closed to everyone
+/// (mode 000), so a program started then (a browser, say) can't fill it
+/// with new files that would later stop it from unlocking. Opened again
+/// (0700) just before unlocking. A mounted folder is left alone.
+pub(super) fn guard(path: &Path, closed: bool) -> Result<()> {
+    let m = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(err(e)),
+    };
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || mounted(path, &id(path))? {
+        return Ok(());
+    }
+    let mode = if closed { 0o000 } else { 0o700 };
+    if m.mode() & 0o777 != mode {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(err)?;
+    }
+    Ok(())
+}
+
+/// Close every encrypted folder that's locked (not mounted) and empty
+/// again, after something failed part way with its mount point open.
+pub(super) fn reguard_locked(p: &AppPaths) {
+    for path in registered(p).unwrap_or_default() {
+        let locked = !mounted(&path, &id(&path)).unwrap_or(true);
+        let empty = fs::read_dir(&path).is_ok_and(|mut d| d.next().is_none());
+        if locked && empty {
+            let _ = guard(&path, true);
+        }
+    }
+}
+
 pub(super) fn unmount(path: &Path, tag: &str) -> Result<()> {
     if mounted(path, tag)? {
         run(
@@ -234,9 +295,35 @@ pub(super) fn unmount(path: &Path, tag: &str) -> Result<()> {
     }
     Ok(())
 }
-fn sync_contents(from: &Path, to: &Path, verify: bool) -> Result<()> {
+pub(super) fn sync_contents(from: &Path, to: &Path, verify: bool) -> Result<()> {
+    sync_excluding(from, to, verify, &[])
+}
+
+/// What a browser profile leaves out when encrypted: its cache folders,
+/// which the browser rebuilds by itself.
+fn excludes_for(p: &AppPaths, path: &Path) -> Vec<String> {
+    crate::browsers::for_profile(&p.home_dir, path)
+        .map(|b| b.excludes())
+        .unwrap_or_default()
+}
+
+/// [`sync_contents`], leaving out what matches `excludes` (rsync patterns)
+/// on both sides.
+pub(super) fn sync_excluding(
+    from: &Path,
+    to: &Path,
+    verify: bool,
+    excludes: &[String],
+) -> Result<()> {
     let mut cmd = crate::tools::command("rsync");
-    cmd.arg("-aHAXS").arg("--numeric-ids");
+    for pattern in excludes {
+        cmd.arg(format!("--exclude={pattern}"));
+    }
+    // Not -S (--sparse): rsync then writes around every run of zeros in
+    // tiny pieces, which through gocryptfs made copying about 8 times
+    // slower (a 97 MB browser profile: 4.5 s instead of 0.6 s). Files with
+    // holes simply take their full size in the encrypted copy.
+    cmd.arg("-aHAX").arg("--numeric-ids");
     if verify {
         cmd.args(["--dry-run", "--checksum", "--delete", "--itemize-changes"]);
     }
@@ -274,9 +361,10 @@ fn exchange(a: &Path, b: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn enroll(p: &AppPaths, path: &Path, pass: &str) -> Result<()> {
-    removable_tree(path)?;
-    space::check_copy(std::iter::once(path), &p.vault_dir)?;
+/// Encrypt `path` into a new store. The files come from `source`: `path`
+/// itself, or (`relocated`) a copy elsewhere, `path` then being empty.
+fn enroll(p: &AppPaths, path: &Path, pass: &str, source: &Path, relocated: bool) -> Result<()> {
+    removable_tree(source)?;
     gocryptfs_path(p)?;
     OpenOptions::new()
         .read(true)
@@ -287,6 +375,7 @@ fn enroll(p: &AppPaths, path: &Path, pass: &str) -> Result<()> {
     let root = store(p, path);
     let original = backup(path);
     let saved = original.join("original");
+    let skip = excludes_for(p, path);
     let stage = p.vault_dir.join(format!(".import-{}", unique()));
     mkdir(&stage)?;
     // Until the registry is published, a failure removes the private staging
@@ -299,11 +388,12 @@ fn enroll(p: &AppPaths, path: &Path, pass: &str) -> Result<()> {
         mkdir(&view)?;
         crypt(p, &cipher, None, &tag, pass)?;
         crypt(p, &cipher, Some(&view), &tag, pass)?;
-        let copied = sync_contents(path, &view, false).and_then(|_| flush_filesystem(&view));
+        let copied =
+            sync_excluding(source, &view, false, &skip).and_then(|_| flush_filesystem(&view));
         unmount(&view, &tag)?;
         copied?;
         crypt(p, &cipher, Some(&view), &tag, pass)?;
-        let verified = sync_contents(path, &view, true);
+        let verified = sync_excluding(source, &view, true, &skip);
         unmount(&view, &tag)?;
         verified?;
         // Flush the backing filesystem too, before publishing the registry.
@@ -312,6 +402,19 @@ fn enroll(p: &AppPaths, path: &Path, pass: &str) -> Result<()> {
             return Err(err(io::Error::last_os_error()));
         }
         let source_id = identity(path)?;
+        if relocated {
+            // `path` is already the empty mount point: nothing to swap.
+            if fs::read_dir(path).map_err(err)?.next().is_some() {
+                return Err(format!(
+                    "{} changed while it was being encrypted.",
+                    path.display()
+                ));
+            }
+            put(&stage.join("mount-id"), source_id.as_bytes())?;
+            put(&stage.join("source-id"), source_id.as_bytes())?;
+            put(&stage.join("path"), path.as_os_str().as_bytes())?;
+            return sync_dir(&stage);
+        }
         // Recover an empty, private placeholder from a pre-commit interruption.
         if original.try_exists().map_err(err)? {
             let m = fs::symlink_metadata(&original).map_err(err)?;
@@ -359,11 +462,18 @@ fn finish_import(p: &AppPaths, path: &Path, pass: &str) -> Result<()> {
         ));
     }
     let expected = fs::read_to_string(root.join("mount-id")).map_err(err)?;
-    if mounted(path, &tag)? || identity(path)? == expected {
-        return Ok(());
+    let done = root.join(IMPORTED);
+    if mounted(path, &tag)? || done.try_exists().map_err(err)? || identity(path)? == expected {
+        return mark_imported(&root);
     }
     let backup_dir = backup(path);
     let saved = backup_dir.join("original");
+    // The empty placeholder exists until the swap, so without it the import
+    // finished (on another disk the folder's numbers differ: a home copied
+    // or restored elsewhere).
+    if !saved.try_exists().map_err(err)? {
+        return mark_imported(&root);
+    }
     if identity(&saved)? != expected
         || identity(path)? != fs::read_to_string(root.join("source-id")).map_err(err)?
     {
@@ -373,7 +483,7 @@ fn finish_import(p: &AppPaths, path: &Path, pass: &str) -> Result<()> {
     if !mounted(&view, &tag)? {
         crypt(p, &root.join("cipher"), Some(&view), &tag, pass)?;
     }
-    let verified = sync_contents(path, &view, true);
+    let verified = sync_excluding(path, &view, true, &excludes_for(p, path));
     unmount(&view, &tag)?;
     verified?;
     if fs::read_dir(&saved).map_err(err)?.next().is_some() {
@@ -381,7 +491,18 @@ fn finish_import(p: &AppPaths, path: &Path, pass: &str) -> Result<()> {
     }
     exchange(path, &saved)?;
     sync_dir(&backup_dir)?;
-    sync_dir(path.parent().unwrap())
+    sync_dir(path.parent().unwrap())?;
+    mark_imported(&root)
+}
+/// Noted in a folder's store once its import is complete.
+const IMPORTED: &str = "imported";
+fn mark_imported(root: &Path) -> Result<()> {
+    let done = root.join(IMPORTED);
+    if done.try_exists().map_err(err)? {
+        return Ok(());
+    }
+    put(&done, b"1\n")?;
+    sync_dir(root)
 }
 /// Enrolled folders whose plaintext view is mounted right now.
 pub fn unlocked_dirs(p: &AppPaths) -> Result<std::collections::BTreeSet<PathBuf>> {
@@ -415,10 +536,16 @@ pub(super) fn unlock(p: &AppPaths, pass: &str) -> Result<()> {
     for path in registered(p)? {
         let tag = id(&path);
         let result = ensure_mount_point(p, &path)
+            .and_then(|_| guard(&path, false))
             .and_then(|_| finish_import(p, &path, pass))
             .and_then(|_| {
                 if !mounted(&path, &tag)? {
-                    crypt(p, &store(p, &path).join("cipher"), Some(&path), &tag, pass)?;
+                    if let Err(e) =
+                        crypt(p, &store(p, &path).join("cipher"), Some(&path), &tag, pass)
+                    {
+                        let _ = guard(&path, true);
+                        return Err(e);
+                    }
                     opened.push(path.clone());
                 }
                 Ok(())
@@ -429,12 +556,114 @@ pub(super) fn unlock(p: &AppPaths, pass: &str) -> Result<()> {
                     reason.push_str(&format!("; {} remains open: {e}", mounted_path.display()));
                 }
             }
+            reguard_locked(p);
             return Err(reason);
         }
     }
     Ok(())
 }
-pub(super) fn lock(p: &AppPaths, dirs: &[PathBuf], pass: &str) -> Result<Vec<String>> {
+/// Encrypt a new folder, putting its original where `plan` says. Returns
+/// what the person should know.
+fn import(p: &AppPaths, path: &Path, pass: &str, plan: backup::Plan) -> Result<Vec<String>> {
+    match plan {
+        backup::Plan::MoveFirst => {
+            // Not enough room at home for both: the original moves to the
+            // local disk first (checked), and is encrypted from there.
+            if !crate::browsers::users_of(Path::new("/proc"), path).is_empty() {
+                return Err(format!(
+                    "Close the programs using {} first: its files are moved while it's encrypted.",
+                    path.display()
+                ));
+            }
+            let kept = backup::to_local_disk(p, path, path)?;
+            // Note where the copy is before anything is deleted, and check
+            // nothing changed while copying: what's deleted is exactly what
+            // was copied.
+            let journal = move_journal(p, path);
+            let noted = mkdir(&journal)
+                .and_then(|_| backup::record(&journal, &kept))
+                .and_then(|_| sync_dir(&p.vault_dir))
+                .and_then(|_| sync_contents(path, &kept, true));
+            if let Err(e) = noted {
+                let _ = remove_staged_tree(&kept);
+                let _ = remove_staged_tree(&journal);
+                return Err(format!(
+                    "{} changed while it was being copied, so nothing was changed. Close what's using it and try again. ({e})",
+                    path.display()
+                ));
+            }
+            backup::empty(path)?;
+            if let Err(e) = enroll(p, path, pass, &kept, true) {
+                // Put the files back where they were.
+                let restored = backup::copy_checked(&kept, path);
+                return Err(match restored {
+                    Ok(()) => {
+                        // Back in place and checked: the copy isn't needed.
+                        let _ = remove_staged_tree(&kept);
+                        let _ = remove_staged_tree(&journal);
+                        format!("{e} Your files are back in {}.", path.display())
+                    }
+                    Err(r) => format!(
+                        "{e} Putting the files back failed too ({r}); they are safe in {}.",
+                        kept.display()
+                    ),
+                });
+            }
+            backup::record(&store(p, path), &kept)?;
+            let _ = remove_staged_tree(&journal);
+            Ok(vec![backup::reminder(path, &kept)])
+        }
+        backup::Plan::BackupAfter => {
+            enroll(p, path, pass, path, false)?;
+            finish_import(p, path, pass)?;
+            let holder = backup(path);
+            let saved = holder.join("original");
+            match backup::to_local_disk(p, &saved, path) {
+                Ok(kept) => {
+                    backup::record(&store(p, path), &kept)?;
+                    remove_staged_tree(&holder).map_err(err)?;
+                    sync_dir(path.parent().ok_or("Invalid folder")?)?;
+                    Ok(vec![backup::reminder(path, &kept)])
+                }
+                // It stays next to the folder, as before.
+                Err(e) => Ok(vec![format!(
+                    "The original couldn't be moved to the local disk ({e}); it's still at {}.",
+                    saved.display()
+                )]),
+            }
+        }
+        backup::Plan::NoBackup => {
+            enroll(p, path, pass, path, false)?;
+            finish_import(p, path, pass)?;
+            remove_staged_tree(&backup(path)).map_err(err)?;
+            sync_dir(path.parent().ok_or("Invalid folder")?)?;
+            Ok(vec![format!(
+                "{} is encrypted. As you chose, its original was deleted: there's no backup.",
+                path.display()
+            )])
+        }
+    }
+}
+
+pub(super) fn lock(
+    p: &AppPaths,
+    dirs: &[PathBuf],
+    pass: &str,
+    allow_no_backup: bool,
+) -> Result<Vec<String>> {
+    let locked = lock_all(p, dirs, pass, allow_no_backup);
+    if locked.is_err() {
+        reguard_locked(p);
+    }
+    locked
+}
+
+fn lock_all(
+    p: &AppPaths,
+    dirs: &[PathBuf],
+    pass: &str,
+    allow_no_backup: bool,
+) -> Result<Vec<String>> {
     // Do not declare the vault locked while an interrupted import has a
     // decrypted staging mount. Only unmount our specifically tagged views.
     for e in fs::read_dir(&p.vault_dir).map_err(err)? {
@@ -449,11 +678,15 @@ pub(super) fn lock(p: &AppPaths, dirs: &[PathBuf], pass: &str) -> Result<Vec<Str
     }
     let mut all = registered(p)?;
     let new_dirs: Vec<_> = dirs.iter().filter(|dir| !all.contains(dir)).collect();
+    let mut plan = backup::Plan::BackupAfter;
+    let mut warnings = Vec::new();
     if !new_dirs.is_empty() {
         for path in &new_dirs {
             removable_tree(path)?;
         }
-        space::check_copy(new_dirs.iter().map(|p| p.as_path()), &p.vault_dir)?;
+        // Where the originals go decides how much room is needed where.
+        let sources: Vec<&Path> = new_dirs.iter().map(|p| p.as_path()).collect();
+        plan = backup::plan(p, &sources, allow_no_backup)?;
         // A single unlock prompt covers every folder. Authenticate the existing
         // volumes before accepting a passphrase for an additional one.
         for path in &all {
@@ -474,28 +707,90 @@ pub(super) fn lock(p: &AppPaths, dirs: &[PathBuf], pass: &str) -> Result<Vec<Str
             {
                 return Err("Overlapping vaults".into());
             }
-            enroll(p, &path, pass)?;
+            warnings.extend(import(p, &path, pass, plan)?);
             all.push(path);
         }
     }
-    let mut warnings = Vec::new();
     for path in &all {
         ensure_mount_point(p, path)?;
+        guard(path, false)?;
         finish_import(p, path, pass)?;
         unmount(&store(p, path).join("view"), &id(path))?;
+        // Its caches outside the profile too, the first time included.
+        if let Some(browser) = crate::browsers::for_profile(&p.home_dir, path) {
+            browser.clear_caches(&p.home_dir);
+        }
         unmount(path, &id(path))?;
         if fs::read_dir(path).map_err(err)?.next().is_some() {
             return Err(format!("Plaintext files remain at {}", path.display()));
         }
-        let saved = backup(path).join("original");
-        if saved.try_exists().map_err(err)? {
-            warnings.push(format!(
-                "Plaintext backup retained at {}. Review before deleting it yourself.",
-                saved.display()
-            ));
+        guard(path, true)?;
+        if let Some(kept) = retained_backup(p, path) {
+            let note = backup::reminder(path, &kept);
+            if !warnings.contains(&note) {
+                warnings.push(note);
+            }
         }
     }
     Ok(warnings)
+}
+
+/// Lock one open folder (a browser's, when the browser closes), leaving
+/// the others as they are. Its caches are cleared first if it's a browser.
+pub fn lock_folder(p: &AppPaths, path: &Path) -> Result<()> {
+    let _lock = operation_lock(p)?;
+    if !registered(p)?.iter().any(|r| r == path) {
+        return Err(format!("{} isn't an encrypted folder.", path.display()));
+    }
+    let tag = id(path);
+    if mounted(path, &tag)? {
+        // Opened again since it closed: leave it open.
+        if !crate::browsers::users_of(Path::new("/proc"), path).is_empty() {
+            return Err(STILL_OPEN.into());
+        }
+        if let Some(browser) = crate::browsers::for_profile(&p.home_dir, path) {
+            browser.clear_caches(&p.home_dir);
+        }
+        unmount(path, &tag)?;
+    }
+    if fs::read_dir(path).map_err(err)?.next().is_some() {
+        return Err(format!("Plaintext files remain at {}", path.display()));
+    }
+    guard(path, true)
+}
+
+/// [`lock_folder`] found the folder in use again.
+pub const STILL_OPEN: &str = "It's open again.";
+
+/// An open folder and the programs (pid, name) with files open in it.
+pub type InUse = (PathBuf, Vec<(u32, String)>);
+
+/// Open encrypted folders that programs still have files open in, with
+/// those programs: (folder, [(pid, name)]). Locking would fail until they
+/// close.
+pub fn in_use(p: &AppPaths) -> Result<Vec<InUse>> {
+    let mut busy = Vec::new();
+    if !p.vault_dir.try_exists().map_err(err)? {
+        return Ok(busy);
+    }
+    for path in registered(p)? {
+        if !mounted(&path, &id(&path))? {
+            continue;
+        }
+        let users: Vec<(u32, String)> = crate::browsers::users_of(Path::new("/proc"), &path)
+            .into_iter()
+            .map(|pid| {
+                let name = fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .map(|n| n.trim().to_owned())
+                    .unwrap_or_else(|_| "a program".into());
+                (pid, name)
+            })
+            .collect();
+        if !users.is_empty() {
+            busy.push((path, users));
+        }
+    }
+    Ok(busy)
 }
 
 // Include interrupted removals in the manager even if settings were saved just
@@ -519,6 +814,14 @@ fn flush_filesystem(path: &Path) -> Result<()> {
 }
 
 pub fn remove_encryption(p: &AppPaths, selected: &Path, pass: &str) -> Result<String> {
+    let removed = remove_encryption_inner(p, selected, pass);
+    if removed.is_err() {
+        reguard_locked(p);
+    }
+    removed
+}
+
+fn remove_encryption_inner(p: &AppPaths, selected: &Path, pass: &str) -> Result<String> {
     if pass.is_empty() || pass.len() > 1023 || pass.bytes().any(|b| matches!(b, 0 | 10 | 13)) {
         return Err("Enter your current directory password.".into());
     }
@@ -536,6 +839,7 @@ pub fn remove_encryption(p: &AppPaths, selected: &Path, pass: &str) -> Result<St
     if !resuming {
         ensure_mount_point(p, &path)?;
     }
+    guard(&path, false)?;
     let mount_id = fs::read_to_string(root.join("mount-id")).map_err(err)?;
     if !resuming {
         finish_import(p, &path, pass)?;
@@ -779,10 +1083,13 @@ mod tests {
         assert_eq!(heal_missing(&p).unwrap(), vec![folder.clone()]);
         assert!(folder.is_dir());
         assert_eq!(locked_count(&p).unwrap(), 1, "it stays locked");
+        // Locked, so closed to everyone until it's unlocked.
+        assert_eq!(fs::metadata(&folder).unwrap().mode() & 0o777, 0);
         assert!(
             heal_missing(&p).unwrap().is_empty(),
             "nothing left to repair"
         );
+        guard(&folder, false).unwrap();
         fs::remove_dir_all(&p.home_dir).unwrap();
     }
 
@@ -807,6 +1114,50 @@ mod tests {
         assert!(e.contains("symbolic links"), "{e}");
         fs::remove_dir_all(&p.home_dir).unwrap();
     }
+    /// `cargo test --lib live_space_plans -- --ignored` (downloads gocryptfs
+    /// with APT; needs FUSE).
+    #[test]
+    #[ignore = "downloads gocryptfs with APT and requires a usable /dev/fuse"]
+    fn live_space_plans() {
+        let home = std::env::temp_dir().join(format!("bc-plans-{}", unique()));
+        fs::create_dir_all(&home).unwrap();
+        let mut p = AppPaths::from_home(home.clone());
+        p.local_disk = home.join("goinfre");
+        fs::create_dir(&p.local_disk).unwrap();
+        private_tree(&p).unwrap();
+        crate::vault::install_gocryptfs(&p).unwrap();
+        // Not enough room at home: the original moves to the local disk
+        // first, and the folder is encrypted from there.
+        let first = home.join("Browser");
+        fs::create_dir_all(first.join("Default")).unwrap();
+        fs::write(first.join("Default/History"), b"visited").unwrap();
+        let notes = import(&p, &first, "pw", backup::Plan::MoveFirst).unwrap();
+        let kept = retained_backup(&p, &first).unwrap();
+        assert!(kept.starts_with(&p.local_disk), "{}", kept.display());
+        assert_eq!(fs::read(kept.join("Default/History")).unwrap(), b"visited");
+        assert!(notes[0].contains("only on this computer"));
+        assert!(
+            fs::read_dir(&first).unwrap().next().is_none(),
+            "the folder is the empty mount point"
+        );
+        unlock(&p, "pw").unwrap();
+        assert_eq!(fs::read(first.join("Default/History")).unwrap(), b"visited");
+        unmount(&first, &id(&first)).unwrap();
+        // No room for a backup, confirmed: the original is deleted.
+        let second = home.join("Other");
+        fs::create_dir_all(&second).unwrap();
+        fs::write(second.join("note"), b"only copy").unwrap();
+        import(&p, &second, "pw", backup::Plan::NoBackup).unwrap();
+        assert!(retained_backup(&p, &second).is_none());
+        assert!(!backup(&second).exists());
+        unlock(&p, "pw").unwrap();
+        assert_eq!(fs::read(second.join("note")).unwrap(), b"only copy");
+        for folder in [&first, &second] {
+            unmount(folder, &id(folder)).unwrap();
+        }
+        fs::remove_dir_all(&home).unwrap();
+    }
+
     #[test]
     fn import_verifier_reads_file_contents_and_extra_entries() {
         let work = Temp::new(&std::env::temp_dir()).unwrap();

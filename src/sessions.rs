@@ -264,7 +264,7 @@ pub fn watch(
     let wake = Arc::new(Wake::new());
     let thread_wake = Arc::clone(&wake);
     std::thread::Builder::new()
-        .name("remote sessions".into())
+        .name(beaucold::THREAD_NAME.into())
         .spawn(move || {
             let mut files = SessionFiles::new();
             while !thread_wake.stopped() {

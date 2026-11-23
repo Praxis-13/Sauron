@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{Read, Seek, SeekFrom},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     time::{Duration, Instant},
 };
@@ -259,7 +259,19 @@ impl Watch {
         self.vnc_events.clear();
         let mut log_ips = Vec::new();
 
-        match fs::File::open(log) {
+        // Never block on a pipe or device given as the log: a plain file only.
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(log)
+            .and_then(|file| {
+                if file.metadata()?.is_file() {
+                    Ok(file)
+                } else {
+                    Err(std::io::Error::other("not a regular file"))
+                }
+            });
+        match opened {
             Ok(mut file) => {
                 if let Ok(meta) = file.metadata() {
                     let offset = match self.log {

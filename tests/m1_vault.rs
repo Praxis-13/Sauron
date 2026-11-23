@@ -289,7 +289,8 @@ fn insufficient_space_stops_the_entire_import_before_registration() {
         None,
     )
     .unwrap_err();
-    assert!(error.contains("Insufficient storage"), "{error}");
+    // Neither the home folder nor the local disk has room: nothing starts.
+    assert_eq!(error, vault::NO_SPACE);
     assert!(!vault::managed(&p, &first) && !vault::managed(&p, &second));
     assert_eq!(fs::metadata(source).unwrap().len(), size);
 }
@@ -366,7 +367,10 @@ fn user_install_and_mount_roundtrip() {
 fn roundtrip(install: bool) {
     // Keep the fixture for recovery if a live mount fails.
     let tmp = std::mem::ManuallyDrop::new(TestDir::new("live-fuse"));
-    let p = AppPaths::from_home(tmp.path.clone());
+    let mut p = AppPaths::from_home(tmp.path.clone());
+    // This computer's local disk, for backups of the originals.
+    p.local_disk = tmp.path.join("goinfre");
+    fs::create_dir(&p.local_disk).unwrap();
     eprintln!("gocryptfs test home: {}", p.home_dir.display());
     if install {
         vault::install_gocryptfs(&p).unwrap();
@@ -390,6 +394,10 @@ fn roundtrip(install: bool) {
     let result = run(Mode::Encrypt, "test").unwrap();
     assert!(!result.warnings.is_empty());
     assert!(dir.is_dir() && !dir.join("note").exists());
+    // Locked, the folder is closed: a program started now (a browser making
+    // a fresh profile, say) can't write into it and block unlocking later.
+    assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0);
+    assert!(fs::write(dir.join("new-profile"), b"x").is_err());
     assert_eq!(vault::count(&p), Ok(1));
     assert!(run(Mode::Decrypt, "wrong").is_err());
     run(Mode::Decrypt, "test").unwrap();
@@ -427,6 +435,11 @@ fn roundtrip(install: bool) {
     config.save_atomic(&p).unwrap();
     let backup = vault::retained_backup(&p, &dir).unwrap();
     assert!(vault::remove_encryption(&p, &dir, "wrong").is_err());
+    // A wrong password leaves the locked folder closed, as it was.
+    assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0);
+    assert!(fs::write(dir.join("written-while-locked"), b"keep").is_err());
+    // Something that gets in anyway is never overwritten.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(dir.join("written-while-locked"), b"keep").unwrap();
     assert!(vault::remove_encryption(&p, &dir, "updated").is_err());
     assert_eq!(fs::read(dir.join("written-while-locked")).unwrap(), b"keep");
@@ -461,7 +474,9 @@ fn roundtrip(install: bool) {
         b"another directory"
     );
     vault::delete_backup(&p, &second, "updated").unwrap();
-    assert!(!second_backup.parent().unwrap().exists());
+    assert!(!second_backup.exists());
+    // It was on the local disk, not next to the folder.
+    assert!(second_backup.starts_with(&p.local_disk));
     assert!(vault::retained_backup(&p, &second).is_none());
     assert!(vault::delete_backup(&p, &second, "updated").is_err());
     vault::remove_encryption(&p, &second, "updated").unwrap();
@@ -477,7 +492,10 @@ fn face_unlock_keyring_roundtrip() {
     let test_home =
         std::env::var_os("SCREENGUARD_TEST_KEYRING_HOME").expect("use disposable session");
     assert_eq!(std::env::var_os("HOME").as_ref(), Some(&test_home));
-    let p = AppPaths::from_home(test_home.into());
+    let mut p = AppPaths::from_home(test_home.into());
+    // This computer's local disk, for the backup of the original.
+    p.local_disk = p.home_dir.join("goinfre");
+    fs::create_dir_all(&p.local_disk).unwrap();
     let face = p.face_dir.clone();
     // Simulate only the camera. The keyring and gocryptfs are real.
     fn profile() -> Vec<f32> {
@@ -747,7 +765,14 @@ fn the_detailed_log_key_lives_in_the_real_keyring() {
     assert!(note.is_none());
     writer.write("screenshot", "xwd took a picture").unwrap();
     drop(writer);
-    let report = vault::log::show(&p, "").unwrap();
+    // No encrypted folders here: the viewer stays shut.
+    assert_eq!(
+        vault::log::show(&p, "").unwrap_err(),
+        vault::log::NEEDS_VAULT
+    );
+    let key = beaucold::face::keyring::read_log_key(p.vault_dir.to_str().unwrap()).unwrap();
+    let key: [u8; 32] = key[..].try_into().unwrap();
+    let report = beaucold::manik::read(&p.data_dir, &key);
     assert!(report.problems.is_empty(), "{:?}", report.problems);
     assert_eq!(report.entries.len(), 2);
     // Edited on disk: the viewer says so.
@@ -761,6 +786,6 @@ fn the_detailed_log_key_lives_in_the_real_keyring() {
         .map(|(_, l)| format!("{l}\n"))
         .collect();
     fs::write(&file, kept).unwrap();
-    let report = vault::log::show(&p, "").unwrap();
+    let report = beaucold::manik::read(&p.data_dir, &key);
     assert!(!report.problems.is_empty());
 }

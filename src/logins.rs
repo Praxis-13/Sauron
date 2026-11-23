@@ -36,14 +36,40 @@ pub struct Login {
     pub time: i64,
 }
 
+/// The display number of a display name (`:0` → 0, `:1.0` → 1), as
+/// opposed to an IPv6 address such as `::1`, which also starts with a colon.
+fn display_number(host: &str) -> Option<u32> {
+    let rest = host.strip_prefix(':')?;
+    let (display, screen) = rest.split_once('.').unwrap_or((rest, "0"));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(display) && digits(screen))
+        .then(|| display.parse().ok())
+        .flatten()
+}
+
+/// This computer's own screen, the one BeauCold runs on (`$DISPLAY`).
+fn local_display() -> u32 {
+    std::env::var("DISPLAY")
+        .ok()
+        .and_then(|d| d.rsplit_once(':').map(|(_, n)| format!(":{n}")))
+        .and_then(|d| display_number(&d))
+        .unwrap_or(0)
+}
+
 impl Login {
-    /// Whether this login should be reported: anyone signing in from another
-    /// computer, or another account on a terminal of this one. Logins at
-    /// this computer's own screen (`:0`) are not.
+    /// Whether this login should be reported: every login except your own
+    /// at this computer's screen (`:0`). That includes anyone signing in from
+    /// another computer, another account's terminal, and a login on a text
+    /// console (Ctrl+Alt+F3, `tty3`) by anyone, you included.
     pub fn reportable(&self, own_user: &str) -> bool {
-        let remote = !self.host.is_empty() && !self.host.starts_with(':');
-        let foreign_terminal = self.line.starts_with("pts/") && self.user != own_user;
-        remote || foreign_terminal
+        self.reportable_on(own_user, local_display())
+    }
+
+    /// [`Self::reportable`] with this computer's display number given: a
+    /// login on another display (an Xvnc or xrdp session, `:10`) is remote.
+    fn reportable_on(&self, own_user: &str, local: u32) -> bool {
+        let own_desktop = self.user == own_user && display_number(&self.host) == Some(local);
+        !own_desktop
     }
 
     /// In words, for the alert.
@@ -186,7 +212,7 @@ pub fn watch(own_user: String, send: impl Fn(Login) + Send + 'static) -> Result<
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
     std::thread::Builder::new()
-        .name("wtmp logins".into())
+        .name(crate::THREAD_NAME.into())
         .spawn(move || {
             let mut follower = Follower::new(path);
             // SAFETY: plain system calls; the descriptor is closed below.
@@ -267,14 +293,26 @@ mod tests {
             time: 0,
         };
         // An administrator's SSH login, however short.
-        assert!(login("bocal", "pts/0", "10.23.1.3").reportable("me"));
+        assert!(login("bocal", "pts/0", "10.23.1.3").reportable_on("me", 0));
         // Your own account from elsewhere.
-        assert!(login("me", "pts/1", "10.1.2.3").reportable("me"));
+        assert!(login("me", "pts/1", "10.1.2.3").reportable_on("me", 0));
         // Another account on a terminal of this computer.
-        assert!(login("root", "pts/2", "").reportable("me"));
-        // Signing in at this computer's own screen isn't.
-        assert!(!login("me", "tty7", ":0").reportable("me"));
-        assert!(!login("other", "tty7", ":0").reportable("me"));
+        assert!(login("root", "pts/2", "").reportable_on("me", 0));
+        // A text console login (Ctrl+Alt+F3), by anyone.
+        assert!(login("root", "tty3", "").reportable_on("me", 0));
+        assert!(login("me", "tty3", "").reportable_on("me", 0));
+        // Another account at the screen.
+        assert!(login("other", "tty7", ":0").reportable_on("me", 0));
+        // Only your own login at this computer's screen isn't reported.
+        assert!(!login("me", "tty7", ":0").reportable_on("me", 0));
+        assert!(!login("me", "tty7", ":0.0").reportable_on("me", 0));
+        assert!(!login("me", "tty2", ":1").reportable_on("me", 1));
+        // Another display (Xvnc, xrdp) is a remote session.
+        assert!(login("me", "", ":10").reportable_on("me", 0));
+        // An IPv6 address starts with a colon too, but is another computer
+        // (or this one, over SSH).
+        assert!(login("me", "pts/3", "::1").reportable_on("me", 0));
+        assert!(login("me", "pts/3", "::ffff:10.1.2.3").reportable_on("me", 0));
         let text = login("bocal", "pts/0", "10.23.1.3").describe("me");
         assert!(
             text.starts_with("bocal signed in from 10.23.1.3 on pts/0 at "),

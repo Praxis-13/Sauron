@@ -114,23 +114,138 @@ fn claim_in(dir: &Path, wait: Duration, show: bool) -> Result<Start, String> {
 
 /// Wait for another copy to ask this one to show its window. `None` when
 /// this copy isn't listening (the lock couldn't be set up).
-pub fn wait_for_show() -> Option<()> {
+/// What another launch of BeauCold asks of this one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// Show the window.
+    Show,
+    /// Open this browser (by id) with these arguments, unlocking its
+    /// profile first if it's locked.
+    Browser(String, Vec<String>),
+}
+
+/// Wait for the next request from another launch of BeauCold. `None` when
+/// this copy isn't listening (the lock couldn't be set up).
+pub fn wait_for_request() -> Option<Request> {
     let (_, listener) = HELD.get()?;
     loop {
-        let Ok((mut stream, _)) = listener.accept() else {
+        let Ok((stream, _)) = listener.accept() else {
             continue;
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let mut message = [0u8; SHOW.len()];
-        if stream.read_exact(&mut message).is_ok() && message == SHOW {
-            return Some(());
+        let mut text = String::new();
+        if stream.take(64 * 1024).read_to_string(&mut text).is_err() {
+            continue;
+        }
+        if let Some(request) = parse_request(&text) {
+            return Some(request);
         }
     }
+}
+
+fn parse_request(text: &str) -> Option<Request> {
+    if text.as_bytes() == SHOW {
+        return Some(Request::Show);
+    }
+    let line = text.strip_suffix('\n')?;
+    let rest = line.strip_prefix("browser\t")?;
+    let (id, args) = decode_browser(rest)?;
+    Some(Request::Browser(id, args))
+}
+
+/// A browser and its arguments as one line: tab-separated, with `%`, tabs
+/// and line breaks inside an argument escaped, so a file name holding a
+/// tab stays one argument.
+pub fn encode_browser(id: &str, args: &[String]) -> String {
+    let mut line = escape(id);
+    for arg in args {
+        line.push('\t');
+        line.push_str(&escape(arg));
+    }
+    line
+}
+
+/// [`encode_browser`] read back.
+pub fn decode_browser(line: &str) -> Option<(String, Vec<String>)> {
+    let mut fields = line.split('\t').map(unescape);
+    let id = fields.next()??;
+    let args: Option<Vec<String>> = fields.collect();
+    Some((id, args?))
+}
+
+fn escape(field: &str) -> String {
+    let mut out = String::with_capacity(field.len());
+    for c in field.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn unescape(field: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(field.len());
+    let bytes = field.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = field.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Ask the running BeauCold to open a browser. False when none is running.
+pub fn ask_to_open_browser(id: &str, args: &[String]) -> bool {
+    let Ok(dir) = folder() else {
+        return false;
+    };
+    let mut line = format!("browser\t{}", encode_browser(id, args));
+    line.push('\n');
+    UnixStream::connect(dir.join("instance.sock"))
+        .and_then(|mut s| {
+            s.set_write_timeout(Some(Duration::from_secs(2)))?;
+            s.write_all(line.as_bytes())
+        })
+        .is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_show_and_browser_requests() {
+        assert_eq!(parse_request("show\n"), Some(Request::Show));
+        assert_eq!(
+            parse_request("browser\tchrome\t--incognito\thttps://intra.42.fr\n"),
+            Some(Request::Browser(
+                "chrome".into(),
+                vec!["--incognito".into(), "https://intra.42.fr".into()]
+            ))
+        );
+        assert_eq!(
+            parse_request("browser\tfirefox\n"),
+            Some(Request::Browser("firefox".into(), vec![]))
+        );
+        assert_eq!(parse_request("something else\n"), None);
+        // A file name with a tab (or %) in it stays one argument.
+        let args = vec!["/tmp/a\t--gpu-launcher=x%41.html".to_string(), "b".into()];
+        let line = format!("browser\t{}\n", encode_browser("chrome", &args));
+        assert_eq!(
+            parse_request(&line),
+            Some(Request::Browser("chrome".into(), args))
+        );
+    }
 
     #[test]
     fn a_second_copy_finds_the_first_and_asks_it_to_show() {

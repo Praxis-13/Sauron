@@ -26,7 +26,7 @@ enum Kind {
     Password,
     /// The enrolled face profile (a `.npy` vector of 128 numbers).
     Profile,
-    /// The key of the encrypted detailed log (manik.txt).
+    /// The key of the encrypted detailed log (index.dat).
     LogKey,
 }
 
@@ -350,6 +350,12 @@ fn run(vault: &str, kind: Kind, action: Action<'_>) -> Result<Option<Zeroizing<V
     // Unit tests never touch the real keyring.
     #[cfg(test)]
     return fake::run(vault, kind, action);
+    // One at a time: each opens BeauCold's keyring and locks it again, so
+    // two at once could lock it under the other, or both create it.
+    #[cfg(not(test))]
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[cfg(not(test))]
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(not(test))]
     std::thread::scope(|scope| {
         scope
