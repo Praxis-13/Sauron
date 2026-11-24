@@ -3,15 +3,250 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{Read, Seek, SeekFrom},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     time::{Duration, Instant},
 };
 
 const PAIRING_WINDOW: Duration = Duration::from_secs(1);
+const GITHUB_DNS_TTL: Duration = Duration::from_secs(60);
 const MAX_LOG_CHUNK: u64 = 65_536;
 const MAX_PARTIAL_LEN: usize = 65_536;
+
+/// Official GitHub `git` SSH IPv4 ranges (`https://api.github.com/meta`).
+/// Only used to skip outbound connections to remote port 22 when
+/// `Config::allow_github_ssh` is enabled; inbound port 22 is always alerted.
+const GITHUB_GIT_V4: &[([u8; 4], u8)] = &[
+    ([192, 30, 252, 0], 22),
+    ([185, 199, 108, 0], 22),
+    ([140, 82, 112, 0], 20),
+    ([143, 55, 64, 0], 20),
+    ([20, 205, 243, 166], 32),
+    ([20, 205, 243, 161], 32),
+    ([20, 205, 243, 160], 32),
+    ([20, 247, 166, 64], 28),
+    ([20, 6, 7, 16], 28),
+    ([57, 155, 223, 240], 28),
+    ([20, 87, 245, 0], 32),
+    ([20, 87, 245, 2], 32),
+    ([20, 87, 245, 4], 32),
+    ([4, 237, 22, 38], 32),
+    ([4, 237, 22, 36], 32),
+    ([4, 237, 22, 40], 32),
+    ([4, 196, 32, 112], 28),
+    ([4, 195, 217, 80], 28),
+    ([4, 228, 31, 150], 32),
+    ([4, 228, 31, 144], 32),
+    ([4, 228, 31, 145], 32),
+    ([20, 207, 73, 82], 32),
+    ([20, 207, 73, 81], 32),
+    ([20, 207, 73, 83], 32),
+    ([4, 187, 247, 160], 28),
+    ([4, 186, 157, 192], 28),
+    ([135, 235, 149, 144], 28),
+    ([20, 27, 177, 113], 32),
+    ([20, 27, 177, 119], 32),
+    ([20, 27, 177, 118], 32),
+    ([20, 27, 163, 208], 28),
+    ([20, 200, 245, 247], 32),
+    ([20, 200, 245, 244], 32),
+    ([20, 200, 245, 248], 32),
+    ([20, 175, 192, 147], 32),
+    ([20, 175, 192, 146], 32),
+    ([20, 233, 83, 145], 32),
+    ([20, 233, 83, 148], 32),
+    ([20, 233, 83, 149], 32),
+    ([20, 29, 134, 23], 32),
+    ([20, 29, 134, 22], 32),
+    ([20, 29, 134, 19], 32),
+    ([4, 149, 173, 80], 28),
+    ([172, 194, 155, 208], 28),
+    ([48, 200, 82, 112], 28),
+    ([48, 202, 10, 80], 28),
+    ([172, 194, 218, 192], 28),
+    ([172, 139, 64, 112], 28),
+    ([48, 202, 91, 176], 28),
+    ([57, 166, 80, 144], 28),
+    ([20, 64, 190, 224], 28),
+    ([20, 199, 39, 232], 32),
+    ([20, 199, 39, 227], 32),
+    ([20, 217, 135, 5], 32),
+    ([20, 217, 135, 1], 32),
+    ([20, 217, 135, 4], 32),
+    ([4, 225, 11, 194], 32),
+    ([4, 225, 11, 199], 32),
+    ([4, 225, 11, 200], 32),
+    ([172, 130, 201, 80], 28),
+    ([4, 225, 187, 240], 28),
+    ([172, 130, 153, 16], 28),
+    ([172, 130, 45, 112], 28),
+    ([4, 225, 189, 240], 28),
+    ([172, 130, 18, 192], 28),
+    ([172, 130, 99, 48], 28),
+    ([20, 250, 119, 67], 32),
+    ([20, 250, 119, 68], 32),
+    ([74, 161, 79, 192], 28),
+    ([4, 163, 8, 144], 28),
+    ([20, 208, 89, 80], 28),
+    ([4, 208, 26, 197], 32),
+    ([4, 208, 26, 193], 32),
+    ([4, 208, 26, 198], 32),
+    ([4, 207, 215, 240], 28),
+    ([4, 209, 112, 0], 28),
+    ([4, 209, 111, 112], 28),
+    ([74, 158, 248, 0], 28),
+    ([20, 26, 156, 215], 32),
+    ([20, 26, 156, 213], 32),
+    ([20, 26, 156, 214], 32),
+    ([20, 26, 58, 32], 28),
+    ([20, 26, 68, 64], 28),
+    ([4, 159, 108, 160], 28),
+    ([4, 234, 31, 32], 28),
+    ([4, 159, 197, 192], 28),
+    ([4, 234, 31, 128], 28),
+    ([4, 158, 254, 48], 28),
+    ([4, 234, 47, 112], 28),
+    ([20, 254, 76, 112], 28),
+    ([172, 182, 252, 133], 32),
+    ([172, 182, 252, 130], 32),
+    ([172, 182, 252, 135], 32),
+    ([4, 236, 95, 112], 28),
+    ([20, 169, 109, 160], 28),
+    ([20, 172, 24, 160], 28),
+    ([4, 249, 131, 164], 32),
+    ([4, 249, 131, 163], 32),
+    ([48, 202, 248, 40], 32),
+    ([48, 202, 248, 38], 32),
+    ([40, 121, 125, 208], 28),
+    ([40, 121, 125, 32], 28),
+    ([40, 121, 125, 192], 28),
+    ([40, 121, 125, 176], 28),
+    ([40, 121, 125, 144], 28),
+    ([40, 121, 125, 160], 28),
+    ([40, 121, 125, 128], 28),
+    ([48, 204, 201, 5], 32),
+    ([48, 204, 201, 6], 32),
+];
+
+/// Official GitHub `git` SSH IPv6 ranges (`https://api.github.com/meta`).
+const GITHUB_GIT_V6: &[([u16; 8], u8)] = &[
+    ([0x2a0a, 0xa440, 0, 0, 0, 0, 0, 0], 29),
+    ([0x2606, 0x50c0, 0, 0, 0, 0, 0, 0], 32),
+];
+
+fn in_v4_cidr(ip: Ipv4Addr, net: [u8; 4], prefix: u8) -> bool {
+    let shift = 32u32.saturating_sub(u32::from(prefix));
+    let mask = u32::MAX.checked_shl(shift).unwrap_or(0);
+    (u32::from(ip) & mask) == (u32::from(Ipv4Addr::from(net)) & mask)
+}
+
+fn in_v6_cidr(ip: Ipv6Addr, net: [u16; 8], prefix: u8) -> bool {
+    let shift = 128u32.saturating_sub(u32::from(prefix));
+    let mask = u128::MAX.checked_shl(shift).unwrap_or(0);
+    (u128::from(ip) & mask) == (u128::from(Ipv6Addr::from(net)) & mask)
+}
+
+/// True when `ip` belongs to GitHub's published `git` SSH IP ranges.
+pub fn is_github_git_ip(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => GITHUB_GIT_V4
+            .iter()
+            .any(|&(net, prefix)| in_v4_cidr(v4, net, prefix)),
+        IpAddr::V6(v6) => GITHUB_GIT_V6
+            .iter()
+            .any(|&(net, prefix)| in_v6_cidr(v6, net, prefix)),
+    }
+}
+
+/// True only for globally routable unicast addresses, so spoofed local DNS or
+/// `/etc/hosts` entries can never exempt private/LAN/loopback SSH tunnels.
+fn is_public_unicast(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_multicast()
+                && !v4.is_unspecified()
+                && a != 0
+                && a < 240
+                && !(a == 100 && (64..=127).contains(&b))
+                && !(a == 192 && b == 0 && c == 0)
+                && !(a == 198 && (b == 18 || b == 19))
+        }
+        IpAddr::V6(v6) => {
+            let [s0, s1, ..] = v6.segments();
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (s0 & 0xfe00) != 0xfc00
+                && (s0 & 0xffc0) != 0xfe80
+                && !(s0 == 0x2001 && s1 == 0x0db8)
+        }
+    }
+}
+
+fn resolve_github_ips() -> BTreeSet<IpAddr> {
+    let mut found = BTreeSet::new();
+    for host in ["github.com", "ssh.github.com"] {
+        if let Ok(addrs) = (host, 22).to_socket_addrs() {
+            for addr in addrs {
+                let ip = normalize_ip(addr.ip());
+                if is_public_unicast(ip) {
+                    found.insert(ip);
+                }
+            }
+        }
+    }
+    found
+}
+
+#[derive(Default)]
+struct GitHubCache {
+    ips: BTreeSet<IpAddr>,
+    checked_at: Option<Instant>,
+}
+
+impl GitHubCache {
+    fn matches(&mut self, ip: IpAddr, now: Instant, resolve_dns: bool) -> bool {
+        let ip = normalize_ip(ip);
+        if is_github_git_ip(ip) {
+            return true;
+        }
+        if !resolve_dns || !is_public_unicast(ip) {
+            return false;
+        }
+        self.matches_with(ip, now, resolve_github_ips)
+    }
+
+    fn matches_with(
+        &mut self,
+        ip: IpAddr,
+        now: Instant,
+        lookup: impl FnOnce() -> BTreeSet<IpAddr>,
+    ) -> bool {
+        let ip = normalize_ip(ip);
+        if !is_public_unicast(ip) {
+            return false;
+        }
+        let fresh = self
+            .checked_at
+            .is_some_and(|at| now.saturating_duration_since(at) < GITHUB_DNS_TTL);
+        if !fresh {
+            self.ips = lookup()
+                .into_iter()
+                .map(normalize_ip)
+                .filter(|&addr| is_public_unicast(addr))
+                .collect();
+            self.checked_at = Some(now);
+        }
+        self.ips.contains(&ip)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Peer {
@@ -120,7 +355,7 @@ fn endpoint(s: &str) -> Option<(IpAddr, u16)> {
         return None;
     }
     let mut words = Vec::with_capacity(ip.len() / 2);
-    for chunk in ip.as_bytes().chunks_exact(8) {
+    for chunk in ip.as_bytes().as_chunks::<8>().0 {
         let hex = std::str::from_utf8(chunk).ok()?;
         let val = u32::from_str_radix(hex, 16).ok()?;
         words.extend_from_slice(&val.to_ne_bytes());
@@ -181,6 +416,7 @@ pub struct Watch {
     seen: BTreeSet<Peer>,
     tables: [BTreeSet<Peer>; 2],
     pub unavailable: [bool; 2],
+    github: GitHubCache,
     unpaired_sockets: BTreeMap<IpAddr, VecDeque<Instant>>,
     unpaired_logs: BTreeMap<IpAddr, VecDeque<Instant>>,
     log: Option<(u64, u64, u64)>,
@@ -194,12 +430,13 @@ pub struct Watch {
 
 impl Watch {
     pub fn poll(&mut self, c: &Config) -> Vec<Peer> {
-        self.poll_paths(
+        self.poll_inner(
             c,
             Path::new("/proc/net/tcp"),
             Path::new("/proc/net/tcp6"),
             &c.vnc_log,
             Instant::now(),
+            true,
         )
     }
 
@@ -210,6 +447,18 @@ impl Watch {
         tcp6: &Path,
         log: &Path,
         now: Instant,
+    ) -> Vec<Peer> {
+        self.poll_inner(c, tcp, tcp6, log, now, false)
+    }
+
+    fn poll_inner(
+        &mut self,
+        c: &Config,
+        tcp: &Path,
+        tcp6: &Path,
+        log: &Path,
+        now: Instant,
+        resolve_dns: bool,
     ) -> Vec<Peer> {
         let mut current_sockets = BTreeSet::new();
         for (index, path) in [tcp, tcp6].into_iter().enumerate() {
@@ -237,6 +486,13 @@ impl Watch {
                         (None, None) => continue,
                     };
                     if protocol == "42-CRC" && ip == CRC_TELEMETRY {
+                        continue;
+                    }
+                    if c.allow_github_ssh
+                        && protocol == "SSH"
+                        && outbound
+                        && self.github.matches(ip, now, resolve_dns)
+                    {
                         continue;
                     }
                     table.insert(Peer {
@@ -581,5 +837,102 @@ mod tests {
         assert!(watch
             .poll_paths(&cfg, &tcp, &tcp6, &log, t0 + Duration::from_millis(300))
             .is_empty());
+    }
+
+    #[test]
+    fn unit_github_ssh_skips_only_outbound_github_when_allowed() {
+        let tmp = UnitTempDir::new("github_ssh");
+        let (tcp, tcp6, log) = (
+            tmp.path.join("tcp"),
+            tmp.path.join("tcp6"),
+            tmp.path.join("log"),
+        );
+        let header = "sl  local_address rem_address   st\n";
+        // 10.0.0.5 (0500000A) is this machine.
+        // 140.82.121.4 (0479528C) is github.com (in 140.82.112.0/20).
+        // 20.205.243.166 (A6F3CD14) is regional GitHub git edge (/32).
+        // 1.1.1.1 (01010101) is a non-GitHub public host.
+        let rows_v4 = [
+            "0: 0500000A:C001 0479528C:0016 01", // outbound SSH to github.com (ESTABLISHED)
+            "1: 0500000A:C002 A6F3CD14:0016 06", // outbound SSH to regional GitHub (TIME_WAIT)
+            "2: 0500000A:0016 0479528C:D123 01", // INBOUND SSH from GitHub IP: must still alert
+            "3: 0500000A:C003 01010101:0016 01", // outbound SSH to non-GitHub IP: must alert
+        ];
+        // 2606:50c0:8000::1 is GitHub IPv6 (2606:50c0::/32).
+        let gh_v6 = "C0500626000000800000000001000000";
+        let local_v6 = "00000000000000000000000001000000";
+        let rows_v6 = [format!("0: {local_v6}:C004 {gh_v6}:0016 01")];
+        fs::write(&tcp, format!("{header}{}\n", rows_v4.join("\n"))).unwrap();
+        fs::write(&tcp6, format!("{header}{}\n", rows_v6.join("\n"))).unwrap();
+        fs::write(&log, "").unwrap();
+
+        let t0 = Instant::now();
+        let mut allowed = Watch::default();
+        let cfg_allow = Config::default();
+        assert!(cfg_allow.allow_github_ssh);
+        let found = allowed.poll_paths(&cfg_allow, &tcp, &tcp6, &log, t0);
+        let mut summary: Vec<(IpAddr, bool)> = found.iter().map(|p| (p.ip, p.outbound)).collect();
+        summary.sort();
+        assert_eq!(
+            summary,
+            [
+                (IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), true),
+                (IpAddr::V4(Ipv4Addr::new(140, 82, 121, 4)), false),
+            ]
+        );
+
+        // When disabled, every GitHub outbound SSH connection alerts too.
+        let mut strict = Watch::default();
+        let cfg_warn = Config {
+            allow_github_ssh: false,
+            ..Config::default()
+        };
+        let all = strict.poll_paths(&cfg_warn, &tcp, &tcp6, &log, t0);
+        assert_eq!(all.len(), 5);
+    }
+
+    #[test]
+    fn unit_github_dns_cache_rejects_private_ips_and_respects_ttl() {
+        let mut cache = GitHubCache::default();
+        let t0 = Instant::now();
+        let dynamic_pub: IpAddr = Ipv4Addr::new(93, 184, 216, 34).into();
+        let lan_ip: IpAddr = Ipv4Addr::new(10, 23, 1, 5).into();
+        let mut calls = 0usize;
+
+        // Spoofed LAN IP returned by resolver is never accepted.
+        assert!(!cache.matches_with(lan_ip, t0, || {
+            calls += 1;
+            BTreeSet::from([lan_ip, dynamic_pub])
+        }));
+        assert_eq!(calls, 0);
+
+        // Public IP returned by resolver is cached until TTL expires.
+        assert!(cache.matches_with(dynamic_pub, t0, || {
+            calls += 1;
+            BTreeSet::from([lan_ip, dynamic_pub])
+        }));
+        assert_eq!(calls, 1);
+        assert!(!cache.ips.contains(&lan_ip));
+        assert!(
+            cache.matches_with(dynamic_pub, t0 + Duration::from_secs(30), || {
+                calls += 1;
+                BTreeSet::new()
+            })
+        );
+        assert_eq!(calls, 1);
+
+        // After TTL, cache refreshes.
+        assert!(
+            !cache.matches_with(dynamic_pub, t0 + Duration::from_secs(61), || {
+                calls += 1;
+                BTreeSet::new()
+            })
+        );
+        assert_eq!(calls, 2);
+        assert!(is_github_git_ip(Ipv4Addr::new(140, 82, 121, 4).into()));
+        assert!(is_github_git_ip(
+            Ipv6Addr::new(0x2a0a, 0xa440, 0, 1, 0, 0, 0, 1).into()
+        ));
+        assert!(!is_github_git_ip(lan_ip));
     }
 }

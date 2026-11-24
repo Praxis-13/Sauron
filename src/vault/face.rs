@@ -282,7 +282,7 @@ pub fn enroll_with(p: &AppPaths, eyes: &Eyes) -> Result<()> {
 /// Check a folder password against every encrypted folder, without
 /// changing them: each folder's key is re-wrapped in a throwaway copy, which
 /// only works with the right password. This even checks unlocked folders.
-fn check_password(p: &AppPaths, dirs: &[PathBuf], pass: &str) -> Result<()> {
+pub(super) fn check_password(p: &AppPaths, dirs: &[PathBuf], pass: &str) -> Result<()> {
     if pass.is_empty() || pass.len() > 1023 || pass.bytes().any(|c| matches!(c, 0 | 10 | 13)) {
         return Err("Enter your current directory password.".into());
     }
@@ -356,7 +356,7 @@ fn binding(p: &AppPaths, dirs: &[PathBuf]) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn directories(p: &AppPaths) -> Result<Vec<PathBuf>> {
+pub(super) fn directories(p: &AppPaths) -> Result<Vec<PathBuf>> {
     let mut dirs = overlay::registered(p)?;
     if dirs.is_empty() || legacy_count(p)? != 0 {
         return Err("Set up gocryptfs directory encryption first.".into());

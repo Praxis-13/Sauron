@@ -1,8 +1,9 @@
-//! Install the distribution package's executable without changing the package database.
+//! Find gocryptfs, and install the pinned, verified official release for this account.
 use super::*;
 
 /// Minimum gocryptfs version BeauCold recommends (`-passfile /dev/stdin`,
-/// `-fsname`, `-passwd`, and modern crypto defaults). Ubuntu 22.04 ships 1.8.0.
+/// `-fsname`, `-passwd`, and modern crypto defaults). Older copies are offered
+/// the pinned release.
 pub const MIN_VERSION: (u32, u32, u32) = (1, 8, 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -26,7 +27,7 @@ impl std::fmt::Display for GocryptfsVersion {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GocryptfsStatus {
-    /// Installed and meets `MIN_VERSION` (with an optional newer version in APT).
+    /// Installed and meets `MIN_VERSION` (with the pinned release offered if newer).
     Ready {
         path: PathBuf,
         version: Option<GocryptfsVersion>,
@@ -112,83 +113,79 @@ pub fn executable(p: &AppPaths) -> Result<PathBuf> {
     }
 }
 
-fn checked(cmd: &mut Command, action: &str) -> Result<()> {
-    let output = cmd
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("{action}: {e}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    Err(format!(
-        "{action} ({}): {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    ))
+/// The gocryptfs release BeauCold installs: the official static build, whose
+/// tarball's GPG signature was checked before it was pinned in
+/// `assets/gocryptfs.tsv`. The executable inside is pinned too.
+pub const PINNED: GocryptfsVersion = GocryptfsVersion {
+    major: 2,
+    minor: 7,
+    patch: 0,
+};
+const LIST: &str = include_str!("../../assets/gocryptfs.tsv");
+const BINARY_SHA256: &str = "4c0fd01fe8f79bfb5e719a280efbd71493a46d01dabfeefb6b79a8022bba3d92";
+const BINARY_SIZE: u64 = 8_683_062;
+
+/// Only the x86-64 build is pinned.
+fn can_install() -> bool {
+    cfg!(target_arch = "x86_64")
 }
 
 pub fn install_gocryptfs(p: &AppPaths) -> Result<String> {
-    let apt = crate::tools::path("apt-get");
-    if !apt.is_file() {
-        return Err("Automatic installation needs APT (Ubuntu or Debian). Install gocryptfs with your distribution's package manager instead.".into());
+    if !can_install() {
+        return Err("Automatic installation is only available on x86-64. Install gocryptfs with your distribution's package manager instead.".into());
     }
+    let spec = crate::face::models::parse_list(LIST, "tools")
+        .into_iter()
+        .next()
+        .ok_or("BeauCold has no gocryptfs release pinned")?;
     check_tree(p, true)?;
     let bin = bin_dir(p);
     let work = Temp::new(&bin)?;
-    checked(
-        crate::tools::hardened(&apt).current_dir(&work.0).args([
-            "-o",
-            "APT::Get::AllowUnauthenticated=false",
-            "download",
-            "gocryptfs",
-        ]),
-        "Download gocryptfs from configured APT repositories",
-    )?;
-    let package = fs::read_dir(&work.0)
-        .map_err(err)?
-        .collect::<io::Result<Vec<_>>>()
-        .map_err(err)?
-        .into_iter()
-        .map(|entry| entry.path())
-        .find(|path| path.extension() == Some("deb".as_ref()))
-        .ok_or("APT did not produce a gocryptfs package")?;
-    let unpacked = work.0.join("unpacked");
-    checked(
-        crate::tools::command("dpkg-deb")
-            .arg("--extract")
-            .arg(package)
-            .arg(&unpacked),
-        "Unpack gocryptfs",
-    )?;
-    let staged = unpacked.join("usr/bin/gocryptfs");
-    if !fs::symlink_metadata(&staged).map_err(err)?.is_file() {
-        return Err("The package has no regular gocryptfs executable".into());
-    }
-    fs::set_permissions(&staged, fs::Permissions::from_mode(0o700)).map_err(err)?;
-    let probe = crate::tools::hardened(&staged)
-        .arg("-version")
+    // Downloaded from BeauCold's mirror or the official release, and accepted
+    // only if it is byte for byte the pinned tarball.
+    crate::face::models::obtain_with(&work.0, &spec, crate::face::models::curl)?;
+    let staged = work.0.join("gocryptfs");
+    let out = private_file(&staged)?;
+    let tar = crate::tools::command("tar")
+        .arg("-xzOf")
+        .arg(work.0.join(spec.file))
+        .args(["--", "gocryptfs"])
         .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("Run the downloaded gocryptfs: {e}"))?;
-    if !probe.status.success() {
+        .map_err(|e| format!("Unpack gocryptfs: {e}"))?;
+    if !tar.status.success() {
         return Err(format!(
-            "Run the downloaded gocryptfs ({}): {}",
-            probe.status,
-            String::from_utf8_lossy(&probe.stderr).trim()
+            "Unpack gocryptfs ({}): {}",
+            tar.status,
+            String::from_utf8_lossy(&tar.stderr).trim()
         ));
     }
-    // Only a copy that says which version it is, and a supported one, may
-    // receive folder passwords.
-    let version = parse_gocryptfs_version(&String::from_utf8_lossy(&probe.stdout))
-        .ok_or("The downloaded gocryptfs didn't report its version. Nothing was installed.")?;
-    if !version.is_supported() {
-        let (a, b, c) = MIN_VERSION;
+    let bytes = fs::read(&staged).map_err(err)?;
+    if bytes.len() as u64 != BINARY_SIZE || format!("{:x}", Sha256::digest(&bytes)) != BINARY_SHA256
+    {
+        return Err(
+            "The unpacked gocryptfs is not the pinned executable. Nothing was installed.".into(),
+        );
+    }
+    drop(bytes);
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o700)).map_err(err)?;
+    let version = probe_version(&staged).map_err(|e| {
+        format!("The downloaded gocryptfs didn't start: {e}. Nothing was installed.")
+    })?;
+    if version != PINNED {
         return Err(format!(
-            "Your package sources offer gocryptfs {version}, older than the {a}.{b}.{c} BeauCold needs. Nothing was installed."
+            "The downloaded gocryptfs reports {version}, not {PINNED}. Nothing was installed."
         ));
     }
+    fs::File::open(&staged)
+        .and_then(|f| f.sync_all())
+        .map_err(err)?;
+    // A rename replaces an older copy atomically. Folders it has mounted keep
+    // running on the old executable until they are locked.
     let dest = bin.join("gocryptfs");
-    fs::rename(staged, &dest).map_err(err)?;
+    fs::rename(&staged, &dest).map_err(err)?;
     Ok(format!(
         "Installed gocryptfs {version} at {}",
         dest.display()
@@ -226,23 +223,6 @@ pub fn parse_gocryptfs_version(output: &str) -> Option<GocryptfsVersion> {
     parse_semver(token)
 }
 
-/// Parse the upstream candidate version from `apt-cache policy gocryptfs`.
-pub fn parse_apt_candidate(policy: &str) -> Option<GocryptfsVersion> {
-    let value = policy
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Candidate:"))?
-        .trim();
-    if value.is_empty() || value == "(none)" {
-        return None;
-    }
-    let without_epoch = value.split_once(':').map_or(value, |(_, rest)| rest);
-    let upstream = without_epoch
-        .split(['-', '~', '+'])
-        .next()
-        .unwrap_or(without_epoch);
-    parse_semver(upstream)
-}
-
 /// Run `gocryptfs -version`. A program another process is still writing
 /// can't be run for a moment ("Text file busy"), so that is retried briefly.
 fn probe_version(program: &Path) -> Result<GocryptfsVersion> {
@@ -269,30 +249,13 @@ fn probe_version(program: &Path) -> Result<GocryptfsVersion> {
         .ok_or_else(|| "its version output wasn't recognised".to_string())
 }
 
-fn apt_available() -> bool {
-    crate::tools::path("apt-get").is_file()
-}
-
-fn apt_candidate() -> Option<GocryptfsVersion> {
-    let cache = crate::tools::path("apt-cache");
-    if !cache.is_file() {
-        return None;
-    }
-    let out = crate::tools::hardened(cache)
-        .args(["policy", "gocryptfs"])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_apt_candidate(&String::from_utf8_lossy(&out.stdout))
+/// The pinned release, when it is newer than `installed` and can be installed.
+fn offered(installed: Option<GocryptfsVersion>) -> Option<GocryptfsVersion> {
+    (can_install() && installed.is_none_or(|v| v < PINNED)).then_some(PINNED)
 }
 
 /// Check whether `gocryptfs` is installed, what version it is, and whether it
-/// is outdated or has a newer APT package available.
+/// is outdated or older than the release BeauCold can install.
 pub fn check_gocryptfs(p: &AppPaths) -> GocryptfsStatus {
     let path = match executable(p) {
         Ok(path) => path,
@@ -300,34 +263,33 @@ pub fn check_gocryptfs(p: &AppPaths) -> GocryptfsStatus {
         Err(reason) if reason.starts_with("Unsafe vault") => {
             return GocryptfsStatus::Refused {
                 reason,
-                can_install: apt_available(),
+                can_install: can_install(),
             };
         }
         Err(reason) => {
             return GocryptfsStatus::Missing {
                 reason,
-                can_install: apt_available(),
+                can_install: can_install(),
             };
         }
     };
     let version = probe_version(&path);
-    let candidate = apt_available().then(apt_candidate).flatten();
     match version {
         Ok(v) if !v.is_supported() => GocryptfsStatus::Outdated {
             path,
             version: v,
-            update_available: candidate.filter(|c| *c > v && c.is_supported()),
+            update_available: offered(Some(v)),
         },
         Ok(v) => GocryptfsStatus::Ready {
             path,
             version: Some(v),
-            update_available: candidate.filter(|c| *c > v),
+            update_available: offered(Some(v)),
         },
-        // Unknown version: still offer what APT has.
+        // Unknown version: still offer the pinned release.
         Err(error) => GocryptfsStatus::Unreadable {
             path,
             error,
-            update_available: candidate.filter(|c| c.is_supported()),
+            update_available: offered(None),
         },
     }
 }
@@ -364,34 +326,36 @@ mod tests {
                 patch: 4,
             })
         );
+        assert_eq!(
+            parse_gocryptfs_version(
+                "gocryptfs v2.7.0 without_openssl; go-fuse v2.12.1-0.20261018182834-2d50fff207d7; 2026-11-11 go1.27.3 linux/amd64\n"
+            ),
+            Some(PINNED)
+        );
         assert_eq!(parse_gocryptfs_version(""), None);
         assert_eq!(parse_gocryptfs_version("something else 1.8.0"), None);
     }
 
     #[test]
-    fn parses_apt_policy_candidates() {
-        let jammy = "gocryptfs:\n  Installed: (none)\n  Candidate: 1.8.0-1ubuntu0.1\n";
-        assert_eq!(
-            parse_apt_candidate(jammy),
-            Some(GocryptfsVersion {
-                major: 1,
-                minor: 8,
-                patch: 0,
-            })
-        );
-        let epoch = "gocryptfs:\n  Installed: 1.7.1-1\n  Candidate: 1:2.4.0~bpo12+1\n";
-        assert_eq!(
-            parse_apt_candidate(epoch),
-            Some(GocryptfsVersion {
-                major: 2,
-                minor: 4,
-                patch: 0,
-            })
-        );
-        assert_eq!(
-            parse_apt_candidate("gocryptfs:\n  Candidate: (none)\n"),
-            None
-        );
+    fn pins_one_release_and_offers_it_to_older_copies() {
+        let specs = crate::face::models::parse_list(LIST, "tools");
+        assert_eq!(specs.len(), 1);
+        assert!(specs[0]
+            .file
+            .contains(&format!("v{PINNED}_linux-static_amd64")));
+        assert_eq!(specs[0].size, 8_429_840);
+        let v = |major, minor, patch| GocryptfsVersion {
+            major,
+            minor,
+            patch,
+        };
+        if can_install() {
+            assert_eq!(offered(Some(v(1, 8, 0))), Some(PINNED));
+            assert_eq!(offered(Some(v(2, 6, 9))), Some(PINNED));
+            assert_eq!(offered(None), Some(PINNED));
+        }
+        assert_eq!(offered(Some(PINNED)), None);
+        assert_eq!(offered(Some(v(2, 8, 0))), None);
     }
 
     #[test]
@@ -435,8 +399,13 @@ mod tests {
         .unwrap();
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
         match check_gocryptfs(&p) {
-            GocryptfsStatus::Outdated { version, .. } => {
+            GocryptfsStatus::Outdated {
+                version,
+                update_available,
+                ..
+            } => {
                 assert_eq!(version.to_string(), "1.7.1");
+                assert_eq!(update_available, offered(Some(version)));
             }
             other => panic!("expected Outdated, got {other:?}"),
         }

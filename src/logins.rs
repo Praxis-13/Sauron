@@ -112,7 +112,9 @@ fn field(bytes: &[u8]) -> String {
 
 /// The logins among whole records in `data`.
 pub fn parse(data: &[u8]) -> Vec<Login> {
-    data.chunks_exact(RECORD)
+    data.as_chunks::<RECORD>()
+        .0
+        .iter()
         .filter(|r| i16::from_le_bytes([r[0], r[1]]) == USER_PROCESS)
         .map(|r| Login {
             line: field(&r[8..40]),

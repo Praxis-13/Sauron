@@ -1,4 +1,5 @@
 mod halo;
+mod qr;
 mod story;
 mod view;
 
@@ -27,11 +28,11 @@ pub enum Switch {
     Sessions,
     Vnc,
     Ssh,
+    GitHubSsh,
     Rdp,
     Tools,
     Processes,
     Alerts,
-    Motion,
     Screenshots,
     Devices,
 }
@@ -98,6 +99,19 @@ pub enum Msg {
     FaceSettings,
     FaceUnlock,
     FaceForget,
+    /// Phone unlock: guided setup, navigation, remove, use for a prompt, cancel.
+    PhoneSetup,
+    PhoneStepNext,
+    PhoneStepBack,
+    PhoneRemove,
+    PhoneUse(PhoneFill),
+    PhoneCancel,
+    /// Progress and the result from the phone, for run `u64`.
+    PhoneEvent(u64, beaucold::phone::Event),
+    /// The password saved for phone unlock (or why not).
+    PhoneSaved(Result<(), String>),
+    /// Phone unlock stopped (or why not).
+    PhoneForgotten(Result<(), String>),
     FaceEnroll,
     ForgetFacePrompt,
     FaceProfileChanged(Result<(), String>),
@@ -267,6 +281,41 @@ enum Guide {
     Done,
 }
 
+/// The steps of the iOS-style phone passkey setup menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhoneStep {
+    /// Why a phone passkey keeps the password safe from the workstation.
+    Security,
+    /// How QR scanning, Bluetooth proximity and the encrypted tunnel work.
+    HowItWorks,
+    /// Confirm the current folder password before pairing.
+    Password,
+    /// Paired and ready to use.
+    Done,
+}
+
+/// Which password field the phone fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhoneFill {
+    /// The usual folder password field (then submitted).
+    Pass,
+    /// "Current password" when changing it (not submitted).
+    Current,
+}
+
+/// A request to the phone under way.
+struct PhoneRun {
+    id: u64,
+    job: beaucold::phone::Job,
+    /// Pairing (the password typed then is saved once it worked), or
+    /// filling a password field.
+    fill: Option<PhoneFill>,
+    salt: [u8; 32],
+    qr: Option<(usize, Vec<bool>)>,
+    stage: beaucold::phone::Stage,
+    status: String,
+}
+
 /// What a face check is for; picks the Halo ring's words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FaceCheck {
@@ -280,6 +329,10 @@ enum FaceCheck {
 enum Modal {
     FaceSettings,
     ForgetFace,
+    /// Guided phone passkey setup menu (steps + live QR/Bluetooth pairing).
+    PhoneSetup(PhoneStep),
+    /// Stop phone unlock.
+    PhoneForget,
     RemoveEncryption(PathBuf),
     /// Deleting the unencrypted copy of a folder kept from setup.
     DeleteBackup(PathBuf),
@@ -389,6 +442,11 @@ pub struct App {
     helper_ready: bool,
     setup_pending: bool,
     face_enrolled: bool,
+    /// Phone unlock is set up.
+    phone_enrolled: bool,
+    /// Talking to the phone right now.
+    phone: Option<PhoneRun>,
+    phone_runs: u64,
     /// The infrared camera is connected and switched on. Checked while a
     /// face sheet is open.
     camera_on: bool,
@@ -800,6 +858,7 @@ impl App {
             self.heal();
         }
         self.count = vault::count(&self.p);
+        self.phone_enrolled = vault::phone::enrolled(&self.p);
         self.open_dirs = vault::unlocked_dirs(&self.p).unwrap_or_default();
         self.backups = self
             .c
@@ -810,6 +869,19 @@ impl App {
     }
     /// True when at least one encrypted folder exists (locked or unlocked),
     /// or when the vault state could not be read.
+    /// Start talking to the phone; the subscription runs it.
+    fn start_phone(&mut self, job: beaucold::phone::Job, fill: Option<PhoneFill>, salt: [u8; 32]) {
+        self.phone_runs += 1;
+        self.phone = Some(PhoneRun {
+            id: self.phone_runs,
+            job,
+            fill,
+            salt,
+            qr: None,
+            stage: beaucold::phone::Stage::Preparing,
+            status: "Getting ready…".into(),
+        });
+    }
     pub(crate) fn has_encrypted_folders(&self) -> bool {
         self.count != Ok(0)
             || !self.open_dirs.is_empty()
@@ -1004,13 +1076,12 @@ impl App {
                 .feed
                 .front()
                 .is_some_and(|f| f.born.elapsed() < Duration::from_millis(400));
-        if self.c.reduce_motion {
-            return false;
-        }
         quick
             || self.busy
             || self.update_busy
             || self.update_checking
+            || self.phone.is_some()
+            || matches!(self.modal, Some(Modal::PhoneSetup(_)))
             || self
                 .halo
                 .is_some_and(|(_, since, _)| since.elapsed() < Duration::from_secs(1))
@@ -1030,6 +1101,7 @@ impl App {
         ) {
             self.face_enrolled = vault::face::enrolled(&self.p);
         }
+        self.phone_enrolled = vault::phone::enrolled(&self.p);
         if Self::uses_camera(Some(&m)) {
             self.camera_on = vault::face::camera_on();
         }
@@ -1038,6 +1110,7 @@ impl App {
         self.again.zeroize();
         self.error.clear();
         self.opened = Instant::now();
+        self.phone = None;
         self.halo = None;
         self.log_confirm_clear = false;
         self.no_backup_asked = false;
@@ -1048,6 +1121,7 @@ impl App {
         self.current_password.zeroize();
         self.pass.zeroize();
         self.again.zeroize();
+        self.phone = None;
         self.halo = None;
         self.modal = None;
         self.error.clear();
@@ -1173,6 +1247,9 @@ impl Application for App {
             helper_check: 0,
             setup_pending: false,
             face_enrolled,
+            phone_enrolled: vault::phone::enrolled(&p),
+            phone: None,
+            phone_runs: 0,
             camera_on: true,
             choosing_folder: false,
             camera_hidden: false,
@@ -1360,6 +1437,11 @@ impl Application for App {
                 iced::time::every(Duration::from_secs(2)).map(|_| Msg::GuideRecheck)
             } else {
                 Subscription::none()
+            },
+            // Talking to the phone, while a request is under way.
+            match &self.phone {
+                Some(run) => phone_watch(run.id, run.job.clone()),
+                None => Subscription::none(),
             },
             // Unencrypted backups: a reminder at most once a day.
             iced::time::every(Duration::from_secs(3600)).map(|_| Msg::BackupReminder),
@@ -1818,11 +1900,11 @@ impl Application for App {
                     }
                     Switch::Vnc => self.c.watch_vnc = v,
                     Switch::Ssh => self.c.watch_ssh = v,
+                    Switch::GitHubSsh => self.c.allow_github_ssh = v,
                     Switch::Rdp => self.c.watch_rdp = v,
                     Switch::Tools => self.c.watch_tools = v,
                     Switch::Processes => self.c.watch_processes = v,
                     Switch::Alerts => self.c.auto_alert_modal = v,
-                    Switch::Motion => self.c.reduce_motion = v,
                     Switch::Screenshots => {
                         self.c.screenshot_alerts = v;
                         self.screenshots_unavailable = false;
@@ -2123,7 +2205,7 @@ impl Application for App {
                         self.set_halo(kind, purpose);
                     }
                 }
-                if self.ticks % 4 == 0 {
+                if self.ticks.is_multiple_of(4) {
                     self.refresh_vault();
                     // Notice the camera being switched on or off while a face
                     // sheet is open (never while the camera is in use).
@@ -2223,6 +2305,8 @@ impl Application for App {
                 ));
             }
             Msg::Clear => self.feed.clear(),
+            // Waiting for the phone: Close stops that first.
+            Msg::Close if self.phone.is_some() => self.phone = None,
             Msg::Close => {
                 // Not while an update installs: BeauCold restarts at its end.
                 if !self.busy && !self.update_busy {
@@ -2489,6 +2573,167 @@ impl Application for App {
             Msg::FaceSettings => {
                 if !self.busy {
                     self.open(Modal::FaceSettings);
+                }
+            }
+            Msg::PhoneSetup => {
+                if !self.busy {
+                    self.open(Modal::PhoneSetup(PhoneStep::Security));
+                }
+            }
+            Msg::PhoneStepNext => {
+                if !self.busy {
+                    if let Some(Modal::PhoneSetup(step)) = self.modal {
+                        let next = match step {
+                            PhoneStep::Security => PhoneStep::HowItWorks,
+                            PhoneStep::HowItWorks => PhoneStep::Password,
+                            PhoneStep::Password | PhoneStep::Done => step,
+                        };
+                        if next != step {
+                            self.error.clear();
+                            self.modal = Some(Modal::PhoneSetup(next));
+                        }
+                    }
+                }
+            }
+            Msg::PhoneStepBack => {
+                if !self.busy {
+                    if let Some(Modal::PhoneSetup(step)) = self.modal {
+                        let prev = match step {
+                            PhoneStep::HowItWorks => PhoneStep::Security,
+                            PhoneStep::Password => PhoneStep::HowItWorks,
+                            PhoneStep::Security | PhoneStep::Done => step,
+                        };
+                        if prev != step {
+                            self.error.clear();
+                            self.modal = Some(Modal::PhoneSetup(prev));
+                        }
+                    }
+                }
+            }
+            Msg::PhoneRemove => {
+                if !self.busy {
+                    self.open(Modal::PhoneForget);
+                }
+            }
+            Msg::PhoneCancel => self.phone = None,
+            Msg::PhoneUse(fill) => {
+                if self.busy || self.phone.is_some() {
+                    return Command::none();
+                }
+                match vault::phone::request(&self.p) {
+                    Ok((credential, salt)) => {
+                        self.error.clear();
+                        self.start_phone(
+                            beaucold::phone::Job::Secret { credential, salt },
+                            Some(fill),
+                            salt,
+                        );
+                    }
+                    Err(e) => self.error = e,
+                }
+            }
+            Msg::PhoneEvent(id, event) => {
+                let Some(run) = self.phone.as_mut().filter(|r| r.id == id) else {
+                    return Command::none();
+                };
+                use beaucold::phone::{Event, Stage};
+                match event {
+                    Event::Qr(text) => {
+                        run.qr = beaucold::phone::qr_modules(&text);
+                        if run.stage == Stage::Preparing {
+                            run.stage = Stage::Qr;
+                        }
+                    }
+                    Event::Stage(stage) => run.stage = stage,
+                    Event::Status(words) => run.status = words,
+                    Event::Paired(result) => {
+                        let salt = run.salt;
+                        self.phone = None;
+                        let paired = match result {
+                            Ok(paired) => paired,
+                            Err(e) => {
+                                self.error = e;
+                                return Command::none();
+                            }
+                        };
+                        // Saved with the password typed before pairing,
+                        // checked against every folder.
+                        self.busy = true;
+                        let pass = std::mem::take(&mut self.pass);
+                        let paths = self.p.clone();
+                        return Command::perform(
+                            off_runtime_result("phone setup", move || {
+                                vault::phone::set_up(
+                                    &paths,
+                                    &pass,
+                                    &paired.credential,
+                                    salt,
+                                    &paired.secret,
+                                )
+                            }),
+                            Msg::PhoneSaved,
+                        );
+                    }
+                    Event::Secret(result) => {
+                        let fill = run.fill;
+                        self.phone = None;
+                        let password =
+                            result.and_then(|secret| vault::phone::password(&self.p, &secret));
+                        match (password, fill) {
+                            (Ok(password), Some(PhoneFill::Current)) => {
+                                self.current_password = password;
+                                self.log("phone_used", "Your phone gave the folder password.");
+                            }
+                            (Ok(password), _) => {
+                                if matches!(self.modal, Some(Modal::Pass(Mode::Encrypt))) {
+                                    self.again.zeroize();
+                                    *self.again = (*password).clone();
+                                }
+                                self.pass = password;
+                                self.log("phone_used", "Your phone gave the folder password.");
+                                // As if typed and submitted.
+                                let submit = if matches!(
+                                    self.modal,
+                                    Some(Modal::BrowserSetup(Guide::Password))
+                                ) {
+                                    Msg::GuideNext
+                                } else {
+                                    Msg::Confirm
+                                };
+                                return self.update(submit);
+                            }
+                            (Err(e), _) => self.error = e,
+                        }
+                    }
+                }
+            }
+            Msg::PhoneSaved(result) => {
+                self.busy = false;
+                self.phone_enrolled = vault::phone::enrolled(&self.p);
+                match result {
+                    Ok(()) => {
+                        let note = "Phone unlock is on: approve on your phone instead of typing your folder password.".to_string();
+                        self.log("phone_unlock", &note);
+                        self.notice = note;
+                        self.pass.zeroize();
+                        self.error.clear();
+                        self.opened = Instant::now();
+                        self.modal = Some(Modal::PhoneSetup(PhoneStep::Done));
+                    }
+                    Err(e) => self.error = e,
+                }
+            }
+            Msg::PhoneForgotten(result) => {
+                self.busy = false;
+                self.phone_enrolled = vault::phone::enrolled(&self.p);
+                match result {
+                    Ok(()) => {
+                        let note = "Phone unlock is off. Also delete the BeauCold passkey from your phone's passwords.".to_string();
+                        self.log("phone_unlock", &note);
+                        self.notice = note;
+                        self.next();
+                    }
+                    Err(e) => self.error = e,
                 }
             }
             Msg::FaceSetup => {
@@ -2884,7 +3129,7 @@ impl Application for App {
             Msg::BackupReminder => {
                 let due = self
                     .backup_reminded
-                    .map_or(true, |t| t.elapsed() >= Duration::from_secs(24 * 3600));
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(24 * 3600));
                 let notes: Vec<String> = self
                     .c
                     .encrypt_dirs
@@ -3179,6 +3424,16 @@ impl Application for App {
                 match result {
                     Ok(()) => {
                         self.notice = "Directory password changed.".into();
+                        // The phone's record holds the old password: it
+                        // can't be updated without the phone, so it goes.
+                        if self.phone_enrolled
+                            && vault::phone::forget_after_password_change(&self.p).is_ok()
+                        {
+                            self.phone_enrolled = false;
+                            self.notice.push_str(
+                                " Phone unlock was turned off: set it up again in Settings.",
+                            );
+                        }
                         self.next();
                     }
                     Err(e) => self.error = e,
@@ -3257,6 +3512,43 @@ impl Application for App {
                                 .map_err(|e| e.to_string())?
                         },
                         Msg::Reset,
+                    );
+                }
+                if matches!(self.modal, Some(Modal::PhoneSetup(PhoneStep::Password))) && !self.busy
+                {
+                    if !self.has_encrypted_folders() {
+                        self.error =
+                            "Set up encrypted folders first: phone unlock opens them.".into();
+                        return Command::none();
+                    }
+                    if self.pass.is_empty() {
+                        self.error = "Enter your folder password.".into();
+                        return Command::none();
+                    }
+                    match vault::phone::new_salt() {
+                        Ok(salt) => {
+                            self.error.clear();
+                            let user = self.user_name.clone();
+                            self.start_phone(beaucold::phone::Job::Pair { salt, user }, None, salt);
+                        }
+                        Err(e) => self.error = e,
+                    }
+                    return Command::none();
+                }
+                if matches!(self.modal, Some(Modal::PhoneForget)) && !self.busy {
+                    if self.has_encrypted_folders() && self.pass.is_empty() {
+                        self.error = "Enter your folder password to turn phone unlock off.".into();
+                        return Command::none();
+                    }
+                    self.busy = true;
+                    self.error.clear();
+                    let pass = std::mem::take(&mut self.pass);
+                    let paths = self.p.clone();
+                    return Command::perform(
+                        off_runtime_result("phone forget", move || {
+                            vault::phone::forget(&paths, &pass)
+                        }),
+                        Msg::PhoneForgotten,
                     );
                 }
                 if matches!(self.modal, Some(Modal::ForgetFace)) && !self.busy {
@@ -3604,6 +3896,7 @@ fn network_watch(
     let key = (
         config.watch_vnc,
         config.watch_ssh,
+        config.allow_github_ssh,
         config.watch_rdp,
         config.watch_tools,
         config.custom_ports.clone(),
@@ -3717,6 +4010,23 @@ fn foreign_watch() -> Subscription<Msg> {
     })
 }
 
+/// One request to the phone, run on its own thread: its progress and result
+/// come back as [`Msg::PhoneEvent`].
+fn phone_watch(id: u64, job: beaucold::phone::Job) -> Subscription<Msg> {
+    use iced::futures::SinkExt;
+    iced::subscription::channel(("phone", id), 16, move |mut out| async move {
+        let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+        beaucold::phone::start(job, move |event| {
+            let _ = send.send(event);
+        });
+        while let Some(event) = events.recv().await {
+            let _ = out.send(Msg::PhoneEvent(id, event)).await;
+        }
+        std::future::pending::<()>().await;
+        unreachable!()
+    })
+}
+
 /// Which of `browsers` are running (have files open in their profile), with
 /// their processes.
 fn running_browsers(
@@ -3789,7 +4099,6 @@ async fn off_runtime<T: Send + 'static>(
 ) -> Result<T, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
-        // What it's for stays in the code; ps and top see a neutral name.
         .name(beaucold::THREAD_NAME.into())
         .spawn(move || {
             let _ = tx.send(f());
@@ -4657,6 +4966,242 @@ mod tests {
         assert!(app
             .helper_status
             .contains("Couldn't read the gocryptfs version"));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn phone_unlock_flow_ignores_stale_events_cancels_on_close_and_fills_passwords() {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        use aes_gcm::{Aes256Gcm, Nonce};
+        use beaucold::phone::Event;
+        use sha2::{Digest, Sha256};
+
+        let home = std::env::temp_dir().join(format!(
+            "sg-phone-flow-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = AppPaths::from_home(home.clone());
+        let (mut app, _) = App::new((paths, Config::default(), Tab::Settings));
+
+        // PhoneUse without setup shows an error and starts nothing.
+        let _ = app.update(Msg::Open(Mode::Decrypt));
+        let _ = app.update(Msg::PhoneUse(PhoneFill::Pass));
+        assert!(app.phone.is_none());
+        assert_eq!(app.error, vault::phone::NOT_SET_UP);
+
+        // PhoneSetup walks through the guided iOS steps: Security -> HowItWorks -> Password.
+        let _ = app.update(Msg::PhoneSetup);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::PhoneSetup(PhoneStep::Security))
+        ));
+        let _ = app.update(Msg::PhoneStepNext);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::PhoneSetup(PhoneStep::HowItWorks))
+        ));
+        let _ = app.update(Msg::PhoneStepNext);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::PhoneSetup(PhoneStep::Password))
+        ));
+        let _ = app.update(Msg::PhoneStepBack);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::PhoneSetup(PhoneStep::HowItWorks))
+        ));
+        let _ = app.update(Msg::PhoneStepNext);
+        // Password step requires encrypted folders first.
+        let _ = app.update(Msg::Confirm);
+        assert!(app.phone.is_none() && app.error.contains("encrypted folders first"));
+
+        // Register an encrypted folder fixture.
+        let folder = home.join("Private");
+        std::fs::create_dir_all(&folder).unwrap();
+        let digest = Sha256::digest(folder.as_os_str().as_encoded_bytes());
+        let store = app.p.vault_dir.join(format!("sg-{digest:x}"));
+        std::fs::create_dir_all(store.join("cipher")).unwrap();
+        std::fs::set_permissions(
+            &app.p.vault_dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::write(store.join("path"), folder.as_os_str().as_encoded_bytes()).unwrap();
+        std::fs::write(store.join("mount-id"), "1:1").unwrap();
+        std::fs::write(store.join("cipher/gocryptfs.conf"), b"conf-v1").unwrap();
+        app.refresh_vault();
+        assert!(app.has_encrypted_folders() && !app.phone_enrolled);
+
+        // Empty password refuses; entering one starts pairing.
+        let _ = app.update(Msg::Confirm);
+        assert!(app.phone.is_none() && app.error == "Enter your folder password.");
+        let _ = app.update(Msg::Pass("correct horse".into()));
+        let _ = app.update(Msg::Confirm);
+        let run_id = app.phone.as_ref().expect("phone pairing started").id;
+        assert_eq!(
+            app.phone.as_ref().unwrap().stage,
+            beaucold::phone::Stage::Preparing
+        );
+        assert!(app.error.is_empty());
+
+        // Events for a stale or wrong run id are ignored.
+        let _ = app.update(Msg::PhoneEvent(
+            run_id + 99,
+            Event::Status("wrong run".into()),
+        ));
+        let _ = app.update(Msg::PhoneEvent(
+            run_id + 99,
+            Event::Paired(Err("stale failure".into())),
+        ));
+        assert_eq!(app.phone.as_ref().unwrap().status, "Getting ready…");
+        assert!(app.error.is_empty());
+
+        // Progress events for the active run update QR, stage and status.
+        let _ = app.update(Msg::PhoneEvent(
+            run_id,
+            Event::Qr("FIDO:/1234567890".into()),
+        ));
+        assert_eq!(
+            app.phone.as_ref().unwrap().stage,
+            beaucold::phone::Stage::Qr
+        );
+        let _ = app.update(Msg::PhoneEvent(
+            run_id,
+            Event::Stage(beaucold::phone::Stage::Connecting),
+        ));
+        let _ = app.update(Msg::PhoneEvent(
+            run_id,
+            Event::Status("Connecting to your phone…".into()),
+        ));
+        assert!(app.phone.as_ref().unwrap().qr.is_some());
+        assert_eq!(
+            app.phone.as_ref().unwrap().stage,
+            beaucold::phone::Stage::Connecting
+        );
+        assert_eq!(
+            app.phone.as_ref().unwrap().status,
+            "Connecting to your phone…"
+        );
+
+        // Close cancels the running phone request first without closing the modal.
+        let _ = app.update(Msg::Close);
+        assert!(app.phone.is_none());
+        assert!(matches!(
+            app.modal,
+            Some(Modal::PhoneSetup(PhoneStep::Password))
+        ));
+        assert_eq!(&*app.pass, "correct horse");
+        // Late event from the cancelled run is ignored.
+        let _ = app.update(Msg::PhoneEvent(
+            run_id,
+            Event::Paired(Err("late error".into())),
+        ));
+        assert!(app.error.is_empty());
+        // Finishing setup transitions cleanly to the Ready celebration step.
+        app.busy = true;
+        let _ = app.update(Msg::PhoneSaved(Ok(())));
+        assert!(
+            !app.busy
+                && app.pass.is_empty()
+                && matches!(app.modal, Some(Modal::PhoneSetup(PhoneStep::Done)))
+        );
+        // Close on Done closes the sheet.
+        let _ = app.update(Msg::Close);
+        assert!(app.modal.is_none());
+
+        // Write a valid phone-key bound to conf-v1 so PhoneUse can run offline.
+        let cred = b"cred-1";
+        let salt = [3u8; 32];
+        let secret = [7u8; 32];
+        let nonce = [9u8; 12];
+        let mut bind_hash = Sha256::new();
+        bind_hash.update(Sha256::digest(b"conf-v1"));
+        let binding = format!("{:x}", bind_hash.finalize());
+        let mut aad = b"beaucold-phone 1".to_vec();
+        for part in [cred.as_slice(), salt.as_slice(), binding.as_bytes()] {
+            aad.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            aad.extend_from_slice(part);
+        }
+        let mut key = [0u8; 32];
+        hkdf::Hkdf::<Sha256>::new(Some(&salt), &secret)
+            .expand(b"beaucold phone unlock v1", &mut key)
+            .unwrap();
+        let sealed = Aes256Gcm::new_from_slice(&key)
+            .unwrap()
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: b"correct horse",
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let record = format!(
+            "beaucold-phone 1\ncredential {}\nsalt {}\nbinding {}\nnonce {}\npassword {}\n",
+            hex(cred),
+            hex(&salt),
+            binding,
+            hex(&nonce),
+            hex(&sealed),
+        );
+        let record_path = app.p.vault_dir.join("phone-key");
+        std::fs::write(&record_path, record).unwrap();
+        app.refresh_vault();
+        assert!(app.phone_enrolled);
+
+        // Current-password fill populates current_password without submitting.
+        app.open(Modal::ChangePassword);
+        let _ = app.update(Msg::PhoneUse(PhoneFill::Current));
+        let cur_id = app.phone.as_ref().unwrap().id;
+        // Switching to another modal cancels an in-flight phone request.
+        app.open(Modal::ChangePassword);
+        assert!(app.phone.is_none());
+        let _ = app.update(Msg::PhoneEvent(
+            cur_id,
+            Event::Secret(Ok(Zeroizing::new(secret))),
+        ));
+        assert!(app.current_password.is_empty());
+
+        let _ = app.update(Msg::PhoneUse(PhoneFill::Current));
+        let cur_id = app.phone.as_ref().unwrap().id;
+        let _ = app.update(Msg::PhoneEvent(
+            cur_id,
+            Event::Secret(Ok(Zeroizing::new(secret))),
+        ));
+        assert_eq!(&*app.current_password, "correct horse");
+        assert!(!app.busy && matches!(app.modal, Some(Modal::ChangePassword)));
+
+        // Folder-password fill submits the active prompt and records phone_used.
+        let _ = app.update(Msg::Open(Mode::Decrypt));
+        let _ = app.update(Msg::PhoneUse(PhoneFill::Pass));
+        let dec_id = app.phone.as_ref().unwrap().id;
+        let _ = app.update(Msg::PhoneEvent(
+            dec_id,
+            Event::Secret(Ok(Zeroizing::new([8u8; 32]))),
+        ));
+        assert!(!app.busy && !app.error.is_empty());
+        let _ = app.update(Msg::PhoneUse(PhoneFill::Pass));
+        let dec_id = app.phone.as_ref().unwrap().id;
+        let _ = app.update(Msg::PhoneEvent(
+            dec_id,
+            Event::Secret(Ok(Zeroizing::new(secret))),
+        ));
+        assert!(app.busy, "the decrypted password submitted Unlock");
+        assert!(app
+            .log_queue
+            .iter()
+            .any(|(kind, _, _)| kind == "phone_used"));
+        app.busy = false;
+
+        // After a password change, phone unlock is turned off and its record removed.
+        app.open(Modal::ChangePassword);
+        let _ = app.update(Msg::PasswordChanged(Ok(())));
+        assert!(!app.phone_enrolled && !record_path.exists());
+        assert!(app.notice.contains("Phone unlock was turned off"));
+
         std::fs::remove_dir_all(home).unwrap();
     }
 }

@@ -29,6 +29,20 @@ pub enum Scene {
     Working,
     /// Finished: a check mark draws itself in a green circle.
     Done,
+    /// Phone passkey security: sealed `phone-key` on PC, approved key flying
+    /// from the phone into the padlock.
+    PhoneSecurity,
+    /// Phone passkey connection: QR scan cone, Bluetooth proximity waves, and
+    /// an end-to-end encrypted tunnel badge.
+    PhoneConnect,
+    /// Verifying the current folder password against the vault before pairing.
+    PhonePassword,
+    /// Live Bluetooth proximity radar while connecting to the phone.
+    PhoneConnecting,
+    /// Live approval prompt: pulsing phone device inside a sweeping Halo ring.
+    PhoneApprove,
+    /// Phone passkey paired and ready.
+    PhoneDone,
 }
 
 pub struct Story {
@@ -36,8 +50,6 @@ pub struct Story {
     /// Seconds on the app's clock.
     pub t: f32,
     pub k: Colors,
-    /// False when the person asked for reduced motion: a still frame.
-    pub motion: bool,
 }
 
 // ------------------------------------------------------------- Motion curves
@@ -373,6 +385,168 @@ fn ripple(frame: &mut Frame, c: Point, age: f32, color: Color) {
     );
 }
 
+/// An iOS-style phone tile with a screen inset, Dynamic Island pill, and
+/// a passkey or check circle in the middle.
+fn phone_device(
+    frame: &mut Frame,
+    c: Point,
+    scale: f32,
+    ring_color: Color,
+    approved: bool,
+    k: Colors,
+) {
+    let body = Size::new(46. * scale, 76. * scale);
+    let (top, bottom) = if k.dark {
+        (
+            Color::from_rgb8(0x3c, 0x3c, 0x40),
+            Color::from_rgb8(0x2c, 0x2c, 0x2f),
+        )
+    } else {
+        (Color::WHITE, Color::from_rgb8(0xf2, 0xf2, 0xf7))
+    };
+    tile(frame, c, body, 10. * scale, top, bottom, k);
+    let screen = Size::new(body.width - 7. * scale, body.height - 8. * scale);
+    frame.fill(
+        &rounded(c, screen, 7. * scale),
+        if k.dark {
+            Color::from_rgb8(0x16, 0x16, 0x18)
+        } else {
+            Color::from_rgb8(0xe5, 0xe5, 0xea)
+        },
+    );
+    // Dynamic Island pill.
+    frame.fill(
+        &rounded(
+            Point::new(c.x, c.y - screen.height / 2. + 5. * scale),
+            Size::new(14. * scale, 3.6 * scale),
+            1.8 * scale,
+        ),
+        Color::BLACK,
+    );
+    let badge = c + Vector::new(0., 2. * scale);
+    frame.stroke(
+        &Path::circle(badge, 10.5 * scale),
+        Stroke::default()
+            .with_color(ring_color)
+            .with_width(2. * scale),
+    );
+    glyph(
+        frame,
+        if approved { Icon::Check } else { Icon::Key },
+        badge,
+        11. * scale,
+        ring_color,
+    );
+}
+
+/// A workstation tile showing a crisp mini QR code.
+fn mini_qr_card(frame: &mut Frame, c: Point, k: Colors) {
+    let (top, bottom) = if k.dark {
+        (
+            Color::from_rgb8(0x3a, 0x3a, 0x3e),
+            Color::from_rgb8(0x2a, 0x2a, 0x2d),
+        )
+    } else {
+        (Color::WHITE, Color::from_rgb8(0xf2, 0xf2, 0xf7))
+    };
+    tile(frame, c, Size::new(76., 64.), 11., top, bottom, k);
+    frame.fill(&rounded(c, Size::new(40., 40.), 6.), Color::WHITE);
+    let cell = 3.2;
+    let ox = c.x - 4.5 * cell;
+    let oy = c.y - 4.5 * cell;
+    let pattern = Path::new(|b| {
+        for y in 0..9usize {
+            for x in 0..9usize {
+                let finder = (x < 3 && y < 3) || (x >= 6 && y < 3) || (x < 3 && y >= 6);
+                let finder_on =
+                    finder && matches!((x % 6, y % 6), (0 | 2, _) | (_, 0 | 2) | (1, 1));
+                let data_on = !finder && (x * 7 + y * 11 + x * y) % 3 == 0;
+                if finder_on || data_on {
+                    b.rectangle(
+                        Point::new(ox + x as f32 * cell, oy + y as f32 * cell),
+                        Size::new(cell - 0.5, cell - 0.5),
+                    );
+                }
+            }
+        }
+    });
+    frame.fill(&pattern, Color::from_rgb8(0x14, 0x14, 0x16));
+}
+
+/// Crisp vector Bluetooth symbol centered on `c`.
+fn bluetooth_rune(frame: &mut Frame, c: Point, scale: f32, color: Color) {
+    let p = |x: f32, y: f32| Point::new(c.x + x * scale, c.y + y * scale);
+    let rune = Path::new(|b| {
+        b.move_to(p(-5., -5.));
+        b.line_to(p(5., 5.));
+        b.line_to(p(0., 10.));
+        b.line_to(p(0., -10.));
+        b.line_to(p(5., -5.));
+        b.line_to(p(-5., 5.));
+    });
+    frame.stroke(
+        &rune,
+        Stroke::default()
+            .with_color(color)
+            .with_width(2.2 * scale)
+            .with_line_cap(stroke::LineCap::Round)
+            .with_line_join(stroke::LineJoin::Round),
+    );
+}
+
+/// Spring green circle, self-drawing white check, sparkle burst, and capsule.
+fn done_celebration(frame: &mut Frame, c: Point, t: f32, label: &str, k: Colors) {
+    let grow = spring(span(t, 0., 0.7));
+    let r = 34. * grow;
+    if r > 0.5 {
+        shadow(frame, c, Size::new(2. * r, 2. * r), r, k, grow.min(1.));
+        let fill = gradient::Linear::new(Point::new(c.x, c.y - r), Point::new(c.x, c.y + r))
+            .add_stop(0., lighter(k.success, 0.2))
+            .add_stop(1., darker(k.success, 0.15));
+        frame.fill(&Path::circle(c, r), fill);
+    }
+    let drawn = ease(span(t, 0.35, 0.95));
+    let a = c + Vector::new(-14., 1.);
+    let b = c + Vector::new(-4., 11.);
+    let d = c + Vector::new(15., -10.);
+    let first = (b - a).x.hypot((b - a).y);
+    let second = (d - b).x.hypot((d - b).y);
+    let length = drawn * (first + second);
+    if length > 0. {
+        let check = Path::new(|p| {
+            p.move_to(a);
+            if length <= first {
+                p.line_to(a + (b - a) * (length / first));
+            } else {
+                p.line_to(b);
+                p.line_to(b + (d - b) * ((length - first) / second));
+            }
+        });
+        frame.stroke(
+            &check,
+            Stroke::default()
+                .with_color(Color::WHITE)
+                .with_width(5.)
+                .with_line_cap(stroke::LineCap::Round)
+                .with_line_join(stroke::LineJoin::Round),
+        );
+    }
+    let burst = span(t, 0.8, 1.6);
+    if burst > 0. && burst < 1. {
+        for i in 0..8 {
+            let angle = i as f32 * TAU / 8. + 0.3;
+            let dist = 44. + 22. * ease(burst);
+            let at = c + Vector::new(angle.cos() * dist, angle.sin() * dist);
+            let color = if i % 2 == 0 { k.success } else { k.accent };
+            frame.fill(
+                &Path::circle(at, 3. * (1. - burst)),
+                alpha(color, 1. - burst),
+            );
+        }
+    }
+    capsule(frame, Point::new(c.x, c.y + 58.), label, k.success, k);
+}
+
 impl canvas::Program<Msg> for Story {
     type State = ();
 
@@ -390,7 +564,7 @@ impl canvas::Program<Msg> for Story {
         match self.scene {
             Scene::Vault => {
                 // An 8-second story: lock (0–4 s), then unlock (4–8 s).
-                let t = if self.motion { self.t % 8. } else { 3.6 };
+                let t = self.t % 8.;
                 let left = Point::new(c.x - 130., c.y);
                 let right = Point::new(c.x + 130., c.y);
                 let locking = t < 4.;
@@ -461,7 +635,7 @@ impl canvas::Program<Msg> for Story {
                 );
             }
             Scene::Browser => {
-                let t = if self.motion { self.t % 6. } else { 4.5 };
+                let t = self.t % 6.;
                 let window = Point::new(c.x - 120., c.y);
                 let lock = Point::new(c.x + 130., c.y);
                 browser_window(&mut frame, window, k);
@@ -552,7 +726,7 @@ impl canvas::Program<Msg> for Story {
                 );
             }
             Scene::Working => {
-                let t = if self.motion { self.t } else { 0. };
+                let t = self.t;
                 // iOS activity indicator: 12 rounded spokes, the brightest
                 // one turning.
                 let breathe = 1. + 0.03 * (t * TAU / 2.).sin();
@@ -576,66 +750,360 @@ impl canvas::Program<Msg> for Story {
                 }
             }
             Scene::Done => {
-                // Plays over 1.4 s, then rests; repeats every 4 s.
-                let t = if self.motion { self.t % 4. } else { 2. };
-                let grow = spring(span(t, 0., 0.7));
-                let r = 34. * grow;
-                if r > 0.5 {
-                    shadow(&mut frame, c, Size::new(2. * r, 2. * r), r, k, grow.min(1.));
-                    let fill =
-                        gradient::Linear::new(Point::new(c.x, c.y - r), Point::new(c.x, c.y + r))
-                            .add_stop(0., lighter(k.success, 0.2))
-                            .add_stop(1., darker(k.success, 0.15));
-                    frame.fill(&Path::circle(c, r), fill);
-                }
-                // The check draws itself along its two strokes.
-                let drawn = ease(span(t, 0.35, 0.95));
-                let a = c + Vector::new(-14., 1.);
-                let b = c + Vector::new(-4., 11.);
-                let d = c + Vector::new(15., -10.);
-                let first = (b - a).x.hypot((b - a).y);
-                let second = (d - b).x.hypot((d - b).y);
-                let length = drawn * (first + second);
-                if length > 0. {
-                    let check = Path::new(|p| {
-                        p.move_to(a);
-                        if length <= first {
-                            p.line_to(a + (b - a) * (length / first));
-                        } else {
-                            p.line_to(b);
-                            p.line_to(b + (d - b) * ((length - first) / second));
-                        }
-                    });
-                    frame.stroke(
-                        &check,
-                        Stroke::default()
-                            .with_color(Color::WHITE)
-                            .with_width(5.)
-                            .with_line_cap(stroke::LineCap::Round)
-                            .with_line_join(stroke::LineJoin::Round),
+                done_celebration(&mut frame, c, self.t % 4., "Protected", k);
+            }
+            Scene::PhoneSecurity => {
+                let t = self.t % 6.4;
+                let left = Point::new(c.x - 122., c.y);
+                let right = Point::new(c.x + 122., c.y);
+
+                // Left: sealed phone-key file on this workstation.
+                let (top, bottom) = if k.dark {
+                    (
+                        Color::from_rgb8(0x3a, 0x3a, 0x3e),
+                        Color::from_rgb8(0x2a, 0x2a, 0x2d),
+                    )
+                } else {
+                    (Color::WHITE, Color::from_rgb8(0xf4, 0xf4, 0xf8))
+                };
+                tile(&mut frame, left, Size::new(80., 66.), 12., top, bottom, k);
+                words(
+                    &mut frame,
+                    "phone-key",
+                    left + Vector::new(0., -18.),
+                    9.5,
+                    k.secondary,
+                    iced::Font::MONOSPACE,
+                );
+                for (i, line) in ["9f2c..e81b", "44a0..7c3d", "AES-256"].iter().enumerate() {
+                    words(
+                        &mut frame,
+                        line,
+                        left + Vector::new(0., -3. + i as f32 * 11.),
+                        9.,
+                        k.accent,
+                        iced::Font::MONOSPACE,
                     );
                 }
-                // A small burst of sparkles as it completes.
-                let burst = span(t, 0.8, 1.6);
-                if burst > 0. && burst < 1. {
-                    for i in 0..8 {
-                        let angle = i as f32 * TAU / 8. + 0.3;
-                        let dist = 44. + 22. * ease(burst);
-                        let at = c + Vector::new(angle.cos() * dist, angle.sin() * dist);
-                        let color = if i % 2 == 0 { k.success } else { k.accent };
-                        frame.fill(
-                            &Path::circle(at, 3. * (1. - burst)),
-                            alpha(color, 1. - burst),
-                        );
-                    }
+
+                // Center: BeauCold padlock that springs open when the key lands.
+                let open = if t < 3.3 {
+                    0.
+                } else if t < 5.4 {
+                    spring(span(t, 3.3, 4.1))
+                } else {
+                    1. - ease(span(t, 5.4, 6.2))
+                };
+                let unlocked = open > 0.55;
+                ripple(&mut frame, c, (t - 3.35) / 0.85, k.success);
+                let lock_color = mix(k.accent, k.success, open.clamp(0., 1.));
+                padlock(&mut frame, c, 0.96, open, lock_color, k);
+
+                // Right: iOS phone tile approving with passkey.
+                let approved = (1.5..5.5).contains(&t);
+                phone_device(
+                    &mut frame,
+                    right,
+                    0.94,
+                    if approved { k.success } else { k.accent },
+                    approved,
+                    k,
+                );
+
+                // Arcing PRF key chip from phone -> padlock.
+                let fly = span(t, 1.75, 3.35);
+                if fly > 0. && fly < 1. {
+                    let e = ease(fly);
+                    let x = (right.x - 26.) + (c.x - (right.x - 26.)) * e;
+                    let y = c.y - (fly * PI).sin() * 34.;
+                    let fade = span(fly, 0., 0.15) * (1. - span(fly, 0.82, 1.));
+                    let chip = Point::new(x, y);
+                    let chip_size = Size::new(66., 22.);
+                    shadow(&mut frame, chip, chip_size, 11., k, 0.5 * fade);
+                    frame.fill(&rounded(chip, chip_size, 11.), alpha(k.accent, fade));
+                    glyph(
+                        &mut frame,
+                        Icon::Key,
+                        chip + Vector::new(-21., 0.),
+                        11.,
+                        alpha(Color::WHITE, fade),
+                    );
+                    words(
+                        &mut frame,
+                        "PRF key",
+                        chip + Vector::new(7., 0.5),
+                        10.5,
+                        alpha(Color::WHITE, fade),
+                        iced::Font::DEFAULT,
+                    );
                 }
+
+                let label = if t < 1.5 {
+                    "Sealed on PC · unreadable alone"
+                } else if t < 3.35 {
+                    "Approved on phone -> 256-bit key"
+                } else {
+                    "Decrypted once in memory & wiped"
+                };
                 capsule(
                     &mut frame,
                     Point::new(c.x, c.y + 58.),
-                    "Protected",
+                    label,
+                    if unlocked { k.success } else { k.accent },
+                    k,
+                );
+            }
+            Scene::PhoneConnect => {
+                let t = self.t % 6.;
+                let pc = Point::new(c.x - 122., c.y);
+                let phone = Point::new(c.x + 122., c.y);
+
+                mini_qr_card(&mut frame, pc, k);
+                phone_device(
+                    &mut frame,
+                    phone,
+                    0.94,
+                    if t > 2. { k.success } else { k.accent },
+                    t > 3.8,
+                    k,
+                );
+
+                // Phase 1: camera scan cone.
+                if t < 2.1 {
+                    let a = (span(t, 0., 2.1) * PI).sin() * 0.22;
+                    let cone = Path::new(|b| {
+                        b.move_to(Point::new(phone.x - 24., c.y - 8.));
+                        b.line_to(Point::new(pc.x + 26., c.y - 24.));
+                        b.line_to(Point::new(pc.x + 26., c.y + 24.));
+                        b.line_to(Point::new(phone.x - 24., c.y + 8.));
+                        b.close();
+                    });
+                    frame.fill(&cone, alpha(k.accent, a));
+                }
+
+                // Phase 2: Bluetooth proximity waves + E2EE tunnel badge.
+                if t >= 1.5 {
+                    for i in 0..3 {
+                        let wv = ((t - 1.5) * 0.9 - i as f32 * 0.3).rem_euclid(1.);
+                        let wx = phone.x - 32. - wv * (phone.x - pc.x - 70.);
+                        let wave = Path::new(|b| {
+                            b.arc(Arc {
+                                center: Point::new(wx + 8., c.y),
+                                radius: 9. + i as f32 * 3.,
+                                start_angle: Radians(PI - 0.6),
+                                end_angle: Radians(PI + 0.6),
+                            });
+                        });
+                        frame.stroke(
+                            &wave,
+                            Stroke::default()
+                                .with_color(alpha(k.accent, (wv * PI).sin() * 0.72))
+                                .with_width(2.)
+                                .with_line_cap(stroke::LineCap::Round),
+                        );
+                    }
+                    let pop = spring(span(t, 1.8, 2.6)).clamp(0., 1.15);
+                    if pop > 0.08 {
+                        let secured = t > 3.8;
+                        let badge_size = Size::new(92. * pop, 28. * pop);
+                        let (top, bottom) = if k.dark {
+                            (
+                                Color::from_rgb8(0x36, 0x36, 0x3a),
+                                Color::from_rgb8(0x28, 0x28, 0x2c),
+                            )
+                        } else {
+                            (Color::WHITE, Color::from_rgb8(0xf2, 0xf2, 0xf7))
+                        };
+                        tile(&mut frame, c, badge_size, 14. * pop, top, bottom, k);
+                        let col = if secured { k.success } else { k.accent };
+                        glyph(
+                            &mut frame,
+                            if secured {
+                                Icon::ShieldLock
+                            } else {
+                                Icon::Radar
+                            },
+                            c + Vector::new(-31. * pop, 0.),
+                            12. * pop,
+                            col,
+                        );
+                        words(
+                            &mut frame,
+                            if secured { "E2EE Tunnel" } else { "Nearby OK" },
+                            c + Vector::new(7. * pop, 0.5),
+                            10.5 * pop,
+                            col,
+                            iced::Font::DEFAULT,
+                        );
+                    }
+                }
+
+                let label = if t < 1.8 {
+                    "1. Camera scans QR"
+                } else if t < 3.8 {
+                    "2. Bluetooth checks proximity"
+                } else {
+                    "3. End-to-end encrypted tunnel"
+                };
+                capsule(
+                    &mut frame,
+                    Point::new(c.x, c.y + 58.),
+                    label,
+                    if t > 3.8 { k.success } else { k.accent },
+                    k,
+                );
+            }
+            Scene::PhonePassword => {
+                let t = self.t % 4.5;
+                let dots = (span(t, 0.2, 1.8) * 9.) as usize;
+                let checked = t > 2.;
+                let field_c = Point::new(c.x - 62., c.y);
+                let lock_c = Point::new(c.x + 84., c.y);
+
+                let (top, bottom) = if k.dark {
+                    (
+                        Color::from_rgb8(0x38, 0x38, 0x3c),
+                        Color::from_rgb8(0x2a, 0x2a, 0x2d),
+                    )
+                } else {
+                    (Color::WHITE, Color::from_rgb8(0xf4, 0xf4, 0xf8))
+                };
+                tile(
+                    &mut frame,
+                    field_c,
+                    Size::new(142., 42.),
+                    12.,
+                    top,
+                    bottom,
+                    k,
+                );
+                for i in 0..8 {
+                    let filled = i < dots;
+                    let col = if filled {
+                        if checked {
+                            k.success
+                        } else {
+                            k.accent
+                        }
+                    } else {
+                        alpha(k.secondary, 0.28)
+                    };
+                    frame.fill(
+                        &Path::circle(Point::new(field_c.x - 49. + i as f32 * 14., c.y), 3.8),
+                        col,
+                    );
+                }
+
+                // Dashed link between field and padlock.
+                let link_col = if checked { k.success } else { k.separator };
+                for i in 0..5 {
+                    let x0 = field_c.x + 76. + i as f32 * 11.;
+                    let dash = Path::new(|b| {
+                        b.move_to(Point::new(x0, c.y));
+                        b.line_to(Point::new(x0 + 6., c.y));
+                    });
+                    frame.stroke(
+                        &dash,
+                        Stroke::default()
+                            .with_color(link_col)
+                            .with_width(2.)
+                            .with_line_cap(stroke::LineCap::Round),
+                    );
+                }
+
+                let bounce = if checked {
+                    (span(t, 2., 2.5) * PI).sin() * 4.
+                } else {
+                    0.
+                };
+                padlock(
+                    &mut frame,
+                    lock_c + Vector::new(0., -bounce),
+                    0.94,
+                    0.,
+                    if checked { k.success } else { k.accent },
+                    k,
+                );
+                capsule(
+                    &mut frame,
+                    Point::new(c.x, c.y + 58.),
+                    if checked {
+                        "Verified against your folders"
+                    } else {
+                        "Checking folder password…"
+                    },
+                    if checked { k.success } else { k.accent },
+                    k,
+                );
+            }
+            Scene::PhoneConnecting => {
+                let t = self.t;
+                for i in 0..3 {
+                    let p = (t * 0.65 + i as f32 / 3.).fract();
+                    frame.stroke(
+                        &Path::circle(c, 18. + p * 44.),
+                        Stroke::default()
+                            .with_color(alpha(k.accent, (1. - p) * 0.55))
+                            .with_width(2.),
+                    );
+                }
+                let r = 24.;
+                shadow(&mut frame, c, Size::new(r * 2., r * 2.), r, k, 0.8);
+                let fill =
+                    gradient::Linear::new(Point::new(c.x, c.y - r), Point::new(c.x, c.y + r))
+                        .add_stop(0., lighter(k.accent, 0.2))
+                        .add_stop(1., darker(k.accent, 0.15));
+                frame.fill(&Path::circle(c, r), fill);
+                bluetooth_rune(&mut frame, c, 1.05, Color::WHITE);
+                capsule(
+                    &mut frame,
+                    Point::new(c.x, c.y + 58.),
+                    "Bluetooth nearby",
+                    k.accent,
+                    k,
+                );
+            }
+            Scene::PhoneApprove => {
+                let t = self.t;
+                let r = 48.;
+                frame.stroke(
+                    &Path::circle(c, r),
+                    Stroke::default().with_color(k.separator).with_width(3.5),
+                );
+                let head = t * TAU / 1.8;
+                let span_arc = PI * 1.25;
+                let steps = 28;
+                for i in 0..steps {
+                    let p = (i + 1) as f32 / steps as f32;
+                    let from = head - span_arc + span_arc * i as f32 / steps as f32;
+                    let to = from + span_arc / steps as f32 + 0.03;
+                    let seg = Path::new(|b| {
+                        b.arc(Arc {
+                            center: c,
+                            radius: r,
+                            start_angle: Radians(from),
+                            end_angle: Radians(to),
+                        });
+                    });
+                    frame.stroke(
+                        &seg,
+                        Stroke::default()
+                            .with_color(alpha(k.success, p * p))
+                            .with_width(4.5),
+                    );
+                }
+                let pulse = 0.94 + 0.045 * (t * 4.2).sin();
+                phone_device(&mut frame, c, pulse, k.success, (t % 2.4) > 1.2, k);
+                capsule(
+                    &mut frame,
+                    Point::new(c.x, c.y + 58.),
+                    "Approve on your phone",
                     k.success,
                     k,
                 );
+            }
+            Scene::PhoneDone => {
+                done_celebration(&mut frame, c, self.t % 4., "Phone passkey ready", k);
             }
         }
         vec![frame.into_geometry()]

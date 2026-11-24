@@ -10,10 +10,10 @@ Every push to `main` automatically builds, tests, signs, and publishes a new rel
 
 Before pushing a release to `main`:
 
-1. **Bump the version** in `Cargo.toml` (e.g. `0.4.6-alpha`) and refresh `Cargo.lock` if dependencies changed (`cargo check`).
+1. **Bump the version** in `Cargo.toml` (e.g. `0.6.2-alpha`) and refresh `Cargo.lock` if dependencies changed (`cargo check`).
 2. **Write the changelog** in `release/notes.txt` (see [Writing "What's new"](#2-writing-whats-new-releasenotestxt)).
 3. **Add, update, or remove the banner** at `release/banner.png` (see [Update Popup Banners](#3-update-popup-banners-releasebannerpng)).
-4. **Format & test locally**:
+4. **Format & test locally** (Rust 1.88 or newer; CI uses the latest stable, and also needs `libdbus-1-dev` and `libudev-dev` for phone unlock):
    ```bash
    cargo fmt --check
    cargo test --locked
@@ -22,7 +22,7 @@ Before pushing a release to `main`:
 5. **Commit and push to `main`**:
    ```bash
    git add Cargo.toml Cargo.lock release/ ...
-   git commit -m "BeauCold 0.4.6-alpha: short summary"
+   git commit -m "BeauCold 0.6.2-alpha: short summary"
    git push origin main
    ```
 
@@ -50,10 +50,9 @@ Put user-facing release highlights in **`release/notes.txt`**. The same file pow
 
 ### Example `release/notes.txt`
 ```text
-# BeauCold 0.4.6-alpha
-- Instant Quit: exiting no longer waits on background session watchers
-- Redesigned update popup with full-bleed hero banner and signed release notes
-- Improved camera and microphone alerts
+# BeauCold 0.6.1-alpha
+- Browser encryption: protect your browser's passwords, history and cookies, set up in a few guided steps
+- Detectors were optimized: faster and lighter monitoring
 ```
 
 ### Automatic fallback (when `release/notes.txt` is empty or commented out)
@@ -74,6 +73,9 @@ Place **one** image file in `release/`:
 - `release/banner.webp`
 
 > Only keep **one** banner file in `release/` at a time. CI fails fast if multiple `release/banner.*` files exist so the wrong image is never shipped accidentally.
+
+### Making the banner
+Banners so far follow one style: the indigo background with the ring and orbit from the app icon, the icon on the right, and on the left "BEAUCOLD · BY PRAXIS CLUB", the version in large type, a yellow underline, and two short lines about the release. Keep the text to what users notice; never describe how the logs are protected.
 
 ### Image guidelines
 - **Recommended size:** **`880 × 252` px** (exact 2× HiDPI aspect ratio `3.49 : 1` for sharp rendering on scaled displays).
@@ -163,7 +165,8 @@ openssl pkey -in beaucold-update.pem -pubout -outform DER | tail -c 32 | od -An 
   BEAUCOLD_DIST=./dist BEAUCOLD_TEST_KEY=<64-hex-public-key> \
     cargo test --lib accepts_publish_workflow_output -- --ignored --nocapture
   ```
-- **Note on local builds:** Builds compiled without `SCREENGUARD_BUILD` and `BEAUCOLD_UPDATE_KEY` refuse to self-update on purpose, so a published release never overwrites your development build.
+- **Note on local builds:** Builds compiled without `SCREENGUARD_BUILD` (the build number) and `BEAUCOLD_UPDATE_KEY` (the public key) refuse to self-update on purpose, so a published release never overwrites your development build.
+- **Live tests** (real gocryptfs mounts, a throwaway keyring): see the `#[ignore]` reasons in `tests/m1_vault.rs`. The keyring tests refuse to run in your normal desktop session; run them inside `dbus-run-session` with a fresh `gnome-keyring-daemon --unlock` and `SCREENGUARD_TEST_KEYRING_HOME` set to the same folder as `HOME`.
 
 ---
 
@@ -173,3 +176,14 @@ Because releases are strictly ordered by monotonically increasing GitHub Actions
 
 - **Recommended rollback:** Revert the bad commit(s) on `main`, update `release/notes.txt`, and push to `main`. CI publishes a newer build number signed with the same key, so users who already updated receive the fix automatically.
 - **Emergency stop (before users update):** In Cloudflare R2, overwrite `latest.txt` with the previous good `<build> <commit> <version>` line (with `Cache-Control: no-store`). Users still on older builds will stop seeing the bad release immediately. *(Note: users who already upgraded to the higher build number will only move forward once a higher build number is published via `main`.)*
+
+---
+
+## 8. Moving to a New Repository
+
+Installed copies don't know or care which GitHub repository built them: they trust the **signing key** and read **`latest.txt` from R2**. Moving the code to a new or re-created repository keeps everyone updating, as long as these carry over:
+
+1. **The same signing key.** Set `BEAUCOLD_UPDATE_SIGNING_KEY` (secret) and `BEAUCOLD_UPDATE_PUBLIC_KEY` (variable) to the *same* values as before, from your offline backup of `beaucold-update.pem`. A new key means every installed copy refuses every future update.
+2. **The same R2 bucket.** Set `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT` and `R2_BUCKET` again. Old builds stay in the bucket under `builds/<commit>/`; delete the ones you no longer want served.
+3. **Build numbers that keep going up.** ⚠️ The build number is the GitHub Actions `run_number`, and **a new repository starts again at 1**. Installed copies only accept a build number higher than their own, so they would ignore every release until the new repository's runs pass the last old build (the last one published here was **build 31** or higher; check `latest.txt` in R2). Before the first push to the new repository, add a fixed offset to the build number in `publish.yml` so the first new build is already higher.
+4. **Links.** Update the badge and clone URLs in `README.md` if the repository's owner or name changes.

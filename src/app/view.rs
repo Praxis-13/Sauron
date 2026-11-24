@@ -2,7 +2,10 @@
 //!
 //! Animations are pure functions of time: each frame reads `App::clock` (or an
 //! event's own timestamp) and derives sizes, colors and offsets from it.
-use super::{halo, story, App, FaceCheck, FeedItem, Guide, Modal, Msg, Setup, Switch};
+use super::{
+    halo, qr, story, App, FaceCheck, FeedItem, Guide, Modal, Msg, PhoneFill, PhoneRun, PhoneStep,
+    Setup, Switch,
+};
 use crate::{
     icons::{icon, Icon},
     layers::Layers,
@@ -223,10 +226,6 @@ impl App {
         self.clock.elapsed().as_secs_f32()
     }
 
-    fn motion(&self) -> bool {
-        !self.c.reduce_motion
-    }
-
     pub(super) fn render(&self) -> El<'_> {
         let k = self.k();
         let (title, page) = match self.tab {
@@ -234,11 +233,7 @@ impl App {
             Tab::Vault => ("Vault", self.vault(k)),
             Tab::Settings => ("Settings", self.settings(k)),
         };
-        let slide = if self.motion() {
-            (1. - ease_out(since(self.tab_changed, 0.22))) * 10.
-        } else {
-            0.
-        };
+        let slide = (1. - ease_out(since(self.tab_changed, 0.22))) * 10.;
         let page =
             scrollable(
                 container(page)
@@ -458,7 +453,7 @@ impl App {
     fn orb(&self, k: Colors, color: Color, glyph: Icon, hot: bool) -> El<'_> {
         const FRAME: f32 = 96.;
         let t = self.t();
-        let breathe = if self.motion() && self.active() {
+        let breathe = if self.active() {
             let period = if hot { 0.8 } else { 4. };
             1. + 0.06 * (t / period * std::f32::consts::TAU).sin()
         } else {
@@ -471,7 +466,7 @@ impl App {
             icon(glyph, 22).style(color).into(),
             boxed(k.tint(color), color, 2., size / 2.),
         );
-        if !self.motion() || !self.active() {
+        if !self.active() {
             return core;
         }
         // Two sonar rings, half a cycle apart, growing and fading out.
@@ -645,7 +640,11 @@ impl App {
                 Detector::Ssh,
                 Icon::Terminal,
                 "SSH",
-                "Port 22".into(),
+                if self.c.allow_github_ssh {
+                    "Port 22 · GitHub allowed".into()
+                } else {
+                    "Port 22".into()
+                },
                 Some((self.c.watch_ssh, Switch::Ssh)),
                 tcp_down,
             ),
@@ -775,7 +774,7 @@ impl App {
             .style(boxed(bg, edge, 1.5, 10.));
         // Shake briefly when this detector raises an alert.
         let x = match flash {
-            Some(e) if self.motion() && e < 0.8 => (e * 45.).sin() * 3. * (1. - e / 0.8),
+            Some(e) if e < 0.8 => (e * 45.).sin() * 3. * (1. - e / 0.8),
             _ => 0.,
         };
         container(card)
@@ -832,11 +831,7 @@ impl App {
     }
 
     fn feed_row<'a>(&self, k: Colors, item: &'a FeedItem) -> El<'a> {
-        let e = if self.motion() {
-            ease_out(since(item.born, 0.35))
-        } else {
-            1.
-        };
+        let e = ease_out(since(item.born, 0.35));
         let color = if item.alert { k.danger } else { k.text };
         let r = row![
             mono(&item.time, alpha(k.secondary, e)),
@@ -1119,7 +1114,7 @@ impl App {
                 column![
                     strong("gocryptfs is not installed", 13, k.text),
                     label(
-                        "Encrypted folders need gocryptfs. Install it here (Ubuntu/Debian) or with your package manager.",
+                        "Encrypted folders need gocryptfs. Install the verified official release here, or use your package manager.",
                         12,
                         k.secondary,
                     ),
@@ -1258,15 +1253,6 @@ impl App {
 
     /// An indeterminate bar while a lock or unlock is running.
     fn working_bar(&self, k: Colors) -> El<'_> {
-        if !self.motion() {
-            return progress_bar(0.0..=1.0, 1.)
-                .height(4)
-                .style(theme::ProgressBar::Custom(Box::new(BarPaint(
-                    k.separator,
-                    alpha(k.accent, 0.6),
-                ))))
-                .into();
-        }
         let p = (self.t() / 1.3).fract();
         let lead = (ease_out(p) * 75.) as u16 + 1;
         let tail = 100u16.saturating_sub(lead + 24).max(1);
@@ -1322,6 +1308,14 @@ impl App {
                     Some("Open a dialog for each new sign of being watched.".into()),
                     switch(k, self.c.auto_alert_modal, 18, |v| {
                         Msg::Toggle(Switch::Alerts, v)
+                    }),
+                ),
+                setting(
+                    k,
+                    "Allow GitHub SSH",
+                    Some("Ignore outgoing port 22 to GitHub (git push/pull).".into()),
+                    switch(k, self.c.allow_github_ssh, 18, |v| {
+                        Msg::Toggle(Switch::GitHubSsh, v)
                     }),
                 ),
                 setting(
@@ -1436,10 +1430,9 @@ impl App {
         } else {
             "Not installed. Encrypted folders need it.".into()
         };
-        let encryption =
-            group(
-                k,
-                vec![
+        let encryption = group(
+            k,
+            vec![
                 setting(k, "gocryptfs", Some(helper_sub), helper_controls),
                 setting(
                     k,
@@ -1453,13 +1446,44 @@ impl App {
                         k,
                         Btn::Push,
                         Some(Icon::FaceId),
-                        if self.face_enrolled { "Manage…" } else { "Set up…" },
+                        if self.face_enrolled {
+                            "Manage…"
+                        } else {
+                            "Set up…"
+                        },
                         (!self.busy).then_some(if self.face_enrolled {
                             Msg::FaceSettings
                         } else {
                             Msg::FaceSetup
                         }),
                     )
+                    .into(),
+                ),
+                setting(
+                    k,
+                    "Phone unlock",
+                    Some(if self.phone_enrolled {
+                        "On: approve on your phone instead of typing your password".into()
+                    } else {
+                        "Use your phone as a security key".into()
+                    }),
+                    if self.phone_enrolled {
+                        btn(
+                            k,
+                            Btn::Push,
+                            Some(Icon::Key),
+                            "Turn off…",
+                            (!self.busy).then_some(Msg::PhoneRemove),
+                        )
+                    } else {
+                        btn(
+                            k,
+                            Btn::Push,
+                            Some(Icon::Key),
+                            "Set up…",
+                            (!self.busy).then_some(Msg::PhoneSetup),
+                        )
+                    }
                     .into(),
                 ),
                 setting(
@@ -1508,7 +1532,7 @@ impl App {
                     .into(),
                 ),
             ],
-            );
+        );
 
         let appearance = segmented(
             k,
@@ -1539,14 +1563,6 @@ impl App {
             k,
             vec![
                 setting(k, "Appearance", None, appearance),
-                setting(
-                    k,
-                    "Reduce motion",
-                    Some("Turn animations off.".into()),
-                    switch(k, self.c.reduce_motion, 18, |v| {
-                        Msg::Toggle(Switch::Motion, v)
-                    }),
-                ),
                 setting(
                     k,
                     "Software update",
@@ -1594,19 +1610,23 @@ impl App {
         let alert = Self::is_alert(Some(m));
         let update = matches!(m, Modal::Update);
         let log = matches!(m, Modal::DetailedLog | Modal::BrowserSetup(_));
-        let body = match m {
-            Modal::Threat(..)
-            | Modal::Session(_)
-            | Modal::Foreign(_)
-            | Modal::Program(_)
-            | Modal::Screenshot(_)
-            | Modal::Device(..)
-            | Modal::Recording(_) => {
-                let (title, detail) = self.alert_text(m).unwrap_or_default();
-                self.alert_body(k, &title, detail, Self::alert_button(m))
-            }
-            Modal::Update => self.update_sheet(k),
-            _ => self.form(k, m),
+        let phone_sheet = matches!(m, Modal::PhoneSetup(_));
+        let body = match (&self.phone, m) {
+            (Some(run), _) => self.phone_panel(k, run),
+            (None, m) => match m {
+                Modal::Threat(..)
+                | Modal::Session(_)
+                | Modal::Foreign(_)
+                | Modal::Program(_)
+                | Modal::Screenshot(_)
+                | Modal::Device(..)
+                | Modal::Recording(_) => {
+                    let (title, detail) = self.alert_text(m).unwrap_or_default();
+                    self.alert_body(k, &title, detail, Self::alert_button(m))
+                }
+                Modal::Update => self.update_sheet(k),
+                _ => self.form(k, m),
+            },
         };
         let width = if alert {
             320
@@ -1614,6 +1634,8 @@ impl App {
             440
         } else if log {
             580
+        } else if phone_sheet {
+            500
         } else {
             460
         };
@@ -1635,13 +1657,9 @@ impl App {
                     k.separator
                 },
                 if alert { 1.5 } else { 0.5 },
-                12.,
+                if phone_sheet { 18. } else { 12. },
             ));
-        let e = if self.motion() {
-            ease_out(since(self.opened, 0.22))
-        } else {
-            1.
-        };
+        let e = ease_out(since(self.opened, 0.22));
         container(panel)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1708,7 +1726,6 @@ impl App {
                     scene,
                     t: self.t(),
                     k,
-                    motion: self.motion(),
                 })
                 .width(Length::Fill)
                 .height(story::HEIGHT),
@@ -2273,7 +2290,6 @@ impl App {
                     t: self.t(),
                     since: self.opened.elapsed().as_secs_f32(),
                     k,
-                    motion: self.motion(),
                 })
                 .width(halo::SIZE)
                 .height(halo::SIZE);
@@ -2307,7 +2323,6 @@ impl App {
             t: self.t(),
             since: since.elapsed().as_secs_f32(),
             k,
-            motion: self.motion(),
         })
         .width(halo::SIZE)
         .height(halo::SIZE);
@@ -2445,11 +2460,338 @@ impl App {
         msg: fn(String) -> Msg,
     ) -> El<'a> {
         let input = field(k, placeholder, value).secure(true).padding([7, 9]);
-        if self.busy {
+        let input: El<'a> = if self.busy {
             input
         } else {
             input.on_input(msg).on_submit(Msg::Confirm)
         }
+        .into();
+        // Fields asking for the password you already have can be filled by
+        // the phone (never a new or confirmed one, nor while pairing).
+        let fill = match placeholder {
+            "Folder password" | "Current folder password" | "Password" => Some(PhoneFill::Pass),
+            "Current password" => Some(PhoneFill::Current),
+            _ => None,
+        };
+        let pairing = matches!(self.modal, Some(Modal::PhoneSetup(_)));
+        match fill {
+            Some(fill) if self.phone_enrolled && self.has_encrypted_folders() && !pairing => row![
+                container(input).width(Length::Fill),
+                btn(
+                    k,
+                    Btn::Push,
+                    Some(Icon::Key),
+                    "Use phone",
+                    (!self.busy).then_some(Msg::PhoneUse(fill)),
+                ),
+            ]
+            .spacing(6)
+            .align_items(Alignment::Center)
+            .into(),
+            _ => input,
+        }
+    }
+
+    /// iOS-style header + 5-segment progress track for the phone passkey menu.
+    fn phone_header<'a>(&self, k: Colors, title_text: &str, step_index: Option<usize>) -> El<'a> {
+        let badge = container(icon(Icon::Key, 14).style(k.accent))
+            .width(26)
+            .height(26)
+            .center_x()
+            .center_y()
+            .style(fill(k.tint(k.accent), 7.));
+        let mut head = row![badge, strong(title_text, 16, k.text), fill_w()]
+            .spacing(8)
+            .align_items(Alignment::Center);
+        if let Some(idx) = step_index {
+            head = head.push(label(format!("Step {} of 5", idx + 1), 12, k.tertiary));
+        }
+        let mut col = Column::new().spacing(10).push(head);
+        if let Some(idx) = step_index {
+            let mut segs = Row::new().spacing(6);
+            for i in 0..5 {
+                let color = if i < idx {
+                    k.success
+                } else if i == idx {
+                    if idx == 4 {
+                        k.success
+                    } else {
+                        k.accent
+                    }
+                } else {
+                    k.separator
+                };
+                segs = segs.push(
+                    container(Space::new(Length::Fill, 4))
+                        .width(Length::FillPortion(1))
+                        .style(fill(color, 2.)),
+                );
+            }
+            col = col.push(segs);
+        }
+        col.into()
+    }
+
+    /// Soft iOS tinted squircle icon badge + bold title + explanation line.
+    fn phone_fact<'a>(
+        &self,
+        k: Colors,
+        glyph: Icon,
+        color: Color,
+        heading: &str,
+        text: &str,
+    ) -> El<'a> {
+        let badge = container(icon(glyph, 16).style(color))
+            .width(30)
+            .height(30)
+            .center_x()
+            .center_y()
+            .style(fill(k.tint(color), 8.));
+        row![
+            badge,
+            column![strong(heading, 13, k.text), label(text, 12, k.secondary)]
+                .spacing(2)
+                .width(Length::Fill),
+        ]
+        .spacing(10)
+        .align_items(Alignment::Start)
+        .into()
+    }
+
+    /// Framed iOS story stage for phone passkey scenes.
+    fn phone_stage<'a>(&self, k: Colors, scene: story::Scene) -> El<'a> {
+        container(
+            iced::widget::canvas(story::Story {
+                scene,
+                t: self.t(),
+                k,
+            })
+            .width(Length::Fill)
+            .height(story::HEIGHT),
+        )
+        .style(boxed(k.window, k.separator, 0.5, 14.))
+        .into()
+    }
+
+    /// Guided iOS-style Phone Passkey Unlock menu: explains how the passkey
+    /// protects the folder password and connects over QR + Bluetooth before
+    /// verifying the password and pairing the phone.
+    fn phone_setup(&self, k: Colors, step: PhoneStep) -> El<'_> {
+        let idle = !self.busy;
+        let idx = match step {
+            PhoneStep::Security => 0,
+            PhoneStep::HowItWorks => 1,
+            PhoneStep::Password => 2,
+            PhoneStep::Done => 4,
+        };
+        let mut body =
+            Column::new()
+                .spacing(12)
+                .push(self.phone_header(k, "Phone Passkey Unlock", Some(idx)));
+
+        match step {
+            PhoneStep::Security => {
+                body = body
+                    .push(self.phone_stage(k, story::Scene::PhoneSecurity))
+                    .push(self.phone_fact(
+                        k,
+                        Icon::ShieldLock,
+                        k.accent,
+                        "Nothing usable stays on this computer",
+                        "Your folder password is sealed with AES-256-GCM under a key only your phone produces, so nothing on this computer can open your folders without it.",
+                    ))
+                    .push(self.phone_fact(
+                        k,
+                        Icon::Verified,
+                        k.success,
+                        "Requires your fingerprint, face or screen lock",
+                        "Your phone saves a BeauCold passkey and releases its secret only after you approve on the phone itself.",
+                    ))
+                    .push(self.phone_fact(
+                        k,
+                        Icon::Key,
+                        k.warning,
+                        "Your folder password always keeps working",
+                        "Works with recent Android phones and iPhones with iOS 18 or later. Changing your folder password resets phone unlock until you pair again.",
+                    ))
+                    .push(self.buttons(
+                        k,
+                        ("Cancel", Msg::Close),
+                        ("Continue", Btn::Primary, Msg::PhoneStepNext),
+                    ));
+            }
+            PhoneStep::HowItWorks => {
+                body = body
+                    .push(self.phone_stage(k, story::Scene::PhoneConnect))
+                    .push(self.phone_fact(
+                        k,
+                        Icon::Desktop,
+                        k.accent,
+                        "1. Scan the QR code with your camera",
+                        "Point your phone's camera at the code BeauCold shows and tap the passkey prompt.",
+                    ))
+                    .push(self.phone_fact(
+                        k,
+                        Icon::Radar,
+                        k.success,
+                        "2. Bluetooth checks your phone is nearby",
+                        "Keep Bluetooth on and stay near this computer: they confirm physical proximity, then talk over an end-to-end encrypted tunnel.",
+                    ))
+                    .push(self.phone_fact(
+                        k,
+                        Icon::Headset,
+                        k.warning,
+                        "Tip: Bluetooth headphones",
+                        "Music playing on Bluetooth headphones connected to this computer keeps its Bluetooth busy, so it barely hears your phone. Pause or disconnect them if connecting feels slow.",
+                    ))
+                    .push(self.buttons(
+                        k,
+                        ("Back", Msg::PhoneStepBack),
+                        ("Continue", Btn::Primary, Msg::PhoneStepNext),
+                    ));
+            }
+            PhoneStep::Password => {
+                body = body.push(self.phone_stage(k, story::Scene::PhonePassword));
+                if !self.has_encrypted_folders() {
+                    body = body
+                        .push(self.phone_fact(
+                            k,
+                            Icon::AlertTriangle,
+                            k.warning,
+                            "Set up encrypted folders first",
+                            "Phone unlock opens your encrypted folders, and none are set up yet. Encrypt a folder in the Vault tab, then come back here.",
+                        ))
+                        .push(
+                            row![
+                                fill_w(),
+                                btn(k, Btn::Push, None, "Back", idle.then_some(Msg::PhoneStepBack)),
+                                btn(k, Btn::Primary, None, "Close", idle.then_some(Msg::Close)),
+                            ]
+                            .spacing(8),
+                        );
+                } else {
+                    body = body
+                        .push(label(
+                            "Enter your current folder password. BeauCold checks it against every encrypted folder, then seals it with the key your phone gives back.",
+                            12,
+                            k.secondary,
+                        ))
+                        .push(self.secret(k, "Current folder password", &self.pass, Msg::Pass));
+                    if !self.error.is_empty() {
+                        body = body.push(label(&self.error, 12, k.danger));
+                    }
+                    body = body.push(self.buttons(
+                        k,
+                        ("Back", Msg::PhoneStepBack),
+                        (
+                            if self.busy { "Saving…" } else { "Pair phone" },
+                            Btn::Primary,
+                            Msg::Confirm,
+                        ),
+                    ));
+                }
+            }
+            PhoneStep::Done => {
+                body = body
+                    .push(self.phone_stage(k, story::Scene::PhoneDone))
+                    .push(self.phone_fact(
+                        k,
+                        Icon::Key,
+                        k.success,
+                        "Tap \"Use phone\" on any password prompt",
+                        "Unlocking folders, opening protected browsers, or changing settings now offers a Use phone button next to the password field.",
+                    ))
+                    .push(self.phone_fact(
+                        k,
+                        Icon::ShieldLock,
+                        k.accent,
+                        "Saved as \"BeauCold\" on your phone",
+                        "If you ever turn phone unlock off in Settings, delete the BeauCold passkey from your phone's passwords too.",
+                    ))
+                    .push(
+                        row![
+                            fill_w(),
+                            btn(k, Btn::Primary, None, "Done", Some(Msg::Close)),
+                        ]
+                        .spacing(8),
+                    );
+            }
+        }
+        body.into()
+    }
+
+    /// Waiting for the phone: animated QR viewfinder while scanning, then
+    /// Bluetooth proximity radar and phone approval ring as the handshake moves on.
+    fn phone_panel<'a>(&self, k: Colors, run: &PhoneRun) -> El<'a> {
+        use beaucold::phone::Stage;
+        let in_setup = matches!(self.modal, Some(Modal::PhoneSetup(_)));
+        let header = if in_setup {
+            self.phone_header(k, "Phone Passkey Unlock", Some(3))
+        } else {
+            self.phone_header(k, "Use your phone", None)
+        };
+        let stage: El<'a> = match run.stage {
+            Stage::Qr => match &run.qr {
+                Some((width, modules)) => container(
+                    iced::widget::canvas(qr::Qr {
+                        width: *width,
+                        modules: modules.clone(),
+                        t: self.t(),
+                        k,
+                    })
+                    .width(236)
+                    .height(236),
+                )
+                .width(Length::Fill)
+                .padding([8, 0])
+                .center_x()
+                .style(boxed(k.window, k.separator, 0.5, 14.))
+                .into(),
+                None => self.phone_stage(k, story::Scene::PhoneConnecting),
+            },
+            Stage::Preparing | Stage::Connecting => {
+                self.phone_stage(k, story::Scene::PhoneConnecting)
+            }
+            Stage::Approve => self.phone_stage(k, story::Scene::PhoneApprove),
+            Stage::Error => container(
+                column![
+                    icon(Icon::AlertTriangle, 32).style(k.danger),
+                    strong("Couldn't reach your phone", 14, k.text),
+                ]
+                .spacing(8)
+                .align_items(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(story::HEIGHT)
+            .center_x()
+            .center_y()
+            .style(boxed(k.window, k.separator, 0.5, 14.))
+            .into(),
+        };
+        let status_card = container(
+            column![
+                strong(&run.status, 13, k.text),
+                label(
+                    "Slow, or stuck on \"Connecting\"? Pause music on Bluetooth headphones connected to this computer, or disconnect them: they keep its Bluetooth busy, so it barely hears your phone.",
+                    12,
+                    k.secondary,
+                ),
+            ]
+            .spacing(4),
+        )
+        .width(Length::Fill)
+        .padding([10, 12])
+        .style(boxed(k.window, k.separator, 0.5, 10.));
+        column![
+            header,
+            stage,
+            status_card,
+            row![
+                fill_w(),
+                btn(k, Btn::Push, None, "Cancel", Some(Msg::PhoneCancel)),
+            ],
+        ]
+        .spacing(12)
         .into()
     }
 
@@ -2480,6 +2822,35 @@ impl App {
         let title = |s: &str| strong(s, 17, k.text);
         let para = |s: &str| label(s, 12, k.secondary);
         match m {
+            Modal::PhoneSetup(step) => return self.phone_setup(k, *step),
+            Modal::PhoneForget => {
+                body = body
+                    .push(title("Turn phone unlock off?"))
+                    .push(para("BeauCold forgets the password your phone unlocks. Afterwards, delete the BeauCold passkey from your phone's passwords too."));
+                if self.has_encrypted_folders() {
+                    body = body
+                        .push(para("Enter your folder password to confirm it's you."))
+                        .push(self.secret(k, "Folder password", &self.pass, Msg::Pass));
+                }
+                if !self.error.is_empty() {
+                    body = body.push(label(&self.error, 12, k.danger));
+                }
+                return body
+                    .push(self.buttons(
+                        k,
+                        ("Cancel", Msg::Close),
+                        (
+                            if self.busy {
+                                "Turning off…"
+                            } else {
+                                "Turn off"
+                            },
+                            Btn::Destructive,
+                            Msg::Confirm,
+                        ),
+                    ))
+                    .into();
+            }
             Modal::RemoveEncryption(path) => {
                 body = body
                     .push(title("Remove encryption?"))

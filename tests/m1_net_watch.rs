@@ -57,8 +57,8 @@ fn hex_v4(ip: Ipv4Addr, port: u16) -> String {
 fn hex_v6(ip: Ipv6Addr, port: u16) -> String {
     let o = ip.octets();
     let mut out = String::with_capacity(37);
-    for c in o.chunks_exact(4) {
-        let word = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+    for &c in o.as_chunks::<4>().0 {
+        let word = u32::from_ne_bytes(c);
         out.push_str(&format!("{word:08X}"));
     }
     out.push(':');

@@ -695,7 +695,7 @@ pub fn watch(send: impl Fn(Event) + Send + 'static) -> Result<Watcher, String> {
                     } else if camera.on
                         && camera
                             .last_used
-                            .map_or(true, |t| now.duration_since(t) >= OFF_GRACE)
+                            .is_none_or(|t| now.duration_since(t) >= OFF_GRACE)
                     {
                         camera.on = false;
                         send(Event::Off(Device::Camera));
@@ -749,7 +749,7 @@ pub fn watch(send: impl Fn(Event) + Send + 'static) -> Result<Watcher, String> {
                     } else if microphone.on
                         && microphone
                             .last_used
-                            .map_or(true, |t| now.duration_since(t) >= OFF_GRACE)
+                            .is_none_or(|t| now.duration_since(t) >= OFF_GRACE)
                     {
                         microphone.on = false;
                         send(Event::Off(Device::Microphone));

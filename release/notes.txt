@@ -1,6 +1,6 @@
-# User-facing "What's new" lines for BeauCold 0.6.2-alpha.
+# User-facing "What's new" lines for BeauCold 0.6.3-alpha.
 # Blank lines and "#" comments are ignored; see MAINTAINERS.md for details.
 
-- Closing a protected browser now locks its profile even when another browser profile has just locked or unlocked.
-- Before moving files to /goinfre for encryption, BeauCold checks how much home space the move can free, including for sparse files.
-- If a move to /goinfre was interrupted, retrying uses the verified backup. Recovery pauses if it finds new or edited files in the original folder.
+- Phone unlock: your phone becomes your security key. Scan a QR code, approve on your phone, and your folders and browsers open without typing your password
+- Guided setup in Settings walks you through how phone unlock works, and it works anywhere BeauCold asks for your folder password (your password always keeps working)
+- Security and reliability fixes

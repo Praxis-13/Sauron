@@ -1,5 +1,4 @@
-/// The name every background thread gets, so ps and top don't describe
-/// what BeauCold is doing.
+/// The name every background thread gets.
 pub const THREAD_NAME: &str = "worker";
 
 pub mod audit;
@@ -14,6 +13,7 @@ pub mod instance;
 pub mod logins;
 pub mod manik;
 pub mod net_watch;
+pub mod phone;
 pub mod procs;
 pub mod report;
 pub mod screenshots;

@@ -1179,10 +1179,10 @@ mod tests {
         assert!(e.contains("symbolic links"), "{e}");
         fs::remove_dir_all(&p.home_dir).unwrap();
     }
-    /// `cargo test --lib live_space_plans -- --ignored` (downloads gocryptfs
-    /// with APT; needs FUSE).
+    /// `cargo test --lib live_space_plans -- --ignored` (downloads the pinned
+    /// gocryptfs release; needs FUSE).
     #[test]
-    #[ignore = "downloads gocryptfs with APT and requires a usable /dev/fuse"]
+    #[ignore = "downloads the pinned gocryptfs release and requires a usable /dev/fuse"]
     fn live_space_plans() {
         let home = std::env::temp_dir().join(format!("bc-plans-{}", unique()));
         fs::create_dir_all(&home).unwrap();

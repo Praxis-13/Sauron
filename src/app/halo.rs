@@ -38,8 +38,6 @@ pub struct Halo {
     /// Seconds since `kind` last changed, for one-off motion.
     pub since: f32,
     pub k: Colors,
-    /// False when the person asked for reduced motion.
-    pub motion: bool,
 }
 
 fn arc(center: Point, radius: f32, from: f32, to: f32) -> Path {
@@ -121,11 +119,7 @@ impl canvas::Program<Msg> for Halo {
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let k = self.k;
-        let (t, since) = if self.motion {
-            (self.t, self.since)
-        } else {
-            (0., 10.)
-        };
+        let (t, since) = (self.t, self.since);
         // A failed check shakes for half a second.
         let shake = if self.kind == Kind::Failed && since < 0.6 {
             (since * 40.).sin() * 6. * (1. - since / 0.6)

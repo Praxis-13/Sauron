@@ -316,7 +316,7 @@ fn has_line(entry: &str, line: &str) -> bool {
 fn wrapped_for(entry: &str, id: Option<&str>) -> bool {
     entry.lines().any(|l| {
         l.strip_prefix(WRAPPED)
-            .is_some_and(|got| id.map_or(true, |id| got.trim_end() == id))
+            .is_some_and(|got| id.is_none_or(|id| got.trim_end() == id))
     })
 }
 

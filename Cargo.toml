@@ -1,8 +1,8 @@
 [package]
 name = "beaucold"
-version = "0.6.2-alpha"
+version = "0.6.3-alpha"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.88"
 license = "MIT"
 
 [[bin]]
@@ -45,3 +45,12 @@ serde = "1"
 # and watches for screenshots (RECORD, X-Resource, MIT-SHM).
 # Already used by the windowing library, so it adds no new crates.
 x11rb = { version = "=0.13.2", default-features = false, features = ["randr", "record", "res", "shm"] }
+# Phone unlock: your phone as a security key (QR code + Bluetooth, the
+# "hybrid" passkey protocol), and its PRF secret to unlock the folder
+# password. Needs Rust 1.88.
+libwebauthn = { version = "=0.11.0", default-features = false }
+serde_bytes = "0.11"
+# Encrypts the folder password with the key from the phone.
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+# Draws the pairing QR code inside the app.
+qrcode = { version = "0.14", default-features = false }

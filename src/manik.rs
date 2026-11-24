@@ -30,7 +30,6 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-// Plain names, so a listing of the folder doesn't say what they are.
 pub const FILE: &str = "index.dat";
 const OLD: &str = "index.old.dat";
 const HEAD: &str = "index.state";
@@ -69,7 +68,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return None;
     }
     (0..text.len())

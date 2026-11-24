@@ -27,6 +27,7 @@ mod backup;
 pub mod face;
 pub mod log;
 mod overlay;
+pub mod phone;
 mod reset;
 mod space;
 pub use overlay::{
@@ -545,8 +546,10 @@ pub fn erase(p: &AppPaths) -> Result<String> {
     Ok(clear_face_password(p, message))
 }
 
-/// A saved face-unlock password is useless once the vault is gone.
+/// A saved face-unlock password is useless once the vault is gone (and the
+/// phone record went with the vault).
 fn clear_face_password(p: &AppPaths, message: String) -> String {
+    let _ = phone::forget_unchecked(p);
     match face::forget_unchecked(p) {
         Err(e) if face::enrolled(p) => {
             format!("{message} The saved face-unlock password could not be cleared: {e}")

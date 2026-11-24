@@ -84,7 +84,7 @@ impl AppPaths {
     fn migrate_with(self, mountinfo: Option<&str>) -> (Self, Vec<String>) {
         let mut notes = Vec::new();
         // Unknown mount state counts as busy: never move storage that may be in use.
-        let busy = mountinfo.map_or(true, vault_mounted);
+        let busy = mountinfo.is_none_or(vault_mounted);
         let home = self.home_dir.clone();
         let mut pick = |legacy: &str, new: PathBuf| -> PathBuf {
             let old = home.join(legacy);
@@ -193,6 +193,8 @@ pub struct Config {
     pub custom_ports: std::collections::BTreeMap<u16, String>,
     pub watch_vnc: bool,
     pub watch_ssh: bool,
+    /// Ignore outbound SSH connections to GitHub (port 22) when pushing or pulling repos.
+    pub allow_github_ssh: bool,
     pub watch_rdp: bool,
     /// Classroom and remote-support tools (Veyon, Epoptes, NoMachine, TeamViewer, AnyDesk, RustDesk).
     pub watch_tools: bool,
@@ -205,8 +207,6 @@ pub struct Config {
     /// Server log read for VNC viewer connections.
     pub vnc_log: PathBuf,
     pub auto_alert_modal: bool,
-    /// Turn interface animations off (accessibility and lowest CPU use).
-    pub reduce_motion: bool,
     /// The browser encryption setup was finished once, so its explanation
     /// is skipped from then on.
     pub browser_intro_seen: bool,
@@ -226,6 +226,7 @@ impl Default for Config {
             custom_ports: Default::default(),
             watch_vnc: true,
             watch_ssh: true,
+            allow_github_ssh: true,
             watch_rdp: true,
             watch_tools: true,
             watch_processes: true,
@@ -233,7 +234,6 @@ impl Default for Config {
             device_alerts: true,
             vnc_log: PathBuf::from(DEFAULT_VNC_LOG),
             auto_alert_modal: true,
-            reduce_motion: false,
             browser_intro_seen: false,
             encrypt_dirs: Vec::new(),
         }
@@ -450,13 +450,13 @@ impl Config {
         let mut parsed_watch_vnc: Option<bool> = None;
         let mut settings_version: u32 = 1;
         let mut parsed_watch_ssh: Option<bool> = None;
+        let mut parsed_allow_github_ssh: Option<bool> = None;
         let mut parsed_watch_rdp: Option<bool> = None;
         let mut parsed_auto_alert_modal: Option<bool> = None;
         let mut parsed_watch_tools: Option<bool> = None;
         let mut parsed_watch_processes: Option<bool> = None;
         let mut parsed_screenshot_alerts: Option<bool> = None;
         let mut parsed_device_alerts: Option<bool> = None;
-        let mut parsed_reduce_motion: Option<bool> = None;
         let mut parsed_browser_intro_seen: Option<bool> = None;
         let mut parsed_vnc_log: Option<PathBuf> = None;
         let mut parsed_encrypt_dirs: Option<Vec<PathBuf>> = None;
@@ -552,6 +552,13 @@ impl Config {
                     Err(err) if lenient => warnings.push(format!("{err}; using default watch_ssh")),
                     Err(err) => return Err(err),
                 },
+                "allow_github_ssh" => match parse_bool(val_bytes, line_num) {
+                    Ok(v) => parsed_allow_github_ssh = Some(v),
+                    Err(err) if lenient => {
+                        warnings.push(format!("{err}; using default allow_github_ssh"))
+                    }
+                    Err(err) => return Err(err),
+                },
                 "watch_rdp" => match parse_bool(val_bytes, line_num) {
                     Ok(v) => parsed_watch_rdp = Some(v),
                     Err(err) if lenient => warnings.push(format!("{err}; using default watch_rdp")),
@@ -568,13 +575,6 @@ impl Config {
                     Ok(v) => parsed_browser_intro_seen = Some(v),
                     Err(err) if lenient => {
                         warnings.push(format!("{err}; using default browser_intro_seen"))
-                    }
-                    Err(err) => return Err(err),
-                },
-                "reduce_motion" => match parse_bool(val_bytes, line_num) {
-                    Ok(v) => parsed_reduce_motion = Some(v),
-                    Err(err) if lenient => {
-                        warnings.push(format!("{err}; using default reduce_motion"))
                     }
                     Err(err) => return Err(err),
                 },
@@ -653,6 +653,9 @@ impl Config {
         if let Some(v) = parsed_watch_ssh.filter(|_| !preset_decides) {
             cfg.watch_ssh = v;
         }
+        if let Some(v) = parsed_allow_github_ssh {
+            cfg.allow_github_ssh = v;
+        }
         if let Some(v) = parsed_watch_rdp.filter(|_| !preset_decides) {
             cfg.watch_rdp = v;
         }
@@ -670,9 +673,6 @@ impl Config {
         }
         if let Some(v) = parsed_device_alerts {
             cfg.device_alerts = v;
-        }
-        if let Some(v) = parsed_reduce_motion {
-            cfg.reduce_motion = v;
         }
         if let Some(v) = parsed_browser_intro_seen {
             cfg.browser_intro_seen = v;
@@ -722,12 +722,12 @@ impl Config {
         }
         out.extend_from_slice(format!("watch_vnc={}\n", self.watch_vnc).as_bytes());
         out.extend_from_slice(format!("watch_ssh={}\n", self.watch_ssh).as_bytes());
+        out.extend_from_slice(format!("allow_github_ssh={}\n", self.allow_github_ssh).as_bytes());
         out.extend_from_slice(format!("watch_rdp={}\n", self.watch_rdp).as_bytes());
         out.extend_from_slice(format!("watch_tools={}\n", self.watch_tools).as_bytes());
         out.extend_from_slice(format!("watch_processes={}\n", self.watch_processes).as_bytes());
         out.extend_from_slice(format!("screenshot_alerts={}\n", self.screenshot_alerts).as_bytes());
         out.extend_from_slice(format!("device_alerts={}\n", self.device_alerts).as_bytes());
-        out.extend_from_slice(format!("reduce_motion={}\n", self.reduce_motion).as_bytes());
         out.extend_from_slice(
             format!("browser_intro_seen={}\n", self.browser_intro_seen).as_bytes(),
         );
@@ -1275,5 +1275,19 @@ encrypt_dirs=/home/example/Documents/very_secret_files_pls;
 
         let err = Config::load(&paths).unwrap_err();
         assert!(matches!(err, ConfigError::SymlinkDetected(_)));
+    }
+
+    #[test]
+    fn unit_allow_github_ssh_defaults_true_and_roundtrips() {
+        let def = Config::default();
+        assert!(def.allow_github_ssh);
+        let cfg = Config {
+            allow_github_ssh: false,
+            ..def
+        };
+        let saved = cfg.serialize_ini_bytes().unwrap();
+        let loaded = Config::parse_ini_bytes(&saved).unwrap();
+        assert!(!loaded.allow_github_ssh);
+        assert_eq!(loaded.preset, SecurityPreset::Normal);
     }
 }

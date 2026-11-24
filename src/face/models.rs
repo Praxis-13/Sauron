@@ -17,12 +17,15 @@ const LIST: &str = include_str!("../../assets/face-models.tsv");
 pub const DETECTOR: &str = "face_detection_yunet_2023mar.onnx";
 pub const RECOGNIZER: &str = "face_recognition_sface_2021dec.onnx";
 
+/// One pinned download: BeauCold accepts only these exact bytes.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Spec {
     pub file: &'static str,
     sha256: &'static str,
     pub size: u64,
     origin: &'static str,
+    /// Folder on BeauCold's mirror (`models` or `tools`).
+    folder: &'static str,
 }
 
 impl Spec {
@@ -30,8 +33,9 @@ impl Spec {
     fn sources(&self) -> [String; 2] {
         [
             format!(
-                "{}/models/{}/{}",
+                "{}/{}/{}/{}",
                 crate::updates::HOST,
+                self.folder,
                 self.sha256,
                 self.file
             ),
@@ -41,6 +45,12 @@ impl Spec {
 }
 
 fn parse(list: &'static str) -> Vec<Spec> {
+    parse_list(list, "models")
+}
+
+/// Read a tab-separated download list (file, SHA-256, size, origin) whose
+/// files are mirrored under `folder`.
+pub(crate) fn parse_list(list: &'static str, folder: &'static str) -> Vec<Spec> {
     list.lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
         .filter_map(|l| {
@@ -50,6 +60,7 @@ fn parse(list: &'static str) -> Vec<Spec> {
                 sha256: f.next()?,
                 size: f.next()?.parse().ok()?,
                 origin: f.next()?,
+                folder,
             };
             f.next().is_none().then_some(spec)
         })
@@ -107,7 +118,7 @@ fn verified(spec: &Spec, bytes: &[u8]) -> bool {
 }
 
 /// Download `url` into a new private file at `out` with curl (HTTPS only).
-fn curl(url: &str, out: &Path, limit: u64) -> Result<(), String> {
+pub(crate) fn curl(url: &str, out: &Path, limit: u64) -> Result<(), String> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -139,8 +150,9 @@ fn curl(url: &str, out: &Path, limit: u64) -> Result<(), String> {
     )
 }
 
-/// Read a model, or fetch it from the first source that serves the right bytes.
-fn obtain_with(
+/// Read a pinned file from `dir`, or fetch it from the first source that
+/// serves exactly the right bytes.
+pub(crate) fn obtain_with(
     dir: &Path,
     spec: &Spec,
     fetch: impl Fn(&str, &Path, u64) -> Result<(), String>,
@@ -173,11 +185,13 @@ fn obtain_with(
                 return Ok(bytes);
             }
             Ok(_) => {
-                problem =
-                    "A downloaded face model did not match its checksum and was discarded.".into()
+                problem = format!(
+                    "The downloaded {} did not match its checksum and was discarded.",
+                    spec.file
+                )
             }
             Err(e) if problem.is_empty() => {
-                problem = format!("Could not download the face models: {e}")
+                problem = format!("Could not download {}: {e}", spec.file)
             }
             Err(_) => (),
         }
@@ -207,6 +221,7 @@ mod tests {
             sha256: HELLO_SHA,
             size: 5,
             origin: "https://example.invalid/origin/m.onnx",
+            folder: "models",
         }
     }
 

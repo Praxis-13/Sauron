@@ -233,7 +233,7 @@ impl Throttle {
         let new = self
             .last
             .get(&client)
-            .map_or(true, |t| now.duration_since(*t) >= QUIET);
+            .is_none_or(|t| now.duration_since(*t) >= QUIET);
         self.last.insert(client, now);
         self.last.retain(|_, t| now.duration_since(*t) < QUIET * 6);
         new
@@ -282,7 +282,7 @@ impl Compositor {
         use x11rb::protocol::xproto::ConnectionExt as _;
         if self
             .checked
-            .map_or(true, |t| t.elapsed() >= Duration::from_secs(5))
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
         {
             self.checked = Some(Instant::now());
             self.base = (|| {

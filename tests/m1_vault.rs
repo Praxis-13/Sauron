@@ -359,7 +359,7 @@ fn real_mount_same_path_roundtrip() {
 }
 
 #[test]
-#[ignore = "downloads gocryptfs with APT and requires a usable /dev/fuse"]
+#[ignore = "downloads the pinned gocryptfs release and requires a usable /dev/fuse"]
 fn user_install_and_mount_roundtrip() {
     roundtrip(true);
 }
@@ -422,7 +422,24 @@ fn roundtrip(install: bool) {
     )
     .unwrap();
     assert!(vault::change_password(&p, "incorrect", "updated").is_err());
+    // Phone unlock checks the password against every encrypted folder, and
+    // refuses once the folder password changes.
+    let phone_salt = vault::phone::new_salt().unwrap();
+    let phone_secret = [11u8; 32];
+    assert!(vault::phone::set_up(&p, "wrong", b"cred", phone_salt, &phone_secret).is_err());
+    vault::phone::set_up(&p, "test", b"cred", phone_salt, &phone_secret).unwrap();
+    assert!(vault::phone::enrolled(&p));
+    assert_eq!(&*vault::phone::password(&p, &phone_secret).unwrap(), "test");
+    assert!(vault::phone::password(&p, &[12u8; 32]).is_err());
     vault::change_password(&p, "test", "updated").unwrap();
+    assert_eq!(
+        vault::phone::password(&p, &phone_secret).unwrap_err(),
+        vault::phone::STALE
+    );
+    vault::phone::set_up(&p, "updated", b"cred", phone_salt, &phone_secret).unwrap();
+    assert!(vault::phone::forget(&p, "wrong").is_err());
+    vault::phone::forget(&p, "updated").unwrap();
+    assert!(!vault::phone::enrolled(&p));
     assert!(run(Mode::Decrypt, "test").is_err());
     run(Mode::Decrypt, "updated").unwrap();
     assert_eq!(fs::read(dir.join("note")).unwrap(), b"second");

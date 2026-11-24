@@ -33,7 +33,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libfontconfig1-dev
+          sudo apt-get install -y build-essential pkg-config libfontconfig1-dev libdbus-1-dev libudev-dev
       - name: Select Rust
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -58,7 +58,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libfontconfig1-dev
+          sudo apt-get install -y build-essential pkg-config libfontconfig1-dev libdbus-1-dev libudev-dev
       - name: Select Rust
         run: |
           rustup toolchain install stable --profile minimal
@@ -268,8 +268,9 @@ jobs:
           aws s3 cp dist/ "s3://${R2_BUCKET}/builds/${GITHUB_SHA}/" --recursive --endpoint-url "$R2_ENDPOINT"
           printf '%s %s %s\n' "$GITHUB_RUN_NUMBER" "$GITHUB_SHA" "$VERSION" > latest.txt
           aws s3 cp latest.txt "s3://${R2_BUCKET}/latest.txt" --cache-control "no-store" --content-type "text/plain" --endpoint-url "$R2_ENDPOINT"
-      - name: Mirror face models
-        # Face unlock downloads these from R2 first and OpenCV's model zoo second.
+      - name: Mirror face models and gocryptfs
+        # BeauCold downloads these from R2 first and the official origin second:
+        # face models under models/, the pinned gocryptfs release under tools/.
         # Each is uploaded once, to a path named by its SHA-256, after its
         # checksum is verified here; later runs find it and skip it.
         env:
@@ -281,9 +282,11 @@ jobs:
           R2_BUCKET: ${{ vars.R2_BUCKET }}
         run: |
           set -euo pipefail
-          grep -v '^#' assets/face-models.tsv | while IFS=$'\t' read -r file sha size origin; do
+          for list in models:assets/face-models.tsv tools:assets/gocryptfs.tsv; do
+          folder="${list%%:*}"
+          grep -v '^#' "${list#*:}" | while IFS=$'\t' read -r file sha size origin; do
             [ -n "$file" ] || continue
-            key="models/$sha/$file"
+            key="$folder/$sha/$file"
             if aws s3api head-object --bucket "$R2_BUCKET" --key "$key" --endpoint-url "$R2_ENDPOINT" >/dev/null 2>&1; then
               echo "Already mirrored: $key"
               continue
@@ -293,6 +296,7 @@ jobs:
             echo "$sha  $RUNNER_TEMP/$file" | sha256sum -c -
             aws s3 cp "$RUNNER_TEMP/$file" "s3://$R2_BUCKET/$key" --content-type application/octet-stream --cache-control "public, max-age=31536000, immutable" --endpoint-url "$R2_ENDPOINT"
             echo "Mirrored: $key"
+          done
           done
 
 
