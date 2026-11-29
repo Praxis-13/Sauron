@@ -1,4 +1,4 @@
-"""BeauCold welcome video: soft warm washes on warm charcoal, text that sharpens in.
+"""Sauron welcome video: soft warm washes on warm charcoal, text that sharpens in.
 
 Writes raw RGB frames to stdout, for ffmpeg.
     python3 render.py | ffmpeg -f rawvideo -pix_fmt rgb24 -s 1280x832 -r 30 -i - out.webm
@@ -63,7 +63,7 @@ def text_layer(t, fonts):
     lines = [
         # (text, font, y, start, per word, colour)
         ("WELCOME TO", fonts["small"], 300, 1.6, 0.18, (190, 172, 150)),
-        ("BeauCold, renewed.", fonts["big"], 350, 2.2, 0.32, (245, 240, 230)),
+        ("Sauron, renewed.", fonts["big"], 350, 2.2, 0.32, (245, 240, 230)),
         ("A calmer home for your post on the cluster.", fonts["sub"], 470, 4.0, 0.12, (200, 190, 176)),
     ]
     for text, font, y, start, step, colour in lines:
