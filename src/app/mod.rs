@@ -153,6 +153,9 @@ pub struct App {
     helper_ready: bool,
     setup_pending: bool,
     face_enrolled: bool,
+    enrollment_progress: std::sync::Arc<std::sync::Mutex<sauron::face::session::ScanProgress>>,
+    /// How many looks the enrolled face has.
+    face_looks: usize,
     #[cfg(test)]
     face_forget_override: Option<Result<(), String>>,
     /// Phone unlock is set up.
@@ -360,6 +363,8 @@ impl App {
             helper_check: 0,
             setup_pending: false,
             face_enrolled,
+            enrollment_progress: Default::default(),
+            face_looks: vault::face::look_count(&p),
             #[cfg(test)]
             face_forget_override: None,
             phone_enrolled: vault::phone::enrolled(&p),

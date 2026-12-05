@@ -122,12 +122,18 @@ impl App {
                 self.pass.zeroize();
                 self.error = self.camera_prompt("Look straight at your infrared camera.");
                 self.set_halo(halo::Kind::Looking, FaceCheck::Enroll);
+                let progress = self.enrollment_progress.clone();
+                *progress.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
                 let paths = self.p.clone();
                 return Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || vault::face::enroll(&paths))
-                            .await
-                            .map_err(|e| e.to_string())?
+                        tokio::task::spawn_blocking(move || {
+                            vault::face::enroll_guided(&paths, |state| {
+                                *progress.lock().unwrap_or_else(|e| e.into_inner()) = state;
+                            })
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
                     },
                     Msg::FaceProfileChanged,
                 );

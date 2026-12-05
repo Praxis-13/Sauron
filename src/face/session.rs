@@ -1,6 +1,9 @@
 //! The enroll and verify loops, with the same timing, thresholds and messages
 //! as the earlier Python version.
-use super::{camera, clahe, normalize, sface, similarity, template, yunet, Gray, MIN_SIMILARITY};
+use super::{
+    best_similarity, camera, clahe, normalize, sface, similarity, template, yunet, Gray,
+    MIN_SIMILARITY,
+};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -56,24 +59,29 @@ impl Enrollment {
     }
 }
 
-/// Needs three matching exposures in a row; three misses in total fail.
+/// The face was seen clearly but matched none of the saved looks. Most
+/// often the light or the look changed since setup, so say how to fix it.
+pub const NO_MATCH: &str = "Your face didn't match your saved looks. Face the infrared camera and try again, or use your folder password.";
+
+/// Needs three matching exposures in a row; three misses in total fail. An
+/// exposure matches when it is close enough to any one of the saved looks.
 pub struct Verification<'a> {
-    reference: &'a [f32],
+    looks: &'a [Vec<f32>],
     matches: u32,
     misses: u32,
 }
 
 impl<'a> Verification<'a> {
-    pub fn new(reference: &'a [f32]) -> Self {
+    pub fn new(looks: &'a [Vec<f32>]) -> Self {
         Self {
-            reference,
+            looks,
             matches: 0,
             misses: 0,
         }
     }
 
     pub fn observe(&mut self, vector: &[f32]) -> Step {
-        if similarity(vector, self.reference) >= MIN_SIMILARITY {
+        if best_similarity(vector, self.looks) >= MIN_SIMILARITY {
             self.matches += 1;
             if self.matches == 3 {
                 return Step::Done;
@@ -82,7 +90,7 @@ impl<'a> Verification<'a> {
             self.matches = 0;
             self.misses += 1;
             if self.misses == 3 {
-                return Step::Fail("Face did not match across three usable exposures.".into());
+                return Step::Fail(NO_MATCH.into());
             }
         }
         Step::Continue
@@ -282,15 +290,28 @@ pub fn fingerprint(
     recognizer: &sface::Recognizer,
     frame: &Gray,
 ) -> Result<Option<Vec<f32>>, String> {
+    detect_one(detector, frame)?
+        .map(|face| encode(recognizer, frame, &face))
+        .transpose()
+        .map(Option::flatten)
+}
+
+fn encode(
+    recognizer: &sface::Recognizer,
+    frame: &Gray,
+    face: &yunet::Face,
+) -> Result<Option<Vec<f32>>, String> {
+    Ok(normalize(&recognizer.embed(&sface::align(frame, face))?))
+}
+
+fn detect_one(detector: &yunet::Detector, frame: &Gray) -> Result<Option<yunet::Face>, String> {
     let mut faces = detector.detect(frame)?;
     if faces.is_empty() {
         faces = detector.detect(&clahe::apply(frame, 2.0, 8, 8))?;
     }
     match faces.len() {
         0 => Ok(None),
-        1 => Ok(normalize(
-            &recognizer.embed(&sface::align(frame, &faces[0]))?,
-        )),
+        1 => Ok(faces.pop()),
         _ => Err("Multiple faces detected. Try again with only your face in view.".into()),
     }
 }
@@ -330,11 +351,18 @@ fn open_when_shown() -> Result<(camera::Camera, Gray), String> {
 fn run(
     models: &Models,
     seconds: u64,
-    mut observe: impl FnMut(Vec<f32>, Instant) -> Step,
+    mut observe: impl FnMut(&sface::Recognizer, &Gray, &yunet::Face, Instant) -> Result<Step, String>,
 ) -> Result<(), String> {
     let (mut cam, first) = open_when_shown()?;
-    let detector = yunet::Detector::load(&models.detector, cam.width, cam.height)?;
-    let recognizer = sface::Recognizer::load(&models.recognizer)?;
+    let (width, height) = (cam.width, cam.height);
+    let (detector, recognizer) = std::thread::scope(|scope| {
+        let loading = scope.spawn(|| sface::Recognizer::load(&models.recognizer));
+        let detector = yunet::Detector::load(&models.detector, width, height);
+        let recognizer = loading
+            .join()
+            .map_err(|_| "Face model preparation failed.")?;
+        Ok::<_, String>((detector?, recognizer?))
+    })?;
     let _clear = HiddenWhile;
     let look = Duration::from_secs(seconds);
     // The time to look starts once the camera is showing.
@@ -358,11 +386,11 @@ fn run(
         if !lit {
             continue;
         }
-        let Some(vector) = fingerprint(&detector, &recognizer, &frame)? else {
+        let Some(face) = detect_one(&detector, &frame)? else {
             continue;
         };
         usable += 1;
-        match observe(vector, Instant::now()) {
+        match observe(&recognizer, &frame, &face, Instant::now())? {
             Step::Continue => (),
             Step::Done => return Ok(()),
             Step::Fail(message) => return Err(message),
@@ -376,24 +404,156 @@ fn run(
     .into())
 }
 
-/// Look for 15 seconds and return a new profile.
+/// Nose position in a coordinate system defined by the eyes and mouth.
+fn pose(face: &yunet::Face) -> Option<[f32; 2]> {
+    let [a, b, nose, c, d] = face.landmarks;
+    let eye = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let span = dx * dx + dy * dy;
+    let x = nose[0] - eye[0];
+    let y = nose[1] - eye[1];
+    let height = ((c[1] + d[1]) * 0.5 - eye[1]) * dx - ((c[0] + d[0]) * 0.5 - eye[0]) * dy;
+    if span < 1.0 || height < 1.0 {
+        return None;
+    }
+    Some([(x * dx + y * dy) / span, (y * dx - x * dy) / height])
+}
+
+/// Compass coordinates in screen space, relative to the first accepted view.
+pub const COMPASS_TARGETS: [[f32; 2]; 5] = [[0., 0.], [0., -1.], [1., 0.], [0., 1.], [-1., 0.]];
+pub const TARGET_RADIUS: f32 = 0.22;
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ScanProgress {
+    pub captured: usize,
+    pub tilt: Option<([f32; 2], Instant)>,
+}
+
+fn compass_position(center: [f32; 2], current: [f32; 2]) -> [f32; 2] {
+    let x = (center[0] - current[0]) / 0.12;
+    let y = (current[1] - center[1]) / 0.08;
+    let scale = x.hypot(y).max(1.);
+    [x / scale, y / scale]
+}
+
+fn on_target(count: usize, tilt: [f32; 2]) -> bool {
+    COMPASS_TARGETS
+        .get(count)
+        .is_some_and(|p| (p[0] - tilt[0]).hypot(p[1] - tilt[1]) <= TARGET_RADIUS)
+}
+
+/// Collect a stationary look when adding another appearance.
 pub fn enroll(models: &Models) -> Result<Vec<f32>, String> {
+    collect(models, None)
+}
+
+/// Collect a neutral view and four gentle turns, reporting accepted samples.
+pub fn enroll_guided(
+    models: &Models,
+    mut progress: impl FnMut(ScanProgress),
+) -> Result<Vec<f32>, String> {
+    collect(models, Some(&mut progress))
+}
+
+fn collect(
+    models: &Models,
+    mut progress: Option<&mut dyn FnMut(ScanProgress)>,
+) -> Result<Vec<f32>, String> {
     let mut enrollment = Enrollment::default();
-    run(models, 15, |v, now| enrollment.observe(v, now))?;
+    let mut center = [0.; 2];
+    let guided = progress.is_some();
+    run(
+        models,
+        if guided { 30 } else { 15 },
+        |recognizer, frame, face, now| {
+            let count = enrollment.samples.len();
+            let mut state = ScanProgress {
+                captured: count,
+                tilt: None,
+            };
+            let position = if let Some(report) = &mut progress {
+                let position = pose(face);
+                let tilt =
+                    position.map(|p| compass_position(if count == 0 { p } else { center }, p));
+                state.tilt = tilt.map(|p| (p, now));
+                report(state);
+                if !tilt.is_some_and(|p| on_target(count, p)) {
+                    return Ok(Step::Continue);
+                }
+                position
+            } else {
+                None
+            };
+            if enrollment
+                .last
+                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(180))
+            {
+                return Ok(Step::Continue);
+            }
+            let Some(vector) = encode(recognizer, frame, face)? else {
+                return Ok(Step::Continue);
+            };
+            let step = enrollment.observe(vector, now);
+            if enrollment.samples.len() > count {
+                if let Some(p) = position.filter(|_| count == 0) {
+                    center = p;
+                }
+                if let Some(report) = &mut progress {
+                    state.captured = count + 1;
+                    report(state);
+                }
+            }
+            Ok(step)
+        },
+    )?;
     enrollment
         .template()
         .ok_or_else(|| "The camera finished without saving a face profile.".into())
 }
 
-/// Look for 6 seconds and require the enrolled face.
-pub fn verify(models: &Models, reference: &[f32]) -> Result<(), String> {
-    let mut verification = Verification::new(reference);
-    run(models, 6, |v, _| verification.observe(&v))
+/// Look for 6 seconds and require the enrolled face, in any of its looks.
+pub fn verify(models: &Models, looks: &[Vec<f32>]) -> Result<(), String> {
+    let mut verification = Verification::new(looks);
+    run(models, 6, |recognizer, frame, face, _| {
+        Ok(encode(recognizer, frame, face)?.map_or(Step::Continue, |v| verification.observe(&v)))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guided_scan_needs_distinct_turns_relative_to_the_first_face() {
+        let face = |nose| yunet::Face {
+            bbox: [0., 0., 100., 100.],
+            score: 1.,
+            landmarks: [[30., 30.], [70., 30.], nose, [37., 70.], [63., 70.]],
+        };
+        let center = pose(&face([50., 52.])).unwrap();
+        for (i, nose) in [[50., 46.], [42., 52.], [50., 58.], [58., 52.]]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(on_target(
+                i + 1,
+                compass_position(center, pose(&face(nose)).unwrap())
+            ));
+            assert!(!on_target(i + 1, compass_position(center, center)));
+        }
+        let partial = compass_position(center, [center[0] - 0.06, center[1]]);
+        assert!((partial[0] - 0.5).abs() < 0.001);
+        assert!(!on_target(2, partial));
+        let mut moved = face([50., 52.]);
+        for point in &mut moved.landmarks {
+            point[0] = point[0] * 2. + 24.;
+            point[1] = point[1] * 2. + 16.;
+        }
+        assert_eq!(pose(&moved), Some(center));
+        moved.landmarks = [[0.; 2]; 5];
+        assert_eq!(pose(&moved), None);
+    }
 
     #[test]
     fn hazy_pictures_mean_hidden_and_pause_the_timer() {
@@ -507,7 +667,7 @@ mod tests {
 
     #[test]
     fn verification_needs_three_in_a_row_and_fails_on_three_misses() {
-        let reference = unit(0.);
+        let reference = vec![unit(0.)];
         let mut v = Verification::new(&reference);
         assert_eq!(v.observe(&unit(0.1)), Step::Continue);
         assert_eq!(v.observe(&unit(0.1)), Step::Continue);
@@ -524,16 +684,32 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(v.observe(&unit(2.0)), Step::Continue);
         }
-        assert!(matches!(v.observe(&unit(2.0)), Step::Fail(m) if m.contains("three usable")));
+        assert!(matches!(v.observe(&unit(2.0)), Step::Fail(m) if m == NO_MATCH));
+    }
+
+    #[test]
+    fn any_saved_look_counts_as_a_match() {
+        // Two looks far apart (day and evening light): each matches, a
+        // third face matching neither doesn't.
+        let looks = vec![unit(0.), unit(2.0)];
+        let mut v = Verification::new(&looks);
+        assert_eq!(v.observe(&unit(0.1)), Step::Continue);
+        assert_eq!(v.observe(&unit(1.9)), Step::Continue);
+        assert_eq!(v.observe(&unit(2.1)), Step::Done);
+        let mut v = Verification::new(&looks);
+        for _ in 0..2 {
+            assert_eq!(v.observe(&unit(4.0)), Step::Continue);
+        }
+        assert!(matches!(v.observe(&unit(4.0)), Step::Fail(_)));
     }
 
     #[test]
     fn the_threshold_is_inclusive() {
         // Exactly 0.50 counts as a match, as in Python (`>=`).
-        let reference = unit(0.);
+        let reference = vec![unit(0.)];
         let mut v = Verification::new(&reference);
         let at_threshold = unit(std::f32::consts::FRAC_PI_3 - 1e-4);
-        assert!(similarity(&at_threshold, &reference) >= 0.5);
+        assert!(similarity(&at_threshold, &reference[0]) >= 0.5);
         assert_eq!(v.observe(&at_threshold), Step::Continue);
         assert_eq!(v.matches, 1);
     }

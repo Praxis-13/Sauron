@@ -550,10 +550,10 @@ fn face_unlock_keyring_roundtrip() {
     fn enroll(_: &AppPaths) -> Result<Vec<f32>, String> {
         Ok(profile())
     }
-    fn matches(_: &AppPaths, _: &[f32]) -> Result<(), String> {
+    fn matches(_: &AppPaths, _: &[Vec<f32>]) -> Result<(), String> {
         Ok(())
     }
-    fn refuses(_: &AppPaths, _: &[f32]) -> Result<(), String> {
+    fn refuses(_: &AppPaths, _: &[Vec<f32>]) -> Result<(), String> {
         Err("Face did not match across three usable exposures.".into())
     }
     let seen = vault::face::Eyes {

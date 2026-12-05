@@ -4,15 +4,15 @@
 // Everything runs in-process in Rust: IR camera capture, YuNet detection,
 // SFace fingerprints (crate::face) and the Secret Service keyring.
 use super::*;
-use crate::face::{keyring, models, npy, session, valid_profile};
+use crate::face::{keyring, models, npy, session, valid_profile, MAX_LOOKS};
 
 /// What the camera does during setup and unlock. The app always uses
 /// [`CAMERA`]; tests substitute their own to exercise the vault logic.
 pub struct Eyes {
     /// Look at the person and return a new, normalised profile.
     pub enroll: fn(&AppPaths) -> Result<Vec<f32>>,
-    /// Look at the person and succeed only for the given profile.
-    pub verify: fn(&AppPaths, &[f32]) -> Result<()>,
+    /// Look at the person and succeed only for one of the given looks.
+    pub verify: fn(&AppPaths, &[Vec<f32>]) -> Result<()>,
 }
 
 /// The infrared camera.
@@ -29,8 +29,8 @@ fn camera_enroll(p: &AppPaths) -> Result<Vec<f32>> {
     session::enroll(&models::load(&models_dir(p))?)
 }
 
-fn camera_verify(p: &AppPaths, reference: &[f32]) -> Result<()> {
-    session::verify(&models::load(&models_dir(p))?, reference)
+fn camera_verify(p: &AppPaths, looks: &[Vec<f32>]) -> Result<()> {
+    session::verify(&models::load(&models_dir(p))?, looks)
 }
 
 /// Whether the infrared camera is there and switched on.
@@ -74,6 +74,39 @@ fn legacy_profile(p: &AppPaths) -> PathBuf {
 /// without opening the keyring. The profile itself is in the keyring.
 fn marker(p: &AppPaths) -> PathBuf {
     p.face_dir.join("enrolled")
+}
+
+/// How many looks the profile holds, so the interface can say without
+/// opening the keyring. Missing means one: profiles from before looks.
+fn looks_file(p: &AppPaths) -> PathBuf {
+    p.face_dir.join("looks")
+}
+
+/// How many looks the enrolled face has (0 when none is enrolled).
+pub fn look_count(p: &AppPaths) -> usize {
+    if !enrolled(p) {
+        return 0;
+    }
+    fs::read_to_string(looks_file(p))
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+        .filter(|n| (1..=MAX_LOOKS).contains(n))
+        .unwrap_or(1)
+}
+
+fn set_look_count(p: &AppPaths, n: usize) -> Result<()> {
+    if n <= 1 {
+        return match fs::remove_file(looks_file(p)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(err(e)),
+            _ => Ok(()),
+        };
+    }
+    let temporary = p.face_dir.join(format!(".looks-{}", unique()));
+    let mut file = private_file(&temporary)?;
+    file.write_all(n.to_string().as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(err)?;
+    fs::rename(&temporary, looks_file(p)).map_err(err)
 }
 
 /// Failed face checks in a row before face unlock pauses. There is no
@@ -255,13 +288,14 @@ fn profile_bytes(p: &AppPaths) -> Result<Zeroizing<Vec<u8>>> {
     }
 }
 
-/// The saved profile, checked the way the Python version checked it.
-fn reference(p: &AppPaths) -> Result<Vec<f32>> {
-    let v = npy::read_vector(&profile_bytes(p)?).map_err(|_| invalid())?;
-    if !valid_profile(&v) {
+/// The saved looks, each checked the way the Python version checked a
+/// profile. A profile from before looks is one look.
+fn looks(p: &AppPaths) -> Result<Vec<Vec<f32>>> {
+    let looks = npy::read_rows(&profile_bytes(p)?, 128).map_err(|_| invalid())?;
+    if looks.is_empty() || looks.len() > MAX_LOOKS || !looks.iter().all(|v| valid_profile(v)) {
         return Err(invalid());
     }
-    Ok(v)
+    Ok(looks)
 }
 
 /// Save a new profile in the keyring, never replacing an enrolled one.
@@ -280,18 +314,80 @@ fn save_profile(p: &AppPaths, vector: &[f32]) -> Result<()> {
 }
 
 pub fn enroll(p: &AppPaths) -> Result<()> {
-    enroll_with(p, &CAMERA)
+    enroll_guided(p, |_| ())
+}
+
+pub fn enroll_guided(p: &AppPaths, progress: impl FnMut(session::ScanProgress)) -> Result<()> {
+    enroll_using(p, || {
+        session::enroll_guided(&models::load(&models_dir(p))?, progress)
+    })
 }
 
 pub fn enroll_with(p: &AppPaths, eyes: &Eyes) -> Result<()> {
+    enroll_using(p, || (eyes.enroll)(p))
+}
+
+fn enroll_using(p: &AppPaths, capture: impl FnOnce() -> Result<Vec<f32>>) -> Result<()> {
     let _lock = operation_lock(p)?;
     if enrolled(p) {
         return Err(
             "A face is already enrolled. Choose Forget face before enrolling again.".into(),
         );
     }
-    let template = (eyes.enroll)(p)?;
-    save_profile(p, &template)
+    let template = capture()?;
+    save_profile(p, &template)?;
+    let _ = set_look_count(p, 1);
+    Ok(())
+}
+
+/// Teach face unlock another look (another light, glasses, a haircut):
+/// the camera takes a new profile and it joins the saved ones, up to
+/// [`MAX_LOOKS`]; past that, the oldest added look makes room (the first
+/// one, from setup, stays). Needs the folder password when encrypted
+/// folders exist, like forgetting the face: otherwise someone at your
+/// unlocked desk could add their own face. The saved password is tied to
+/// the exact profile, so it is tied again to the new one. Returns how many
+/// looks there are now.
+pub fn add_look(p: &AppPaths, pass: &str) -> Result<usize> {
+    add_look_with(p, pass, &CAMERA)
+}
+
+pub fn add_look_with(p: &AppPaths, pass: &str, eyes: &Eyes) -> Result<usize> {
+    let _lock = operation_lock(p)?;
+    if !enrolled(p) {
+        return Err("Enroll your face first.".into());
+    }
+    authorize(p, pass)?;
+    let mut all = looks(p)?;
+    let look = (eyes.enroll)(p)?;
+    if all.len() >= MAX_LOOKS {
+        all.remove(1);
+    }
+    all.push(look);
+    // Tie the saved password to the new profile, when one is saved: it
+    // must be the password just checked. Same folder list as the checks use.
+    let mut dirs = if p.vault_dir.try_exists().map_err(err)? {
+        overlay::registered(p)?
+    } else {
+        Vec::new()
+    };
+    dirs.sort();
+    let saved = match keyring_saved(p) {
+        Ok(()) => true,
+        Err(e) if e == keyring::NOT_SET_UP => false,
+        Err(e) => return Err(e),
+    };
+    store_profile(p, &npy::encode_rows(&all))?;
+    set_look_count(p, all.len())?;
+    if saved {
+        let mut value = Zeroizing::new(binding(p, &dirs)?);
+        value.push('\n');
+        value.push_str(pass);
+        keyring::store(vault_key(p)?, value.as_bytes()).map_err(|e| {
+            format!("The look was added, but face unlock needs to be enabled again: {e}")
+        })?;
+    }
+    Ok(all.len())
 }
 
 /// Check a folder password against every encrypted folder, without
@@ -346,6 +442,7 @@ fn forget_face_unchecked(p: &AppPaths) -> Result<()> {
         keyring::forget_profile(&old)
             .map_err(|e| format!("Could not remove the face profile from the keyring: {e}"))?;
     }
+    let _ = set_look_count(p, 1);
     match fs::remove_file(marker(p)) {
         Ok(()) => (),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -471,7 +568,7 @@ pub fn enable_with(p: &AppPaths, pass: &str, eyes: &Eyes) -> Result<()> {
     }
     check_password(p, &dirs, pass)?;
     let bound = binding(p, &dirs)?;
-    (eyes.verify)(p, &reference(p)?)?;
+    (eyes.verify)(p, &looks(p)?)?;
     if binding(p, &dirs)? != bound {
         return Err("The face profile or directories changed. Retry setup.".into());
     }
@@ -542,7 +639,7 @@ fn check_face(p: &AppPaths, audit: Option<&AuditLogger>, eyes: &Eyes) -> Result<
     if failures(p) >= MAX_FAILURES {
         return Err(PAUSED.into());
     }
-    if let Err(e) = (eyes.verify)(p, &reference(p)?) {
+    if let Err(e) = (eyes.verify)(p, &looks(p)?) {
         if camera_problem(&e) {
             return Err(e);
         }
@@ -669,14 +766,52 @@ mod tests {
     }
 
     #[test]
-    fn a_face_check_confirms_the_owner_and_shares_the_failure_limit() {
-        fn matches(_: &AppPaths, _: &[f32]) -> Result<()> {
+    fn added_looks_join_the_profile_keep_the_first_and_keep_face_unlock_bound() {
+        fn second(_: &AppPaths) -> Result<Vec<f32>> {
+            Ok(unit(2))
+        }
+        fn matches(_: &AppPaths, _: &[Vec<f32>]) -> Result<()> {
             Ok(())
         }
-        fn refuses(_: &AppPaths, _: &[f32]) -> Result<()> {
+        let eyes = Eyes {
+            enroll: second,
+            verify: matches,
+        };
+        let p = paths("looks");
+        // Nothing enrolled: nothing to add to.
+        assert!(add_look_with(&p, "", &eyes).is_err());
+        save_profile(&p, &unit(1)).unwrap();
+        assert_eq!(look_count(&p), 1);
+        // A password is saved and tied to this exact profile.
+        let mut value = binding(&p, &[]).unwrap();
+        value.push_str("\nsecret");
+        keyring::store(vault_key(&p).unwrap(), value.as_bytes()).unwrap();
+        assert_eq!(add_look_with(&p, "secret", &eyes).unwrap(), 2);
+        assert_eq!(looks(&p).unwrap(), vec![unit(1), unit(2)]);
+        assert_eq!(look_count(&p), 2);
+        // Still tied: the owner check passes with the new profile.
+        confirm_owner_with(&p, None, &eyes).unwrap();
+        // Past the limit the oldest added look goes; the first stays.
+        for _ in 0..MAX_LOOKS {
+            add_look_with(&p, "secret", &eyes).unwrap();
+        }
+        let all = looks(&p).unwrap();
+        assert_eq!(all.len(), MAX_LOOKS);
+        assert_eq!(all[0], unit(1));
+        forget_face_unchecked(&p).unwrap();
+        assert_eq!(look_count(&p), 0);
+        assert!(!looks_file(&p).exists());
+    }
+
+    #[test]
+    fn a_face_check_confirms_the_owner_and_shares_the_failure_limit() {
+        fn matches(_: &AppPaths, _: &[Vec<f32>]) -> Result<()> {
+            Ok(())
+        }
+        fn refuses(_: &AppPaths, _: &[Vec<f32>]) -> Result<()> {
             Err("Face did not match across three usable exposures.".into())
         }
-        fn hidden(_: &AppPaths, _: &[f32]) -> Result<()> {
+        fn hidden(_: &AppPaths, _: &[Vec<f32>]) -> Result<()> {
             Err(session::CAMERA_HIDDEN.into())
         }
         let seen = Eyes {
@@ -725,7 +860,7 @@ mod tests {
         let p = paths("save");
         save_profile(&p, &unit(3)).unwrap();
         assert!(enrolled(&p));
-        assert_eq!(reference(&p).unwrap(), unit(3));
+        assert_eq!(looks(&p).unwrap(), vec![unit(3)]);
         // Only the empty, private marker is on disk; no face data.
         let files: Vec<_> = fs::read_dir(&p.face_dir)
             .unwrap()
@@ -737,10 +872,10 @@ mod tests {
         assert_eq!(fs::metadata(&p.face_dir).unwrap().mode() & 0o777, 0o700);
         let e = save_profile(&p, &unit(4)).unwrap_err();
         assert!(e.contains("already enrolled"), "{e}");
-        assert_eq!(reference(&p).unwrap(), unit(3));
+        assert_eq!(looks(&p).unwrap(), vec![unit(3)]);
         forget_face(&p, "").unwrap(); // no encrypted folders: nothing to protect
         assert!(!enrolled(&p));
-        assert!(reference(&p).is_err());
+        assert!(looks(&p).is_err());
         assert!(keyring::read_profile(vault_key(&p).unwrap()).is_err());
         fs::remove_dir_all(&p.home_dir).unwrap();
     }
@@ -757,7 +892,7 @@ mod tests {
         assert!(marker(&p).is_file() && enrolled(&p));
         // The same bytes, so a password saved against the old file still binds.
         assert_eq!(*keyring::read_profile(vault_key(&p).unwrap()).unwrap(), old);
-        assert_eq!(reference(&p).unwrap(), unit(7));
+        assert_eq!(looks(&p).unwrap(), vec![unit(7)]);
         assert!(!secure_legacy_profile(&p).unwrap(), "nothing left to move");
         fs::remove_dir_all(&p.home_dir).unwrap();
     }
@@ -787,7 +922,7 @@ mod tests {
         let p = paths("invalid");
         fs::create_dir_all(&p.face_dir).unwrap();
         fs::write(legacy_profile(&p), npy::encode_vector(&[0.5; 128])).unwrap();
-        let e = reference(&p).unwrap_err();
+        let e = looks(&p).unwrap_err();
         assert!(e.contains("Invalid face profile"), "{e}");
         // An invalid old file is left alone rather than half-moved.
         assert!(legacy_profile(&p).exists() && !marker(&p).exists());
@@ -812,7 +947,7 @@ mod tests {
             v[0] = 1.;
             Ok(v)
         }
-        fn never(_: &AppPaths, _: &[f32]) -> Result<()> {
+        fn never(_: &AppPaths, _: &[Vec<f32>]) -> Result<()> {
             Err("unused".into())
         }
         let eyes = Eyes {
@@ -821,7 +956,7 @@ mod tests {
         };
         let p = paths("enroll");
         enroll_with(&p, &eyes).unwrap();
-        assert_eq!(reference(&p).unwrap()[0], 1.);
+        assert_eq!(looks(&p).unwrap()[0][0], 1.);
         assert!(enroll_with(&p, &eyes)
             .unwrap_err()
             .contains("already enrolled"));
@@ -845,7 +980,7 @@ mod tests {
         keyring::store(&old_vault, b"bound\nsecret-pass").unwrap();
 
         // Reading the profile & saved password seamlessly migrates from beaucold -> sauron.
-        assert_eq!(reference(&p).unwrap(), unit(3));
+        assert_eq!(looks(&p).unwrap(), vec![unit(3)]);
         assert!(keyring::read_profile(vault_key(&p).unwrap()).is_ok());
         assert!(keyring::read_profile(&old_vault).is_err());
 
@@ -859,7 +994,7 @@ mod tests {
 
     #[test]
     fn rebind_if_saved_updates_binding_and_forget_after_password_change_clears_secret() {
-        fn matches(_: &AppPaths, _: &[f32]) -> Result<()> {
+        fn matches(_: &AppPaths, _: &[Vec<f32>]) -> Result<()> {
             Ok(())
         }
         let seen = Eyes {
@@ -983,7 +1118,7 @@ mod tests {
             }
         }
 
-        fn matches(_: &AppPaths, _: &[f32]) -> Result<()> {
+        fn matches(_: &AppPaths, _: &[Vec<f32>]) -> Result<()> {
             Ok(())
         }
         let seen = Eyes {

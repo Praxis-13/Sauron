@@ -123,7 +123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let dir = Path::new(dir);
             let models = sauron::face::models::load(&dir.join("models"))?;
             let profile = sauron::face::npy::read_profile(&dir.join("face.npy"))?;
-            sauron::face::session::verify(&models, &profile)?;
+            sauron::face::session::verify(&models, &[profile])?;
             println!("matched");
         }
         ["keyring", "store", vault] => {

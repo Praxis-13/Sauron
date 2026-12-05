@@ -195,3 +195,85 @@ impl canvas::Program<Msg> for Halo {
         vec![frame.into_geometry()]
     }
 }
+
+/// Live head position and accepted views during enrollment.
+pub struct Compass {
+    pub k: Colors,
+    pub captured: usize,
+    pub dot: Option<[f32; 2]>,
+}
+
+impl canvas::Program<Msg> for Compass {
+    type State = ();
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        use sauron::face::session::{COMPASS_TARGETS, TARGET_RADIUS};
+        let mut f = Frame::new(renderer, bounds.size());
+        let c = f.center();
+        let r = 58.;
+        let point = |[x, y]: [f32; 2]| c + Vector::new(x * r, y * r);
+        let k = self.k;
+        f.fill(&Path::circle(c, r + 7.), k.window);
+        f.stroke(
+            &Path::circle(c, r),
+            line(k.control_edge, 1., stroke::LineCap::Butt),
+        );
+        for i in 0..72 {
+            let a = TAU * i as f32 / 72.;
+            let dir = Vector::new(a.cos(), a.sin());
+            f.stroke(
+                &Path::line(c + dir * (r + 2.), c + dir * (r + 6.)),
+                line(k.control_edge, 1., stroke::LineCap::Butt),
+            );
+        }
+        for (i, p) in COMPASS_TARGETS.into_iter().enumerate() {
+            let at = point(p);
+            if i < self.captured {
+                f.fill(&Path::circle(at, 8.), k.success);
+                glyph(&mut f, Icon::Check, at, 12., k.window);
+            } else if i == self.captured {
+                f.stroke(
+                    &Path::circle(at, r * TARGET_RADIUS),
+                    line(k.accent, 2., stroke::LineCap::Round),
+                );
+            } else {
+                f.fill(&Path::circle(at, 5.), k.window);
+                f.stroke(
+                    &Path::circle(at, 5.),
+                    line(k.secondary, 1., stroke::LineCap::Butt),
+                );
+            }
+        }
+        for (name, x, y) in [
+            ("Up", 0., -80.),
+            ("Right", 83., 0.),
+            ("Down", 0., 80.),
+            ("Left", -83., 0.),
+        ] {
+            f.fill_text(Text {
+                content: name.into(),
+                position: c + Vector::new(x, y),
+                size: Pixels(11.),
+                color: k.secondary,
+                align_x: iced::widget::text::Alignment::Center,
+                align_y: alignment::Vertical::Center,
+                ..Text::default()
+            });
+        }
+        if let Some(p) = self.dot {
+            let at = point(p);
+            f.fill(&Path::circle(at, 5.5), k.window);
+            f.fill(
+                &Path::circle(at, 4.),
+                crate::theme::rgb(if k.dark { 0xd97757 } else { 0xc96442 }),
+            );
+        }
+        vec![f.into_geometry()]
+    }
+}

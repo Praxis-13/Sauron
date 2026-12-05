@@ -44,6 +44,10 @@ Face unlock runs completely in-process in Rust (no Python or OpenCV runtime depe
    - When folders are added or removed with a password that matches the saved one, the binding is updated automatically (`rebind_if_saved`), so face unlock keeps working. A different password never overwrites the saved entry.
    - Changing the vault password forgets the saved password (`forget_after_password_change`); the face profile stays enrolled, and face unlock is enabled again with the new password.
 
+### Guided face enrollment
+
+The compass follows head movement relative to the first centered view. Follow the target through Up, Right, Down and Left. A check appears after the recognizer accepts that view. The five samples form one encrypted profile. Previously enrolled profiles with several looks continue to work.
+
 ---
 
 ## Code Map

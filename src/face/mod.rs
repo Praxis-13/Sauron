@@ -49,6 +49,17 @@ pub fn normalize(v: &[f32]) -> Option<Vec<f32>> {
     (length.is_finite() && length != 0.).then(|| v.iter().map(|x| x / length).collect())
 }
 
+/// The most looks one face profile keeps (say day, evening, glasses).
+pub const MAX_LOOKS: usize = 4;
+
+/// How close a fingerprint is to the nearest of the saved looks.
+pub fn best_similarity(v: &[f32], looks: &[Vec<f32>]) -> f32 {
+    looks
+        .iter()
+        .map(|look| similarity(v, look))
+        .fold(f32::MIN, f32::max)
+}
+
 /// Cosine similarity of two unit-length fingerprints.
 pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()

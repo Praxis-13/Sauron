@@ -378,10 +378,102 @@ impl App {
         .into()
     }
 
+    pub(super) fn enrollment_compass<'a>(&self, k: Colors, active: bool) -> El<'a> {
+        let scan = if active {
+            *self
+                .enrollment_progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        } else {
+            Default::default()
+        };
+        let (prompt, saved) = match scan.captured {
+            0 => ("Face the camera", "Start with your head centered."),
+            1 => ("Tip your chin up slightly.", "Center is complete."),
+            2 => ("Turn gently to your right.", "Center and Up are complete."),
+            3 => (
+                "Tip your chin down slightly.",
+                "Center, Up and Right are complete.",
+            ),
+            4 => ("Turn gently to your left.", "Only Left remains."),
+            _ => ("Saving your profile…", "All five views are complete."),
+        };
+        let dot = scan
+            .tilt
+            .filter(|(_, t)| t.elapsed().as_millis() < 750)
+            .map(|(p, _)| p);
+        let hidden = active && self.camera_hidden;
+        let dot = if hidden { None } else { dot };
+        let words = column![
+            iced::widget::text(if hidden { "Show your camera" } else { prompt })
+                .size(25)
+                .font(crate::theme::serif_font())
+                .color(k.text),
+            label(
+                if hidden {
+                    "Open the infrared camera cover to continue."
+                } else if scan.captured == 5 {
+                    "Finishing enrollment."
+                } else if dot.is_some() {
+                    "Move the clay dot into the open ring."
+                } else {
+                    if active {
+                        "Keep your face in view."
+                    } else {
+                        "Begin the scan, then follow the open ring."
+                    }
+                },
+                13,
+                k.secondary
+            ),
+            hline(k),
+            strong(format!("{} of 5 views captured", scan.captured), 14, k.text),
+            label(saved, 12, k.secondary),
+        ]
+        .spacing(8)
+        .width(Length::Fill);
+        let dial = crate::layers::clean_canvas(
+            iced::widget::canvas(halo::Compass {
+                k,
+                captured: scan.captured,
+                dot,
+            })
+            .width(194)
+            .height(186),
+        );
+        let legend = row![
+            icon(Icon::Check, 13).color(k.success),
+            label("Captured", 11, k.secondary),
+            label(
+                "●",
+                12,
+                crate::theme::rgb(if k.dark { 0xd97757 } else { 0xc96442 })
+            ),
+            label("Your tilt", 11, k.secondary),
+            label("○", 16, k.accent),
+            label("Target", 11, k.secondary),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        column![
+            row![words, dial].spacing(10).align_y(Alignment::Center),
+            hline(k),
+            container(legend)
+                .width(Length::Fill)
+                .align_x(alignment::Horizontal::Center),
+        ]
+        .spacing(6)
+        .into()
+    }
+
     /// The Halo ring with its status line, title and explanation, while a
     /// face check runs or has just finished.
     pub(super) fn halo_block<'a>(&self, k: Colors) -> Option<El<'a>> {
         let (kind, since, purpose) = self.halo?;
+        if purpose == FaceCheck::Enroll && matches!(kind, halo::Kind::Looking | halo::Kind::Hidden)
+        {
+            return Some(self.enrollment_compass(k, true));
+        }
         let ring = crate::layers::clean_canvas(
             iced::widget::canvas(halo::Halo {
                 kind,
@@ -402,9 +494,7 @@ impl App {
                 } else {
                     match purpose {
                         FaceCheck::Unlock => "Keep your face in view and hold still.",
-                        FaceCheck::Enroll => {
-                            "Look straight at the camera and hold still while Sauron learns your face."
-                        }
+                        FaceCheck::Enroll => "Face the camera to begin.",
                         FaceCheck::Enable | FaceCheck::Confirm => {
                             "One quick look to confirm it's you."
                         }
@@ -1220,15 +1310,20 @@ impl App {
                             .spacing(8)
                             .align_y(Alignment::Center),
                     )
-                    .push(para(if self.face_enrolled {
-                        "A face is enrolled on this computer."
-                    } else {
-                        "Enroll your face with the infrared camera first."
-                    }));
+                    .push(label(match (self.face_enrolled, self.face_looks) {
+                        (false, _) => "Enroll your face with the infrared camera first.".to_string(),
+                        (true, 0 | 1) => "Your face is enrolled on this computer.".to_string(),
+                        (true, n) => format!("A face is enrolled on this computer, with {n} looks. Face unlock matches you in any of them."),
+                    }, 12, k.secondary));
                 if let Some(ring) = self.halo_block(k) {
                     body = body.push(ring);
-                } else if !self.camera_on {
-                    body = body.push(self.camera_warning(k));
+                } else {
+                    if !self.face_enrolled {
+                        body = body.push(self.enrollment_compass(k, false));
+                    }
+                    if !self.camera_on {
+                        body = body.push(self.camera_warning(k));
+                    }
                 }
                 body = body
                     .push(row![

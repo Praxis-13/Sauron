@@ -773,6 +773,7 @@ impl App {
             Modal::FaceSettings | Modal::FaceSetup(_) | Modal::DetailedLog
         ) {
             self.face_enrolled = vault::face::enrolled(&self.p);
+            self.face_looks = vault::face::look_count(&self.p);
         }
         self.phone_enrolled = vault::phone::enrolled(&self.p);
         if Self::uses_camera(Some(&m)) {

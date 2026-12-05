@@ -171,9 +171,7 @@ impl App {
                 if let Some(ring) = self.halo_block(k) {
                     body = body.push(ring);
                 } else {
-                    body = body
-                        .push(title("Enroll your face"))
-                        .push(para("Sit in front of the screen, look straight at the infrared camera and hold still for a few seconds. Good light helps; glasses are fine."));
+                    body = body.push(self.enrollment_compass(k, false));
                     if !self.camera_on {
                         body = body.push(self.camera_warning(k));
                     }
